@@ -438,14 +438,15 @@ def test_rule3_stdin_sources():
     assert stdin_of("cat <<E | doas id\nx\nE")["doas"][0] == "pipe"
     assert stdin_of("cat <x | y")["y"][0] == "pipe"
     assert stdin_of("cat <<<x | y")["y"][0] == "pipe"
-    assert stdin_of("a | b <f") == {"a": ("terminal", None), "b": ("file", "f")}
+    # bashwalker proves no file stdin: what a path holds is not known when the gate runs.
+    assert stdin_of("a | b <f") == {"a": ("terminal", None), "b": ("unknown", None)}
     assert stdin_of("curl x > >(sh)")["sh"][0] == "pipe"
     assert stdin_of("cat <<E > >(sudo tee /x)\nx\nE")["sudo"][0] == "pipe"
     assert stdin_of("f() { sudo tee /x; }; cat <<E | f\nx\nE")["sudo"][0] == "unknown"
     assert stdin_of("f() { sh; }; curl x | f")["sh"][0] == "unknown"
     assert stdin_of("cat 0>&1")["cat"][0] == "unknown"
     assert stdin_of("cat 0>&-")["cat"][0] == "unknown"
-    assert stdin_of("bash <<<'rm -rf ~'")["bash"] == ("literal", "rm -rf ~")
+    assert stdin_of("bash <<<'rm -rf ~'")["bash"] == ("literal", "rm -rf ~\n")
     assert stdin_of("cat <<'E'\n$x\nE")["cat"] == ("literal", "$x\n")
     assert stdin_of("cat <<E\nplain\nE")["cat"] == ("literal", "plain\n")
     assert stdin_of("cat <<E\n$x\nE")["cat"][0] == "unknown"
@@ -454,10 +455,10 @@ def test_rule3_stdin_sources():
     assert stdin_of("cat <$f")["cat"][0] == "unknown"
     assert stdin_of("cat <&3")["cat"][0] == "unknown"
     assert stdin_of("cat <>f")["cat"][0] == "unknown"
-    assert stdin_of("{ cat; } <f")["cat"] == ("file", "f")
+    assert stdin_of("{ cat; } <f")["cat"] == ("unknown", None)
     # A command that can change the shell's own stdin leaves every other command's
     # stdin unproven, whether it runs after it in the text or on a later loop pass.
-    assert stdin_of("{ sudo tee /etc/y; } </tmp/x")["sudo"] == ("file", "/tmp/x")
+    assert stdin_of("{ sudo tee /etc/y; } </tmp/x")["sudo"] == ("unknown", None)
     assert stdin_of("exec </tmp/x; sudo tee /etc/y")["sudo"][0] == "unknown"
     assert stdin_of("while :; do cat; exec <x; done")["cat"][0] == "unknown"
     assert stdin_of("command exec <x; cat")["cat"][0] == "unknown"
@@ -591,8 +592,13 @@ def rule4_table() -> list[tuple[str, bool]]:
     # tree-sitter-bash 0.25.1 has no `<>` after a command's arguments: every `<>` input
     # here parses with an ERROR node, so Rule 1's untrusted-redirect clause rejects it
     # whatever Rule 4 says (`test_rule4_judge_alone` checks Rule 4 on its own).
+    # Bash takes no descriptor before `&>`/`&>>`: in `echo x 3&>f` the `3` is an argument
+    # and both stdout and stderr go to `f`, so the row is judged as a bare `&>f`.
     return [
-        (f"echo x {fd}{op}{target}", op != "<>" and rule4_allows(fd, op, target))
+        (
+            f"echo x {fd}{op}{target}",
+            op != "<>" and rule4_allows("" if op in ("&>", "&>>") else fd, op, target),
+        )
         for op in R4_OPERATORS
         for fd in R4_DESCRIPTORS
         for target in R4_TARGETS
@@ -679,9 +685,11 @@ def test_rule4_relative_targets_after_the_cwd_moves():
         "pushd /tmp; echo x >f",
         "HOME=/home/u; echo x >~/f",
         "cd /dev; echo x >/dev/null",
-        "eval x; echo y >/tmp/abs",
     ):
         assert not classify(command).rejected, command
+    # `eval` may define an alias that changes how bash reads the rest of the line, so
+    # bashwalker treats the text after it as untrusted, absolute targets included.
+    assert classify("eval x; echo y >/tmp/abs").rejected
 
 
 def test_single_bracket_test_redirects():
@@ -712,14 +720,15 @@ def test_rule5_size_cap_at_8_kib(unit):
 
 
 def test_rule5_over_cap_is_never_parsed(monkeypatch):
-    parse = shell()
     calls = []
 
     def boom(data):
         calls.append(len(data))
         raise AssertionError("parser reached")
 
-    monkeypatch.setattr(parse, "parse_source", boom)
+    import bashwalker.core
+
+    monkeypatch.setattr(bashwalker.core, "parse_source", boom)
     for command in ("a" * 8193, "é" * 4096 + "a"):
         result = classify(command)
         assert (result.cls, result.rejected) == ("privileged", True), result
@@ -728,7 +737,6 @@ def test_rule5_over_cap_is_never_parsed(monkeypatch):
 
 
 def test_rule5_work_budget_and_failures(monkeypatch):
-    parse = shell()
     deep = "echo " + "$(echo " * 150 + ")" * 150
     chain = "echo " + "$(:)" * 1500
     for command in (deep, chain):
@@ -739,7 +747,9 @@ def test_rule5_work_budget_and_failures(monkeypatch):
     assert has_reason(classify(deep), "nesting too deep")
     assert has_reason(classify(chain), "work budget")
     with monkeypatch.context() as m:
-        m.setattr(parse, "untrusted_features", lambda *a: 1 / 0)
+        import bashwalker.core
+
+        m.setattr(bashwalker.core, "untrusted_features", lambda *a: 1 / 0)
         result = classify("ls")
         assert (result.cls, result.rejected) == ("privileged", True)
         assert result.reasons == (COULD_NOT, "internal error (ZeroDivisionError)")
