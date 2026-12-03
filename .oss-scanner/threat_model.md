@@ -133,8 +133,11 @@ Trusted:
   `printenv`), is labelled secret: shown on screen only, never sent to the command model or
   the reader, never logged, never retrieved as history (ADR-0025).
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
-  history expansion (ADR-0014). The confirm UI renders from the parsed command with hidden
-  characters escaped (#74); proposals with bidi or control characters are rejected by
+  history expansion (ADR-0014). The confirmation interaction is available for #78 to wire
+  into the executable REPL. It shows the full gate-classified source with marked
+  continuations, escaping control and non-ASCII characters and distinguishing literal
+  backslashes and spaces at display boundaries. Edits are reclassified as typed input and
+  require consent at the new level. Proposals with bidi or control characters are rejected by
   the proposal parser (M0.8, #143). The character policy (`nl_shell.render`, #144) takes
   every Unicode property it uses from vendored Unicode 16.0.0 tables, not from Python's
   `unicodedata`. Its hidden set is the characters those properties define (controls, Cf,
@@ -156,8 +159,9 @@ Trusted:
   `pty-protocol/v1` §6). Built so far (#120): the session keeps reading the PTY between
   commands, holds what arrives in a 64 KiB buffer with a dropped-byte count, never writes
   it to the terminal and never puts it in a command's result; it hands the block to its
-  caller only on request. Not built yet: the "background output waiting" notice in the
-  confirm (#74) and showing the block above the prompt through the output filter (#78).
+  caller only on request. The confirmation interaction accepts a pending flag and shows
+  "background output waiting". #78 wires the notice into the REPL and shows the buffered
+  block above the prompt through the output filter.
 - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
   The reader's answer is rejected whole, never repaired, on any schema failure (extra

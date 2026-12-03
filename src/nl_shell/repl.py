@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, TextIO
+import shutil
 import sys
 
 from nl_shell import input_modes, render
@@ -54,15 +55,18 @@ CLARIFY = "The model needs more from you before it can propose a command: {reaso
 REFUSE = "The model will not propose a command for this: {reason}."
 
 
-def show_proposal(result: object) -> str:
+def show_proposal(result: object, *, width: int = 80) -> str:
     """The reply for one parsed model answer (``nl_shell.proposal.parse``)."""
     from nl_shell import proposal
 
     if isinstance(result, proposal.Command):
+        from prompt_toolkit.utils import get_cwidth
+
         lines = result.command.split("\n")
         count = f"{len(lines)} line" + ("" if len(lines) == 1 else "s")
         framed = [f"Proposed command (risk: {result.risk}, {count}):"]
-        framed += [f"  | {line}" for line in lines]
+        for line in lines:
+            framed.extend(render.command_rows(line, width, cell_width=get_cwidth))
         framed.append(NOTHING_RUNS_YET)
         return "\n".join(framed)
     if isinstance(result, proposal.Answer):
@@ -167,7 +171,8 @@ class Repl:
             raw = self._backend.complete(messages)
         except BackendError as exc:
             return backend_failure(exc)
-        return show_proposal(proposal.parse(raw))
+        width = max(8, shutil.get_terminal_size().columns)
+        return show_proposal(proposal.parse(raw), width=width)
 
     def _model_input_text(self) -> str | None:
         """The ``:context`` text of the last model input, or None before any request."""
