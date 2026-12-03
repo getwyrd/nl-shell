@@ -42,7 +42,8 @@ ESC (``\\x1b``) and the typed text ``\\x1b`` (``\\\\x1b``) print differently.
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 
 from nl_shell import _unicode_tables as tables
 
@@ -156,8 +157,10 @@ def too_many_marks(text: str) -> bool:
     return any(run > MAX_MARKS for _, run in _mark_runs(text))
 
 
-def escape_char(char: str) -> str:
+def escape_char(char: str, *, braces: bool = False) -> str:
     code = ord(char)
+    if braces:
+        return f"\\u{{{code:x}}}"
     if code <= 0xFF:
         return f"\\x{code:02x}"
     if code <= 0xFFFF:
@@ -168,12 +171,63 @@ def escape_char(char: str) -> str:
 def escape(text: str, *, backslash: bool = False) -> str:
     """``text`` with every hidden character, every combining mark past ``MAX_MARKS`` in a
     row, and (if asked) every backslash escaped."""
-    out = []
+    return "".join(_escape_pieces(text, backslash=backslash))
+
+
+def _escape_pieces(
+    text: str, *, backslash: bool, ascii_only: bool = False
+) -> Iterator[str]:
     for char, run in _mark_runs(text):
         if backslash and char == "\\":
-            out.append("\\\\")
+            yield "\\\\"
+        elif ascii_only and not " " <= char <= "~":
+            yield escape_char(char, braces=True)
         elif is_hidden(char) or run > MAX_MARKS:
-            out.append(escape_char(char))
+            yield escape_char(char, braces=ascii_only)
         else:
-            out.append(char)
-    return "".join(out)
+            yield char
+
+
+class DisplayTooNarrow(ValueError):
+    """The available width cannot hold one complete display piece."""
+
+
+def command_rows(
+    text: str,
+    width: int,
+    *,
+    first: str = "  | ",
+    continuation: str = "  > ",
+    ascii_only: bool = False,
+    cell_width: Callable[[str], int] = len,
+) -> Iterator[str]:
+    """Frame one display segment, keeping escapes whole and confirmation edges visible."""
+    pieces = deque(_escape_pieces(text, backslash=ascii_only, ascii_only=ascii_only))
+    prefix = first
+    while True:
+        if len(prefix) > width:
+            raise DisplayTooNarrow("the command frame does not fit")
+        row: list[str] = []
+        column = len(prefix)
+        leading_spaces = ascii_only
+        while pieces:
+            piece = pieces[0]
+            if leading_spaces and piece == " ":
+                piece = escape_char(piece, braces=True)
+            size = 8 - column % 8 if piece == "\t" else cell_width(piece)
+            if column + size > width:
+                break
+            row.append(piece)
+            raw = pieces.popleft()
+            leading_spaces = leading_spaces and raw == " "
+            column += size
+        if ascii_only:
+            # Move trailing spaces to the next row, where they become visible escapes.
+            while row and row[-1] == " ":
+                pieces.appendleft(row.pop())
+        if pieces and not row:
+            raise DisplayTooNarrow("a command display piece does not fit")
+        yield prefix + "".join(row)
+        if not pieces:
+            return
+        prefix = continuation
