@@ -752,6 +752,10 @@ def test_confirmation_reclassifies_the_real_shell_level_after_an_edit():
     )
     assert "Confirmation: mutating (1 command)" in out
     assert "Confirmation: session-altering (0 commands)" in out
+    warning = "This changes the shell session: later commands may be classed differently."
+    first, current = out.split("Confirmation: session-altering")
+    assert warning not in first
+    assert warning in current
     assert prompts == ["Approve with y [No]: ", "Approve with y [No]: "]
     assert approved == edited
 

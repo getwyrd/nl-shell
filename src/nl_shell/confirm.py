@@ -12,6 +12,7 @@ from nl_shell.gate import parse
 
 SUDO_WARNING = "sudo credentials are cached: this command can gain root without a password."
 BACKGROUND_NOTICE = "background output waiting"
+SESSION_ALTERING_WARNING = "This changes the shell session: later commands may be classed differently."
 
 
 class Action(Enum):
@@ -110,6 +111,8 @@ def confirm(
         lines = [f"Confirmation: {verdict.cls} ({count} {noun})"]
         if verdict.cls == "privileged":
             lines.append("Privileged portion is marked with *.")
+        elif verdict.cls == "session-altering":
+            lines.append(SESSION_ALTERING_WARNING)
         try:
             lines.extend(_command_rows(source, assessment, width))
             if assessment.sensitive_location:
