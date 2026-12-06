@@ -739,10 +739,17 @@ def run_repl(backend, prompts, *lines):
     return out.getvalue()
 
 
+DF_ASSESSMENT_ONLY = (
+    "Proposed command (model risk: read-only, 1 line):\n"
+    "  | df -h\n"
+    "Command not submitted: execution authority unavailable.\n"
+)
+
+
 def test_repl_shows_the_framed_proposal(serve, loaded_prompts):
     fake = serve(answer())
     out = run_repl(client(fake.url), loaded_prompts, "show disk usage")
-    assert out.startswith("Proposed command (risk: read-only, 1 line):\n  | df -h\n")
+    assert out == DF_ASSESSMENT_ONLY
     assert fake.requests[0].json()["messages"][-1]["content"].endswith("show disk usage")
 
 
@@ -767,7 +774,7 @@ def test_repl_rejects_a_bad_proposal_and_reads_on(serve, loaded_prompts, raw):
     out = run_repl(client(fake.url), loaded_prompts, "list files", "show disk usage")
     first, _, rest = out.partition("\n")
     assert first == "No usable proposal came back from the model."
-    assert rest.startswith("Proposed command (risk: read-only, 1 line):")
+    assert rest == DF_ASSESSMENT_ONLY
 
 
 def test_repl_with_no_socket_says_the_server_is_not_running(loaded_prompts):
@@ -850,7 +857,7 @@ def test_a_hostile_status_line_never_reaches_the_terminal(serve, loaded_prompts)
     assert second == first and end == ""
 
 
-LONG_SPOOF = b"Proposed command (risk: read-only) " + b"A" * 5000
+LONG_SPOOF = b"Proposed command (model risk: read-only, 1 line): " + b"A" * 5000
 
 
 @pytest.mark.parametrize(

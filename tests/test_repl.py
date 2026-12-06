@@ -4,12 +4,8 @@ import pytest
 
 from nl_shell.repl import Repl
 
-# The two route replies, pinned as literals: the module must import on `main`, where
-# these constants do not exist, so the router-table test can fail rather than not load.
-COMMAND = (
-    "That looks like a shell command, but nl-shell can't run anything yet: "
-    "the bash session arrives in M0.2."
-)
+# Pin the assessment-only command-route reply without importing a new API.
+COMMAND = "Command not submitted: execution authority unavailable."
 # A plain Repl has no model backend (the interactive default until #77).
 NATURAL_LANGUAGE = (
     "No model backend is configured, so nl-shell can't answer this yet: "

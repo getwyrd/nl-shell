@@ -4,12 +4,8 @@ import pytest
 
 from nl_shell.repl import Repl
 
-# Every reply pinned as a literal: the module must import on `main`, where the prefix
-# dispatch and its reply constants do not exist, so the table can fail rather than not load.
-COMMAND = (
-    "That looks like a shell command, but nl-shell can't run anything yet: "
-    "the bash session arrives in M0.2."
-)
+# Pin the assessment-only command-route reply without importing a new API.
+COMMAND = "Command not submitted: execution authority unavailable."
 # A plain Repl has no model backend (the interactive default until #77): natural
 # language and `@request` get the same reply.
 NATURAL_LANGUAGE = (

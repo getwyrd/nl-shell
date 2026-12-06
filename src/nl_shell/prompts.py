@@ -44,7 +44,7 @@ KEYS = ("system", "examples", "request_template")
 EXAMPLE_KEYS = ("request", "response")
 STATE = "{state}"
 REQUEST = "{request}"
-# The state block (#11) fills this slot; until then it is empty.
+# Empty when there are no selected state items.
 EMPTY_STATE = ""
 
 
@@ -202,14 +202,14 @@ def volatile(template: str, request: str, state: str = EMPTY_STATE) -> str:
     return head + state + middle + request
 
 
-def build(prompts: Prompts, request: str) -> tuple[Message, ...]:
+def build(prompts: Prompts, request: str, *, state: str = EMPTY_STATE) -> tuple[Message, ...]:
     """The model input for one request, stable part first (ADR-0018 §4)."""
     messages = [Message("system", prompts.system)]
     for example in prompts.examples:
         example_input = volatile(prompts.request_template, example.request)
         messages.append(Message("user", example_input))
         messages.append(Message("assistant", example.response))
-    messages.append(Message("user", volatile(prompts.request_template, request)))
+    messages.append(Message("user", volatile(prompts.request_template, request, state)))
     return tuple(messages)
 
 
