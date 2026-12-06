@@ -22,14 +22,12 @@ REPO = Path(__file__).resolve().parents[1]
 UCD = Path("/usr/share/unicode")
 
 NO_USABLE = "No usable proposal came back from the model."
-NOTHING_RUNS_YET = (
-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
-)
+AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
 DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
 DF_SHOWN = (
-    "Proposed command (risk: read-only, 1 line):\n"
+    "Proposed command (model risk: read-only, 1 line):\n"
     "  | df -h\n"
-    f"{NOTHING_RUNS_YET}\n"
+    f"{AUTHORITY_UNAVAILABLE}\n"
 )
 ACUTE = "\u0301"  # COMBINING ACUTE ACCENT (Mn)
 
@@ -86,9 +84,9 @@ def shown(command):
     lines = command.split("\n")
     count = f"{len(lines)} line" + ("s" if len(lines) > 1 else "")
     return (
-        f"Proposed command (risk: read-only, {count}):\n"
+        f"Proposed command (model risk: read-only, {count}):\n"
         + "".join(f"  | {line}\n" for line in lines)
-        + f"{NOTHING_RUNS_YET}\n"
+        + f"{AUTHORITY_UNAVAILABLE}\n"
     )
 
 

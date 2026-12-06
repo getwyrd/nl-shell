@@ -18,7 +18,8 @@ from nl_shell import (
     teacher_client,
 )
 from nl_shell.input_modes import StatusLine
-from nl_shell.repl import Repl
+from nl_shell.repl import Authority, Repl
+from nl_shell.session import Session
 
 DESCRIPTION = (
     "Natural-language shell: a small local model proposes commands, bash runs them."
@@ -95,9 +96,28 @@ def main(
         f"model backend: {_backend_kind(endpoint)}",
     )
     status_lines = tuple(_constant(line) for line in lines)
-    return Repl.interactive(
-        status_lines=status_lines, backend=client, prompts=loaded
-    ).run()
+    authority = _execution_authority(selection.target)
+    # The shipped assessment-only CLI has no reason to spawn bash.
+    if authority is None:
+        return Repl.interactive(
+            status_lines=status_lines, backend=client, prompts=loaded
+        ).run()
+    session = Session.start()
+    try:
+        return Repl.interactive(
+            status_lines=status_lines,
+            backend=client,
+            prompts=loaded,
+            session=session,
+            authority=authority,
+        ).run()
+    finally:
+        session.close()
+
+
+def _execution_authority(_target: targets.Target) -> Authority | None:
+    """No complete policy or protected privilege path is wired on this base."""
+    return None
 
 
 def _backend_kind(endpoint: teacher_client.Endpoint) -> str:

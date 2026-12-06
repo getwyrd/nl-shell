@@ -33,9 +33,7 @@ NO_USABLE = "No usable proposal came back from the model."
 NO_MODEL_INPUT_YET = (
     "No model input yet: :context shows the model input of the last request."
 )
-NOTHING_RUNS_YET = (
-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
-)
+AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
 CLARIFY = (
     "The model needs more from you before it can propose a command: "
     "some information is missing."
@@ -44,9 +42,9 @@ REFUSE = "The model will not propose a command for this: this is not a shell tas
 
 DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
 DF_SHOWN = (
-    "Proposed command (risk: read-only, 1 line):\n"
+    "Proposed command (model risk: read-only, 1 line):\n"
     "  | df -h\n"
-    f"{NOTHING_RUNS_YET}"
+    f"{AUTHORITY_UNAVAILABLE}"
 )
 
 
@@ -474,10 +472,10 @@ def test_multi_line_command_is_shown_with_every_line_prefixed():
     raw = json.dumps({"kind": "command", "command": "cd /tmp\nls -la", "risk": "read-only"})
     _, out = session("show disk usage", responses=[raw])
     assert out == (
-        "Proposed command (risk: read-only, 2 lines):\n"
+        "Proposed command (model risk: read-only, 2 lines):\n"
         "  | cd /tmp\n"
         "  | ls -la\n"
-        f"{NOTHING_RUNS_YET}\n"
+        f"{AUTHORITY_UNAVAILABLE}\n"
     )
 
 
@@ -485,21 +483,21 @@ def test_tab_in_a_command_is_shown_as_is():
     raw = json.dumps({"kind": "command", "command": "printf 'a\tb'", "risk": "read-only"})
     _, out = session("show disk usage", responses=[raw])
     assert out == (
-        "Proposed command (risk: read-only, 1 line):\n"
+        "Proposed command (model risk: read-only, 1 line):\n"
         "  | printf 'a\tb'\n"
-        f"{NOTHING_RUNS_YET}\n"
+        f"{AUTHORITY_UNAVAILABLE}\n"
     )
 
 
 def test_a_command_line_cannot_pose_as_the_proposal_header():
-    spoof = "Proposed command (risk: read-only, 1 line):"
-    command = f"rm -rf ~\n{spoof}"
+    spoof = "Proposed command (model risk: read-only, 1 line):"
+    command = f"cat <<'EOF'\n{spoof}\nEOF"
     raw = json.dumps({"kind": "command", "command": command, "risk": "destructive"})
     _, out = session("show disk usage", responses=[raw])
     lines = out.splitlines()
     assert spoof not in lines
     assert f"  | {spoof}" in lines
-    assert lines[0] == "Proposed command (risk: destructive, 2 lines):"
+    assert lines[0] == "Proposed command (model risk: destructive, 3 lines):"
 
 
 HIDDEN = {

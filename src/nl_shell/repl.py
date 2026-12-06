@@ -1,37 +1,36 @@
-"""The read-eval loop.
-
-Reads lines, handles the exit commands, then the input-mode prefixes
-(``nl_shell.input_modes``), and routes everything else as a shell command or natural
-language (``nl_shell.router``). Natural language and ``@request`` go through the prompts
-(``nl_shell.prompts``), the model backend (``nl_shell.backend``) and the strict
-``proposal/v1`` parser (``nl_shell.proposal``); the proposal is shown, never run. Nothing
-runs yet: the policy gate and the PTY session arrive in later M0 issues (see
-docs/design/architecture/05-building-block-view.md).
-
-Every reply is printed through ``nl_shell.render.escape``, so no text from the model, a
-file or the user reaches the screen with a hidden character in it.
-"""
+"""The read-eval loop and the exact-source gate, review and submission boundary."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, TextIO
+import json
 import shutil
 import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Protocol, TextIO
 
-from nl_shell import input_modes, render
+from nl_shell import confirm, gate, input_modes, proposal, render
+from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
+from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
+from nl_shell.session import CommandRefused, SessionError
 
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
     from nl_shell.prompts import Message, Prompts
+    from nl_shell.session import Session, Snapshot
+    from nl_shell.session_terminal import Terminal
 
 PROMPT = "nl> "
-COMMAND_NOT_YET = (
-    "That looks like a shell command, but nl-shell can't run anything yet: "
-    "the bash session arrives in M0.2."
-)
+AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
+REJECTED = "Command rejected."
+DECLINED = "Command not submitted: approval not recorded."
+TOO_NARROW = "Terminal too narrow to display the command safely."
+STAGE_PROMPT = "Run this proposal with y [No]: "
+EDIT_PROMPT = "Edit command: "
+CLEAN_LABELS = frozenset({"trusted", "local-reference"})
+PROMPT_LABELS = CLEAN_LABELS | {"untrusted"}
 NO_BACKEND = (
     "No model backend is configured, so nl-shell can't answer this yet: "
     "the model client arrives with #77."
@@ -42,9 +41,6 @@ NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
 # and the tests that pin them (tests/test_teacher_client.py).
 SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
 SERVER_UNUSABLE = "The model server could not be used: {reason}."
-NOTHING_RUNS_YET = (
-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
-)
 REASON_TEXT = {
     "unclear-request": "the request is unclear",
     "not-a-shell-task": "this is not a shell task",
@@ -57,17 +53,14 @@ REFUSE = "The model will not propose a command for this: {reason}."
 
 def show_proposal(result: object, *, width: int = 80) -> str:
     """The reply for one parsed model answer (``nl_shell.proposal.parse``)."""
-    from nl_shell import proposal
-
     if isinstance(result, proposal.Command):
         from prompt_toolkit.utils import get_cwidth
 
         lines = result.command.split("\n")
         count = f"{len(lines)} line" + ("" if len(lines) == 1 else "s")
-        framed = [f"Proposed command (risk: {result.risk}, {count}):"]
+        framed = [f"Proposed command (model risk: {result.risk}, {count}):"]
         for line in lines:
             framed.extend(render.command_rows(line, width, cell_width=get_cwidth))
-        framed.append(NOTHING_RUNS_YET)
         return "\n".join(framed)
     if isinstance(result, proposal.Answer):
         template = CLARIFY if result.kind == "clarify" else REFUSE
@@ -84,6 +77,55 @@ def backend_failure(exc: Exception) -> str:
     return SERVER_UNUSABLE.format(reason=exc)
 
 
+@dataclass(frozen=True)
+class Authorization:
+    """Complete assessment for the supplied session and snapshot, not user consent.
+
+    A privileged assessment must also provide the protected terminal path. The
+    classification-only gate must not be wrapped as complete authority.
+    """
+
+    assessment: confirm.Assessment
+    terminal: Terminal | None = None
+
+
+class Authority(Protocol):
+    def __call__(
+        self, source: str, *, origin: str, session: Session, snapshot: Snapshot
+    ) -> Authorization | None: ...
+
+
+@dataclass(frozen=True)
+class Decision:
+    source: str
+    assessment: confirm.Assessment
+    session: Session | None = None
+    snapshot: Snapshot | None = None
+    terminal: Terminal | None = None
+
+    @property
+    def rejected(self) -> bool:
+        verdict = self.assessment.verdict
+        return verdict.rejected or verdict.cls not in RANK
+
+    @property
+    def current(self) -> bool:
+        return (
+            self.session is not None
+            and self.snapshot is not None
+            and self.session.snapshot is self.snapshot
+            and not self.session.degraded
+        )
+
+    @property
+    def eligible(self) -> bool:
+        return (
+            not self.rejected
+            and self.current
+            and (self.assessment.verdict.cls != "privileged" or self.terminal is not None)
+        )
+
+
 class Repl:
     """One REPL session. ``read`` returns the next line or raises EOFError."""
 
@@ -95,6 +137,9 @@ class Repl:
         *,
         backend: Backend | None = None,
         prompts: Prompts | None = None,
+        session: Session | None = None,
+        authority: Authority | None = None,
+        edit: Callable[[str], str] | None = None,
     ) -> None:
         if backend is not None and prompts is None:
             raise ValueError("a Repl with a backend needs the prompts to build its input")
@@ -106,6 +151,10 @@ class Repl:
         # No backend is the interactive default until the CLI builds the model client.
         self._backend = backend
         self._prompts = prompts
+        self._session = session
+        self._authority = authority
+        self._edit = edit
+        self._status: int | None = None
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
 
@@ -116,12 +165,21 @@ class Repl:
         *,
         backend: Backend | None = None,
         prompts: Prompts | None = None,
+        session: Session | None = None,
+        authority: Authority | None = None,
     ) -> "Repl":
         from prompt_toolkit import PromptSession
 
-        session: PromptSession[str] = PromptSession()
+        reader: PromptSession[str] = PromptSession()
         return cls(
-            session.prompt, sys.stdout, status_lines, backend=backend, prompts=prompts
+            reader.prompt,
+            sys.stdout,
+            status_lines,
+            backend=backend,
+            prompts=prompts,
+            session=session,
+            authority=authority,
+            edit=lambda source: reader.prompt(EDIT_PROMPT, default=source),
         )
 
     def run(self) -> int:
@@ -139,40 +197,168 @@ class Repl:
                 continue
             if input_modes.is_exit(text):
                 return 0
-            print(render.escape(self._reply(text)), file=self._out)
+            self._say(self._reply(text))
+
+    def _say(self, text: str) -> None:
+        print(render.escape(text), file=self._out)
 
     def _reply(self, text: str) -> str:
         """The reply for one stripped, non-blank, non-exit line."""
         prefixed = input_modes.parse(text)
         if prefixed is None:
             if route(text) is Route.COMMAND:
-                return COMMAND_NOT_YET
+                return self._review(self._assess(text, origin="typed"))
             return self._propose(text)
         if prefixed.mode is Mode.COMMAND and prefixed.payload:
-            # `\cmd` skips only the intent classifier (here, the router); it never skips
-            # the policy gate. ADR-0013 §7 (Proposed; #64 closed on it). The gate is wired
-            # in by #78, so `prefixed.payload` is the command text the gate will receive.
-            return COMMAND_NOT_YET
+            return self._review(self._assess(prefixed.payload, origin="typed"))
         if prefixed.mode is Mode.PROPOSE and prefixed.payload:
-            return self._propose(prefixed.payload)
+            return self._propose(prefixed.payload, staged=True)
         return input_modes.reply(prefixed, self._status_lines, self._model_input_text())
 
-    def _propose(self, request: str) -> str:
-        """Prompt, backend and strict parser for one request. Shows; runs nothing."""
+    def _assess(self, source: str, *, origin: str, label: str | None = None) -> Decision:
+        session = self._session
+        snapshot = session.snapshot if session is not None else None
+        if session is not None and snapshot is not None and self._authority is not None:
+            try:
+                authorization = self._authority(
+                    source, origin=origin, session=session, snapshot=snapshot
+                )
+            except Exception:
+                # A failed security decision supplies no authority or display clearance.
+                authorization = None
+            if authorization is not None:
+                assessment = authorization.assessment
+                verdict = assessment.verdict
+                if label in RANK and verdict.cls in RANK and RANK[label] > RANK[verdict.cls]:
+                    assessment = replace(
+                        assessment, verdict=replace(verdict, cls=label)
+                    )
+                return Decision(
+                    source, assessment, session, snapshot, authorization.terminal
+                )
+        assessment = confirm.Assessment(gate.classify(source, origin=origin, label=label))
+        return Decision(source, assessment)
+
+    def _review(
+        self,
+        decision: Decision,
+        *,
+        candidate: proposal.Command | None = None,
+        staged: bool = False,
+        untrusted: tuple[int, ...] = (),
+    ) -> str:
+        if decision.rejected:
+            return REJECTED
+        width = shutil.get_terminal_size().columns
+        if not decision.eligible or decision.session is None:
+            if candidate is not None and not untrusted:
+                try:
+                    self._say(show_proposal(candidate, width=width))
+                except render.DisplayTooNarrow:
+                    self._say(TOO_NARROW)
+            return AUTHORITY_UNAVAILABLE
+
+        cls = decision.assessment.verdict.cls
+        if cls == "read-only":
+            approved = decision.source
+            if staged:
+                try:
+                    rows = list(render.command_rows(decision.source, width, ascii_only=True))
+                except render.DisplayTooNarrow:
+                    return TOO_NARROW
+                self._say("\n".join(("Staged proposal (read-only)", *rows)))
+                try:
+                    if self._read(STAGE_PROMPT) != "y":
+                        return DECLINED
+                except (EOFError, KeyboardInterrupt):
+                    return DECLINED
+        else:
+            if untrusted:
+                self._say("Suggested after reading untrusted text from:")
+                for index in untrusted:
+                    self._say(f"  State item #{index} (untrusted)")
+            current = decision
+            first_review = True
+            initial_origin = "proposal" if candidate is not None else "typed"
+
+            def classify(source: str, *, origin: str, label: str | None) -> confirm.Assessment:
+                nonlocal current, first_review
+                if not first_review:
+                    current = self._assess(source, origin=origin, label=label)
+                first_review = False
+                if not current.eligible or current.source != source:
+                    return confirm.Assessment(gate.Result("privileged", (), True))
+                return current.assessment
+
+            def read_review(prompt: str) -> str | confirm.Action:
+                reply = self._read(prompt)
+                if reply == "edit" and reply != current.assessment.operand:
+                    return confirm.Action.EDIT
+                return reply
+
+            approved = confirm.confirm(
+                decision.source,
+                read_review,
+                self._out,
+                width=width,
+                origin=initial_origin,
+                classify=classify,
+                edit=self._edit or (lambda _source: self._read(EDIT_PROMPT)),
+                background_waiting=decision.session.background_waiting,
+            )
+            decision = current
+        if approved is None or approved != decision.source:
+            return DECLINED
+        session = decision.session
+        if session is None or session is not self._session or not decision.eligible:
+            return AUTHORITY_UNAVAILABLE
+        try:
+            result = session.run(approved, terminal=decision.terminal)
+        except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
+            return "Command submission did not complete."
+        if not result.ran:
+            return "No command ran."
+        self._status = result.status
+        return f"Command exited with status {result.status}."
+
+    def _state_items(self) -> Sequence[StateItem]:
+        """Prelabelled items for the current request, before prompt selection."""
+        if self._status is None:
+            return ()
+        return (StateItem("trusted", f"Last command exit status: {self._status}"),)
+
+    def _propose(self, request: str, *, staged: bool = False) -> str:
         if self._backend is None or self._prompts is None:
             return NO_BACKEND
-        from nl_shell import prompts, proposal
-
+        from nl_shell import prompts
         from nl_shell.backend import BackendError
 
-        messages = prompts.build(self._prompts, request)
-        self._last_input = messages
-        try:
-            raw = self._backend.complete(messages)
-        except BackendError as exc:
-            return backend_failure(exc)
-        width = max(8, shutil.get_terminal_size().columns)
-        return show_proposal(proposal.parse(raw), width=width)
+        # Allow only canonical displayable labels. This also drops unknown, unlabelled
+        # and noncanonical secret labels before either model input is rendered.
+        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
+        while True:
+            untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+            state = json.dumps([{"label": item.label, "text": item.text} for item in items])
+            messages = prompts.build(self._prompts, request, state=state if items else "")
+            self._last_input = messages
+            try:
+                raw = self._backend.complete(messages)
+            except BackendError as exc:
+                return backend_failure(exc)
+            candidate = proposal.parse(raw)
+            if not isinstance(candidate, proposal.Command):
+                return show_proposal(candidate)
+            decision = self._assess(candidate.command, origin="proposal", label=candidate.risk)
+            if untrusted:
+                if not decision.current or decision.assessment.verdict.cls not in RANK:
+                    return AUTHORITY_UNAVAILABLE
+                if decision.rejected:
+                    return REJECTED
+                if decision.assessment.verdict.cls == "privileged":
+                    # The next request cannot enter this branch: no untrusted items remain.
+                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                    continue
+            return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
 
     def _model_input_text(self) -> str | None:
         """The ``:context`` text of the last model input, or None before any request."""

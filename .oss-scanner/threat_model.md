@@ -133,8 +133,9 @@ Trusted:
   `printenv`), is labelled secret: shown on screen only, never sent to the command model or
   the reader, never logged, never retrieved as history (ADR-0025).
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
-  history expansion (ADR-0014). The confirmation interaction is available for #78 to wire
-  into the executable REPL. It shows the full gate-classified source with marked
+  history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
+  exact text and the current session snapshot; a change before submission invalidates
+  it. The confirmation interaction shows the full gate-classified source with marked
   continuations, escaping control and non-ASCII characters and distinguishing literal
   backslashes and spaces at display boundaries. Edits are reclassified as typed input and
   require consent at the new level. Proposals with bidi or control characters are rejected by
@@ -160,8 +161,8 @@ Trusted:
   commands, holds what arrives in a 64 KiB buffer with a dropped-byte count, never writes
   it to the terminal and never puts it in a command's result; it hands the block to its
   caller only on request. The confirmation interaction accepts a pending flag and shows
-  "background output waiting". #78 wires the notice into the REPL and shows the buffered
-  block above the prompt through the output filter.
+  "background output waiting", which the turn loop passes through. The turn loop does not
+  read the background buffer for display or state in this slice.
 - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
   The reader's answer is rejected whole, never repaired, on any schema failure (extra
@@ -171,6 +172,20 @@ Trusted:
   command-provider data, unit files), and the real ones come with #14/#17. The only text
   the reader hands on is built from nl-shell's templates and the kept names
   (reader-schema/v1).
+- **An assessment alone cannot authorize execution.** The shipped CLI uses the
+  partial gate to assess turns but has no complete execution authority and starts no
+  bash. A model risk label is only a floor and cannot fill missing policy evidence.
+  Incomplete or stale authority also cannot clear a tainted proposal for display.
+  With complete authority, a privileged tainted proposal is discarded before display.
+  A single retry omits the untrusted items and starts again at the gate. Other
+  confirmable tainted proposals identify the sent state items by position rather than
+  printing their contents in the consent UI.
+- **Only completed runs update turn-result context.** The turn loop contributes the
+  control-channel status of the most recent result with `ran=True`. Rejections,
+  cancellations, submission errors and completions without a run leave it unchanged.
+  Foreground and background bytes are not sent. The prompt seam accepts only the
+  canonical trusted, local-reference and untrusted labels, so secret and unknown
+  labels are omitted before rendering.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
@@ -334,7 +349,10 @@ in no result, object or log record, that alternate-screen output is not captured
 the terminal's settings are put back. The recording stub backend (`RecordingStub` in
 `src/nl_shell/backend.py`) returns fixed model responses and records every model input it
 was sent, so the prompts, the proposal parser and the REPL are tested without a model or a
-GPU (`tests/test_backend.py`), and the gate can be tested the same way.
+GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline.py`)
+uses that stub and a recording session, including positive controls under fixture
+authority. This verifies when the REPL calls the session boundary and what it passes to
+it, not live classification, paste, privilege handling or readiness to turn on execution.
 
 ## How we rate severity
 
