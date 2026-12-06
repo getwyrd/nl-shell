@@ -253,13 +253,13 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
 - **A model can be talked into proposing a bad command.** That is expected; the gate and
   the confirm exist because of it. In scope: a bad proposal getting past the gate, the
   confirm or clean-room re-derivation, or untrusted text not being labelled as such.
-- **Look-alike letters pass the proposal parser.** The character policy (#144) does no
-  confusable (skeleton) matching, no NFKC rule and no mixed-script check (UTS #39 §3.1
-  confusables, §5): look-alikes within one script or in Common (`ｃurl` fullwidth,
-  `𝐜url` mathematical bold, `ⅽurl` Roman numeral) and words that mix scripts (`сurl`,
-  with Cyrillic U+0441) are not rejected. Mixed-script words move to #12's parser-based
-  policy gate; until then nl-shell does not catch them, and the user's own reading of the
-  confirm prompt is the only check.
+- **Look-alike letters can pass the proposal gate.** The mixed-script check (#191)
+  compares decoded literal text only when the pinned walker publishes it in its word
+  list, as a redirect target, or as an assignment value. Even literal source words
+  not published there are not checked. Nonliteral words and script combinations only
+  across dots or slashes within a word are also outside this check. The gate does no
+  confusable skeleton matching or NFKC comparison, so it does not catch look-alikes
+  merely because they resemble text from another script.
 - **The failure classifier's privilege check is text-only until #12's parse**
   (`failure_classes`). It treats a command as privileged when a privilege program's name
   appears anywhere, when the text holds `$(`, a backtick, `<(`, `>(`, `$'`, `$"` or a
