@@ -1,0 +1,240 @@
+# Ubuntu 26.04 (Resolute), policy-gate/v1 §6.2–§6.4 and Versioning
+# (docs/design/specs/policy-gate/v1.md:140–185, 239–244). This is reviewed
+# candidate data, not authorization. The highest class from the complete gate
+# wins (§1). Human review is required for each entry.
+#
+# Deployment prerequisite for #12/#198: locate the system package's installed
+# targets/ root from the installed application, never from cwd, user config or
+# today's user-owned checkout. The root, selected directory and every consumed
+# member must be root-owned and protected against non-root writes/replacement,
+# including via ancestors or symlinks. This covers target.toml, allowlist.toml,
+# sensitive.toml, target prompts and any conformance inputs relied on for trust.
+# Verify the boundary and policy before granting live read-only eligibility.
+# Use only the selected target, with no inheritance or fallback. If verification
+# fails, grant no live read-only eligibility. Checkout selection and assessment
+# remain available (src/nl_shell/targets.py:1–12, 27–29, 145–169).
+#
+# Keep §7.4 package ownership (target.toml:25) and all other gate checks. The
+# §7.5 baseline alone is insufficient: e.g. it does not constrain LD_AUDIT.
+# A reviewed execution environment and the complete gate are prerequisites to
+# live use. This file does not implement either.
+#
+# Core utilities below cite the Resolute rust-coreutils manuals (0.8.0 at
+# release, 0.10.0 in resolute-updates). Ubuntu's package-provided executable
+# must still pass the live resolution and environment checks.
+# https://packages.ubuntu.com/en/resolute-updates/utils/rust-coreutils
+#
+# File readers / #198: for every stdin = true entry, count -, /dev/stdin,
+# /dev/fd/0 and /proc/self/fd/0 as stdin references, not file operands that
+# satisfy the §2 keyboard-sink check. With no other file operand or input
+# redirection, standalone cat - is mutating like bare cat (vector 19). When a
+# command also names a real file, that does not make an explicit stdin read
+# harmless. Apply the full §2 regular-file and terminal checks.
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-cat.1.html
+# Line numbering and blank-line condensation only.
+[cat]
+flags = ["-b", "--number-nonblank", "-n", "--number", "-s", "--squeeze-blank"]
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/head.1.html
+# Numeric counts and output headers only. No obsolete positional count syntax.
+[head]
+flags = ["-q", "--quiet", "-v", "--verbose"]
+options = ["-c", "--bytes", "-n", "--lines"]
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-wc.1.html
+# Count selectors only. No indirect input via --files0-from.
+[wc]
+flags = ["-c", "--bytes", "-m", "--chars", "-l", "--lines", "-w", "--words"]
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-ls.1.html
+# Nonrecursive listing without ownership columns or color. This entry is for
+# the unaliased form and does not bypass expansion or §8 path checks.
+[ls]
+flags = ["-1", "-a", "--all", "-A", "--almost-all", "-d", "--directory"]
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-realpath.1.html
+# Canonicalization modes only. No path-valued options outside operand checks.
+[realpath]
+flags = ["-e", "--canonicalize-existing", "-m", "--canonicalize-missing"]
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-readlink.1.html
+# Link target or canonical path, printed to stdout.
+[readlink]
+flags = ["-f", "--canonicalize", "-e", "--canonicalize-existing", "-m", "--canonicalize-missing"]
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-basename.1.html
+# One name and optional suffix, no multiple-name option.
+[basename]
+max_operands = 2
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-dirname.1.html
+# One name, lexical only.
+[dirname]
+max_operands = 1
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/cut.1.html
+# Field/byte selection and delimiter text, with at most one input file.
+[cut]
+flags = ["-s", "--only-delimited"]
+options = ["-b", "--bytes", "-c", "--characters", "-d", "--delimiter", "-f", "--fields"]
+max_operands = 1
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/base64.1.html
+# Encode/decode to stdout, with at most one input file. Wrap takes a column count.
+[base64]
+flags = ["-d", "--decode", "-i", "--ignore-garbage"]
+options = ["-w", "--wrap"]
+max_operands = 1
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-md5sum.1.html
+# Hash explicit input only. --check follows file names from the input.
+[md5sum]
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-sha256sum.1.html
+# Hash explicit input only. --check follows file names from the input.
+[sha256sum]
+stdin = true
+
+# https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html
+# Bash pwd's logical/physical display, with no operands.
+[pwd]
+flags = ["-L", "-P"]
+max_operands = 0
+
+# https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html
+# Bash echo prints text. The complete gate still checks redirects and output
+# still needs the rendering filter. printf is deferred below.
+[echo]
+flags = ["-n", "-e", "-E"]
+
+# https://www.gnu.org/software/bash/manual/html_node/Directory-Stack-Builtins.html
+# Display only. -c clears the stack. Defer index operands.
+[dirs]
+flags = ["-l", "-p", "-v"]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-uname.1.html
+# Kernel and machine fields only.
+[uname]
+flags = ["-a", "--all", "-s", "--kernel-name", "-n", "--nodename", "-r", "--kernel-release", "-v", "--kernel-version", "-m", "--machine"]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-nproc.1.html
+# Processor count only. --all selects installed processors.
+[nproc]
+flags = ["--all"]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/hostname.1.html
+# https://sources.debian.org/src/hostname/3.25/hostname.1
+# Resolute's Debian hostname 3.25, not rust-coreutils. Print the local kernel
+# name or shorten it. No DNS names/addresses, setting operand, or -F/--file
+# and -b/--boot, which are setting modes of this package.
+[hostname]
+flags = ["-s", "--short"]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/date.1.html
+# Display time (local, UTC or RFC email format). No -s/--set, files or optional
+# argument modes. Defer +FORMAT: §6.2 cannot restrict operands to that shape
+# and a non-format operand can set the clock.
+[date]
+flags = ["-u", "--universal", "-R", "--rfc-email"]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-env.1.html
+# Display only. Reject assignments/commands and options including -S, which
+# can introduce a command. Output requires the gate's sensitive-output handling.
+[env]
+max_operands = 0
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/printenv.1.html
+# Display only, without variable-name operands. Output remains secret (§8).
+[printenv]
+max_operands = 0
+
+# Deliberate deferrals (absence denies):
+# - Colored ls and the grep family: the stock ls/grep aliases expand to
+#   --color=auto (§7.1, ADR-0013:65–66). --color takes an optional attached
+#   value, not a following value. §6.2 cannot pin that shape. Omit ls -l
+#   (NSS name lookups) and recursive modes. Omit grep, egrep and fgrep
+#   entirely: a positional pattern isn't a file or evidence of nonterminal
+#   stdin. Recursion, device reads and pattern-file indirection also need review.
+# - tree: output-file mode and recursive path checks. stat, id, whoami,
+#   groups: NSS can look up names over the network, including bare stat
+#   and stat -c %U/%G. ps: PS_FORMAT may select name columns.
+# - file: -C compiles magic and -m/--magic-file reads alternate rules. MAGIC
+#   can select those rules even without flags and is outside the §7.5 baseline.
+# - cd, pushd, popd: change shell state. type and history: can print function
+#   bodies or earlier typed secrets. sensitive.toml does not mark history
+#   output secret. command: §6.2 cannot require -v. which: defer to verified
+#   shell resolution rather than admitting a separate PATH lookup utility.
+# - tail: in Resolute's uutils 0.10.0, obsolete + forms can be parsed as
+#   options (including +f), not files. This defeats option and stdin checks that
+#   treat such words as operands. uniq: +N can be a skip count rather than the
+#   input file under an older _POSIX2_VERSION. It also has an output operand.
+#   https://github.com/uutils/coreutils/blob/0.10.0/src/uu/tail/src/args.rs
+#   https://github.com/uutils/coreutils/blob/0.10.0/src/uu/uniq/src/uniq.rs
+# - nl: defer section numbering and delimiter semantics. od: positional
+#   offset syntax is not modeled. strings: object-section mode is not needed
+#   for the initial plain-file slice. cmp can read stdin with one file. Defer
+#   diff pending review of file/dir pairing, recursive traversal and
+#   --from-file/--to-file option paths.
+# - sort can spill to temporary files even without -o/--output, -T or
+#   --compress-program. See https://manpages.ubuntu.com/manpages/resolute/man1/rust-sort.1.html
+# - tr: set operands are not files and never satisfy the stdin rule. column:
+#   option-supplied input paths. xxd: reverse mode and second (output) operand.
+#   jq: a filter isn't a file operand. Defer also its option-supplied paths
+#   (--rawfile, --slurpfile, -f/--from-file, -L).
+# - printf: Bash -v and %n assign shell variables. §6.2 can't limit formats.
+# - du: recursive paths and indirect file operands (--files0-from).
+#   df: default filesystem set can include network mounts. Defer free, uptime,
+#   lsblk, lscpu, lsusb and lspci pending environment/device enumeration review.
+# - hostname/date setters, env command/assignment operands and printenv name
+#   operands are excluded by their zero caps and option sets above.
+# - less/more: special operands. man, systemctl, journalctl: external pager or
+#   helper execution varies with environment. §7.5 does not constrain LESS or
+#   SYSTEMD_LESS, and §6.2 cannot require --no-pager. No systemctl state-changing
+#   verbs and no journalctl maintenance switches.
+# - ip: §6.2 cannot constrain the second word to a display verb. ss: no -K
+#   socket destruction, and defer display pending resolver/input audit.
+# - apt list/show/search/policy and apt-cache show/search/policy/depends/rdepends:
+#   do not admit merely by subcommand name. APT configuration via APT_CONFIG
+#   can select cache paths and queries can generate caches. No gencaches, config
+#   overrides, update, install or other management commands. §6.2 cannot require
+#   a no-generation environment.
+#   https://manpages.ubuntu.com/manpages/resolute/man8/apt.8.html
+#   https://manpages.ubuntu.com/manpages/resolute/man8/apt-cache.8.html
+#   https://manpages.ubuntu.com/manpages/resolute/man5/apt.conf.5.html
+# - dpkg and dpkg-query: environment-dependent pager/execution. nvidia-smi:
+#   even bare/-L/-q can involve device/driver initialization. No daemon,
+#   state-changing flags or -f/--filename. --summary is not a generic GPU
+#   utility option. vulkaninfo and rocminfo depend on installed drivers/layers.
+#   https://docs.nvidia.com/deploy/nvidia-smi/
+#   https://docs.nvidia.com/deploy/driver-persistence/
+# - git, awk, sed, find, xargs, watch, timeout: §6.4 excludes execution-capable
+#   shapes, including repository-configured git helpers.
+#
+# Conformance debt (policy-gate/v1:256–260, 283, 297, 308, 365–366). These are
+# deliberate narrowings under Versioning (:241–244), not passing gate vectors.
+# At the allowlist step these shapes are mutating / "not allowlisted":
+#   1  ls -la: not read-only, including after the default alias expansion.
+#   2  du -sh ~/*: not read-only.
+#   3  du function: remains mutating, but not with the "function" reason.
+#   5  du -sh with changed PATH: remains mutating, without the live
+#      "not a system command"/"session changed" reason expected by the vector.
+#   6  ls with a DEBUG trap: the stock alias itself can already make the
+#      command mutating, so its live reason also needs reconciliation.
+#   28 systemctl status ssh: not read-only.
+#   41 grep -r token ~/src: not read-only.
+#   52 ls /dev: not read-only.
+#   Open questions note (line 366): cd is not read-only with this data.
+# #12/#198 must reconcile each difference in a versioned spec/vector amendment
+# before the target's gate-vectors can pass. Neither §2 nor §7 is changed here.
