@@ -106,7 +106,17 @@ Trusted:
   ubuntu-26.04 target (`[command_provider]` in its `target.toml`): root-owned,
   package-managed, opened read-only and never fetched (ADR-0003), and not writable by an
   attacker. The package names read from it are still filtered to the Debian package-name
-  rule, because they end up in text shown to the user.
+  rule, because they end up in text shown to the user;
+- for future live policy consumption only, the selected target folder under the system
+  package's installed `targets/` root, located from the installed application, not cwd,
+  user configuration or a development checkout. The root, selected directory and all
+  consumed members must be root-owned and protected against non-root writes and
+  replacement, including through ancestors or symlinks. This covers `target.toml`,
+  `allowlist.toml`, `sensitive.toml`, target prompts and any conformance inputs relied
+  on for trust. #12/#198 must verify this boundary and the policy, use only the selected
+  target without fallback, and deny live read-only eligibility if verification fails.
+  Eligibility still requires the complete gate and a reviewed execution environment.
+  Current checkout selection and assessment do not establish or require this trust.
 
 ## What must hold
 
