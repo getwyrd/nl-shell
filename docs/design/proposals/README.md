@@ -18,3 +18,4 @@ or `withdrawn`.
 |---|-------|--------|
 | [0001](draft/0001-implementation-arc.md) | The implementation arc — the order nl-shell is built in | draft (acceptance: [#6](https://github.com/getwyrd/nl-shell/issues/6)) |
 | [0002](draft/0002-gate-bound-turn-pipeline.md) | Bind each turn to the gate and session | draft (tracking: [#78](https://github.com/getwyrd/nl-shell/issues/78)) |
+| [0003](draft/0003-prompt-regression-tests.md) | Prompt regression tests | draft (tracking: [#264](https://github.com/getwyrd/nl-shell/issues/264)) |
