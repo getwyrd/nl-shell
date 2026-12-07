@@ -13,6 +13,7 @@ Normative, versioned contracts (see `../README.md`).
 | [Policy gate](policy-gate/v1.md) | v1 | draft | ADR-0013 |
 | [PTY session protocol](pty-protocol/v1.md) | v1 | draft | ADR-0014 |
 | [Command proposal](proposal/v1.md) | v1 | draft | ADR-0018 |
+| [Agent loop](agent-loop/v1.md) | v1 | draft | ADR-0004, ADR-0015 |
 | [Quarantined reader output](reader-schema/v1.md) | v1 | draft | ADR-0017, ADR-0018 |
 | [Session log](session-log/v1.md) | v1 | draft | ADR-0014, ADR-0016, ADR-0020 |
 

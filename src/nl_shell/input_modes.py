@@ -97,7 +97,7 @@ ASK_NOT_YET = (
     "That is an ask-mode question (?), but nl-shell can't answer it yet: "
     "ask mode arrives in M0.8."
 )
-AGENT_RESERVED = "@@ is reserved for the agent loop, which arrives with M0.6b (#76)."
+AGENT_UNAVAILABLE = "Agent execution unavailable."
 NO_MODEL_INPUT_YET = (
     "No model input yet: :context shows the model input of the last request."
 )
@@ -130,13 +130,12 @@ USAGE = {
     "whatever the router would say.",
     Mode.ASK: "Usage: ?<question> asks a question in ask mode.",
     Mode.PROPOSE: "Usage: @<request> asks for one proposed shell command.",
-    Mode.AGENT: "Usage: @@<goal> hands a goal to the agent loop "
-    "(arrives with M0.6b, #76).",
+    Mode.AGENT: "Usage: @@<goal> hands a goal to the agent loop.",
 }
 
 REPLIES = {
     Mode.ASK: ASK_NOT_YET,
-    Mode.AGENT: AGENT_RESERVED,
+    Mode.AGENT: AGENT_UNAVAILABLE,
 }
 
 
@@ -145,10 +144,9 @@ def reply(
     status_lines: Sequence[StatusLine] = (),
     model_input: str | None = None,
 ) -> str:
-    """The reply for a prefixed line in any mode but a non-empty ``\\`` or ``@`` line.
+    """Non-executing replies for prefixed lines.
 
-    A ``\\`` command or an ``@`` request with a payload belongs to the REPL, which owns the
-    command route and the model backend. ``status_lines`` are the session's own
+    The REPL owns command, proposal and agent execution. ``status_lines`` are the session's own
     ``:status`` lines, after the version line; ``model_input`` is the ``:context`` text of
     the session's last model input, or None before any request.
     """

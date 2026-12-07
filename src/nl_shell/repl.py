@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TextIO
 
-from nl_shell import confirm, gate, input_modes, proposal, render
+from nl_shell import agent, confirm, gate, input_modes, proposal, render
 from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.reader import StateItem
@@ -19,13 +19,14 @@ from nl_shell.session import CommandRefused, SessionError
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
     from nl_shell.prompts import Message, Prompts
-    from nl_shell.session import Session, Snapshot
+    from nl_shell.session import CommandResult, Session, Snapshot
     from nl_shell.session_terminal import Terminal
 
 PROMPT = "nl> "
 AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
 REJECTED = "Command rejected."
 DECLINED = "Command not submitted: approval not recorded."
+AGENT_CLEANUP_FAILED = "Agent credential cleanup failed. Ending this session."
 TOO_NARROW = "Terminal too narrow to display the command safely."
 STAGE_PROMPT = "Run this proposal with y [No]: "
 EDIT_PROMPT = "Edit command: "
@@ -95,6 +96,19 @@ class Authority(Protocol):
     ) -> Authorization | None: ...
 
 
+class AgentCleanup(Protocol):
+    """Protected housekeeping capability supplied by trusted composition."""
+
+    @property
+    def session(self) -> Session: ...
+
+    def invalidate(self) -> None: ...
+
+
+class _AgentCleanupFailed(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Decision:
     source: str
@@ -140,6 +154,8 @@ class Repl:
         session: Session | None = None,
         authority: Authority | None = None,
         edit: Callable[[str], str] | None = None,
+        agent_cleanup: AgentCleanup | None = None,
+        keep_credentials: bool = False,
     ) -> None:
         if backend is not None and prompts is None:
             raise ValueError("a Repl with a backend needs the prompts to build its input")
@@ -154,6 +170,8 @@ class Repl:
         self._session = session
         self._authority = authority
         self._edit = edit
+        self._agent_cleanup = agent_cleanup
+        self._keep_credentials = keep_credentials
         self._status: int | None = None
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
@@ -197,7 +215,11 @@ class Repl:
                 continue
             if input_modes.is_exit(text):
                 return 0
-            self._say(self._reply(text))
+            try:
+                self._say(self._reply(text))
+            except _AgentCleanupFailed:
+                self._say(AGENT_CLEANUP_FAILED)
+                return 1
 
     def _say(self, text: str) -> None:
         print(render.escape(text), file=self._out)
@@ -213,6 +235,8 @@ class Repl:
             return self._review(self._assess(prefixed.payload, origin="typed"))
         if prefixed.mode is Mode.PROPOSE and prefixed.payload:
             return self._propose(prefixed.payload, staged=True)
+        if prefixed.mode is Mode.AGENT and prefixed.payload:
+            return self._agent(prefixed.payload)
         return input_modes.reply(prefixed, self._status_lines, self._model_input_text())
 
     def _assess(self, source: str, *, origin: str, label: str | None = None) -> Decision:
@@ -246,9 +270,14 @@ class Repl:
         candidate: proposal.Command | None = None,
         staged: bool = False,
         untrusted: tuple[int, ...] = (),
+        still_current: Callable[[], bool] | None = None,
+        on_run: Callable[[CommandResult, Decision], None] | None = None,
+        sudo_warm: bool = False,
     ) -> str:
         if decision.rejected:
             return REJECTED
+        if still_current is not None and not still_current():
+            return AUTHORITY_UNAVAILABLE
         width = shutil.get_terminal_size().columns
         if not decision.eligible or decision.session is None:
             if candidate is not None and not untrusted:
@@ -286,7 +315,11 @@ class Repl:
                 if not first_review:
                     current = self._assess(source, origin=origin, label=label)
                 first_review = False
-                if not current.eligible or current.source != source:
+                if (
+                    not current.eligible
+                    or current.source != source
+                    or (still_current is not None and not still_current())
+                ):
                     return confirm.Assessment(gate.Result("privileged", (), True))
                 return current.assessment
 
@@ -304,13 +337,19 @@ class Repl:
                 origin=initial_origin,
                 classify=classify,
                 edit=self._edit or (lambda _source: self._read(EDIT_PROMPT)),
+                sudo_warm=sudo_warm,
                 background_waiting=decision.session.background_waiting,
             )
             decision = current
         if approved is None or approved != decision.source:
             return DECLINED
         session = decision.session
-        if session is None or session is not self._session or not decision.eligible:
+        if (
+            session is None
+            or session is not self._session
+            or not decision.eligible
+            or (still_current is not None and not still_current())
+        ):
             return AUTHORITY_UNAVAILABLE
         try:
             result = session.run(approved, terminal=decision.terminal)
@@ -319,6 +358,8 @@ class Repl:
         if not result.ran:
             return "No command ran."
         self._status = result.status
+        if on_run is not None:
+            on_run(result, decision)
         return f"Command exited with status {result.status}."
 
     def _state_items(self) -> Sequence[StateItem]:
@@ -359,6 +400,127 @@ class Repl:
                     items = tuple(item for item in items if item.label in CLEAN_LABELS)
                     continue
             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
+
+    def _agent(self, request: str) -> str:
+        session = self._session
+        cleanup = self._agent_cleanup
+        authority = self._authority
+        backend, loaded = self._backend, self._prompts
+        keep_credentials = self._keep_credentials
+
+        if session is None or cleanup is None or authority is None or backend is None or loaded is None:
+            return input_modes.AGENT_UNAVAILABLE
+
+        def live() -> bool:
+            return (
+                self._session is session
+                and self._authority is authority
+                and getattr(session, "pid", None) is not None
+                and not session.degraded
+                and session.snapshot is not None
+            )
+
+        try:
+            if cleanup.session is not session or not live():
+                return input_modes.AGENT_UNAVAILABLE
+        except Exception:
+            return input_modes.AGENT_UNAVAILABLE
+
+        cleanup_failed = False
+
+        def invalidate() -> bool:
+            nonlocal cleanup_failed
+            if not keep_credentials:
+                try:
+                    cleanup.invalidate()
+                except (Exception, KeyboardInterrupt):
+                    cleanup_failed = True
+                    return False
+            return True
+
+        reply = "Agent loop did not complete."
+        try:
+            if invalidate():
+                reply = self._agent_steps(
+                    request, session, backend, loaded, live, invalidate, sudo_warm=keep_credentials
+                )
+        except (Exception, KeyboardInterrupt):
+            # Unexpected collaborator failures must not continue the loop.
+            pass
+        finally:
+            invalidate()
+
+        if cleanup_failed:
+            self._say(reply)
+            raise _AgentCleanupFailed
+        return reply
+
+    def _agent_steps(
+        self,
+        request: str,
+        session: Session,
+        backend: Backend,
+        loaded: Prompts,
+        live: Callable[[], bool],
+        invalidate: Callable[[], bool],
+        *,
+        sudo_warm: bool,
+    ) -> str:
+        from nl_shell import prompts
+        from nl_shell.backend import BackendError
+
+        loaded = replace(loaded, system=f"{loaded.system}\n\n{agent.INSTRUCTION}")
+        state = ""
+        for step in range(agent.STEP_LIMIT):
+            if not live():
+                return AUTHORITY_UNAVAILABLE
+            snapshot = session.snapshot
+
+            def still_current() -> bool:
+                return live() and session.snapshot is snapshot
+
+            messages = prompts.build(loaded, request, state=state)
+            self._last_input = messages
+            try:
+                raw = backend.complete(messages, schema=agent.SCHEMA)
+            except BackendError as exc:
+                return backend_failure(exc)
+            candidate = agent.parse(raw)
+            if isinstance(candidate, agent.Stop):
+                return "Agent loop stopped."
+            if not isinstance(candidate, proposal.Command):
+                return show_proposal(candidate)
+            if not still_current():
+                return AUTHORITY_UNAVAILABLE
+
+            witness: tuple[CommandResult, Decision] | None = None
+
+            def record(result: CommandResult, decision: Decision) -> None:
+                nonlocal witness
+                witness = result, decision
+
+            decision = self._assess(candidate.command, origin="proposal", label=candidate.risk)
+            reply = self._review(
+                decision,
+                candidate=candidate,
+                staged=True,
+                still_current=still_current,
+                on_run=record,
+                sudo_warm=sudo_warm,
+            )
+            if witness is None:
+                return reply
+            result, final_decision = witness
+            if final_decision.assessment.verdict.cls == "privileged" and not invalidate():
+                return reply
+            if result.status != 0:
+                return reply
+            self._say(reply)
+            if step + 1 < agent.STEP_LIMIT:
+                state = json.dumps(
+                    [{"label": "trusted", "text": f"Last command exit status: {result.status}"}]
+                )
+        return f"Agent loop reached the {agent.STEP_LIMIT}-step limit."
 
     def _model_input_text(self) -> str | None:
         """The ``:context`` text of the last model input, or None before any request."""
