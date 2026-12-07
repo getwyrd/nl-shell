@@ -191,15 +191,19 @@ def _classify(command: str, origin: str, label: str | None) -> Result:
     ):
         tally.raise_to("mutating", "uses /dev/tcp or /dev/udp")
 
+    if proposal:
+        word_verdict = words.check(layer)
+        if word_verdict is not None:
+            tally.verdict(word_verdict)
+
     for invocation in layer.invocations:
         _shell_rules(tally, invocation)
         verdict = rules.classify(invocation)
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
-        for step in (sensitive.check, words.check):
-            extra = step(invocation)
-            if extra is not None:
-                tally.verdict(extra)
+        extra = sensitive.check(invocation)
+        if extra is not None:
+            tally.verdict(extra)
     if not layer.invocations:
         # Nothing was proven read-only.
         tally.raise_to("mutating", "no simple command to class")

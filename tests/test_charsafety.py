@@ -219,7 +219,12 @@ def test_tables_record_unicode_16():
 
 def test_policy_modules_never_use_unicodedata():
     # The monkeypatch below cannot see `from unicodedata import category`; this can.
-    for name in ("nl_shell.render", "nl_shell.proposal", "nl_shell._unicode_tables"):
+    for name in (
+        "nl_shell.render",
+        "nl_shell.proposal",
+        "nl_shell._unicode_tables",
+        "nl_shell.gate.words",
+    ):
         spec = importlib.util.find_spec(name)
         assert spec is not None and spec.origin, name
         assert "unicodedata" not in Path(spec.origin).read_text(encoding="utf-8"), name
@@ -249,16 +254,22 @@ def test_policy_reads_the_vendored_tables_not_unicodedata(monkeypatch):
 
 
 def ucd_skip_reason():
-    derived = UCD / "DerivedCoreProperties.txt"
-    if not derived.is_file():
-        return f"{derived} is absent (Ubuntu package unicode-data)"
-    with derived.open(encoding="utf-8") as handle:
-        first = handle.readline().rstrip("\n")
-    if first != "# DerivedCoreProperties-16.0.0.txt":
-        return f"{derived} is not Unicode 16.0.0 (first line {first!r})"
-    for name in ("PropList.txt", "UnicodeData.txt"):
-        if not (UCD / name).is_file():
-            return f"{UCD / name} is absent"
+    if not (UCD / "UnicodeData.txt").is_file():
+        return f"{UCD / 'UnicodeData.txt'} is absent (Ubuntu package unicode-data)"
+    for name in (
+        "DerivedCoreProperties",
+        "PropList",
+        "Scripts",
+        "ScriptExtensions",
+        "PropertyValueAliases",
+    ):
+        path = UCD / f"{name}.txt"
+        if not path.is_file():
+            return f"{path} is absent (Ubuntu package unicode-data)"
+        with path.open(encoding="utf-8") as handle:
+            first = handle.readline().rstrip("\n")
+        if first != f"# {name}-16.0.0.txt":
+            return f"{path} is not Unicode 16.0.0 (first line {first!r})"
     return None
 
 
