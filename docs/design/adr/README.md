@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
 | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
 | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
 | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
+| [0030](0030-env-and-output-secret-filtering.md) | Filter secrets from collected environment, captured output and session logs | Proposed |
