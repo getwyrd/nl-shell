@@ -176,6 +176,7 @@ def test_origins_gate_exact_text_and_edits_do_not_inherit_approval(monkeypatch):
     ]
     assert recorder.submissions == [plain, forced, routed, staged]
     assert len(stub.inputs) == 7
+    assert "Agent execution unavailable." in out
     assert out.count("Staged proposal (read-only)\n  | echo staged") == 2
     assert "Command rejected." in out and "Confirmation: destructive" in out
 

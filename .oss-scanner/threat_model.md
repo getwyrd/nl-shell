@@ -137,6 +137,12 @@ Trusted:
   after every privileged command unless the user sets `sudo.keep_credentials`; while the
   cache is warm, every mutating, session-altering or destructive confirm says the command
   can gain root without a password (ADR-0015 point 6).
+  For the `@@` orchestration, recorder tests verify bound invalidation requests at
+  admission before the first model call, after each witnessed privileged step before the
+  next model call, and on exit. With trusted opt-out, confirms that could use a warm
+  cache warn from the first step. Cleanup failure stops the session without a shell
+  fallback. This tests when cleanup is requested, not whether a real cache is cleared:
+  the assessment-only CLI cannot execute the loop, and no protected adapter is wired.
 - **Credentials stay on screen.** Reading a sensitive location (the target's
   `sensitive.toml`, `/proc/<pid>/` files other than `status`, `stat`, `limits`) needs a
   confirm that names it. The output of such a read, and of an environment dumper (`env`,

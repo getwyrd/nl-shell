@@ -17,7 +17,7 @@ ASK = (
     "ask mode arrives in M0.8."
 )
 PROPOSE = NATURAL_LANGUAGE
-AGENT = "@@ is reserved for the agent loop, which arrives with M0.6b (#76)."
+AGENT = "Agent execution unavailable."
 CONTEXT = "No model input yet: :context shows the model input of the last request."
 HISTORY = ":history is not available yet: it arrives with M0.9 (#17)."
 # `:status` prints a block whose FIRST line is `nl-shell <version>`. A session adds its own
@@ -34,7 +34,7 @@ USAGE_COMMAND = (
 )
 USAGE_ASK = "Usage: ?<question> asks a question in ask mode."
 USAGE_PROPOSE = "Usage: @<request> asks for one proposed shell command."
-USAGE_AGENT = "Usage: @@<goal> hands a goal to the agent loop (arrives with M0.6b, #76)."
+USAGE_AGENT = "Usage: @@<goal> hands a goal to the agent loop."
 USAGE_META = (
     "Usage: :<name> runs a meta-command. "
     "Known: :context, :history, :status, :quit, :exit."
@@ -44,7 +44,7 @@ REPLY_NAMES = {
     COMMAND: "command",
     NATURAL_LANGUAGE: "natural-language",
     ASK: "ask",
-    AGENT: "agent-reserved",
+    AGENT: "agent-unavailable",
     CONTEXT: "context",
     HISTORY: "history",
     STATUS: "status",
