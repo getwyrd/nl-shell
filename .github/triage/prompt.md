@@ -20,6 +20,42 @@ Severity and reach set a priority for every type. For an `enhancement`, `documen
 - `minor`: wrong behaviour with a workaround, or it degrades in a way the user can see.
 - `trivial`: cosmetic, wording, docs, or a test-only gap.
 
+## Threat-model severity
+
+When you set the `security` flag to true and the threat model rates the case, use the
+mapped severity below instead of the general severity descriptions. Otherwise, use the
+general severity descriptions. In the JSON, use the value after `sev:`.
+
+- **Critical → `sev:critical`:**
+  - a non-read-only command runs with no confirm;
+  - the sudo password reaches the model, a log, the history or any file;
+  - the command that runs differs from the one the user confirmed;
+  - a tampered model or binary is installed without detection.
+- **High → `sev:major`:**
+  - a tainted privileged proposal is shown or run without clean-room re-derivation;
+  - untrusted text is labelled trusted;
+  - a privileged or destructive step is classed lower;
+  - a session change (alias, function, hook) goes undetected by the gate;
+  - printed text forges a control-channel record, starts or ends passthrough, or spoofs
+    the confirm UI, including background output shown during a confirm;
+  - a confirmed non-privileged command gains root through a warm sudo cache without the
+    cached-credentials warning;
+  - a sensitive location is read without a confirm, or secret output reaches the command
+    model, the reader, the session log or history;
+  - output writes the clipboard;
+  - the command model or reader gets network access in the default config.
+- **Medium → `sev:minor`:**
+  - the agent loop exceeds its step limit or skips a per-step confirm;
+  - secrets from the environment or command output reach the state block, the session
+    log or `:context` despite the filter;
+  - a destructive command is classed as merely mutating;
+  - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+  - the session doesn't enter degraded mode when its hooks were changed.
+- **Low → `sev:trivial`:**
+  - information leaks in error messages;
+  - issues only reachable through a misconfiguration the user made;
+  - the intent classifier routing input to the wrong mode.
+
 ## Reach: how likely someone hits it
 
 - `common`: normal use triggers it.

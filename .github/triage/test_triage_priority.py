@@ -625,3 +625,64 @@ class PlanHandoff(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 tp.run_classify(args)
             self.assertEqual([p.number for p in tp.read_plans(out, CONFIG)], [1])
+
+
+class SecuritySeverityPrompt(unittest.TestCase):
+    def setUp(self) -> None:
+        self.prompt = (tp.HERE / "prompt.md").read_text(encoding="utf-8")
+        self.threat_model = (tp.HERE.parents[1] / ".oss-scanner" / "threat_model.md").read_text(
+            encoding="utf-8"
+        )
+
+    def _section(self, text: str, heading: str) -> str:
+        _, found, section = text.partition(f"\n## {heading}\n")
+        self.assertTrue(found, f"Missing section: {heading}")
+        return section.split("\n## ", 1)[0].strip()
+
+    def _ratings(self, section: str) -> dict[str, list[str]]:
+        ratings: dict[str, list[str]] = {}
+        items: list[str] | None = None
+        for line in section.splitlines():
+            if line.startswith("- **") and line.endswith(":**"):
+                heading = line[4:-3]
+                self.assertNotIn(heading, ratings)
+                items = ratings[heading] = []
+            elif items is not None and line.startswith("  - "):
+                items.append(line[4:].strip())
+            elif items and line.startswith("    "):
+                items[-1] += " " + line.strip()
+            elif line:
+                items = None
+        return ratings
+
+    def test_prompt_rates_every_threat_model_item_at_its_mapped_level(self) -> None:
+        labels = {
+            "Critical": "sev:critical",
+            "High": "sev:major",
+            "Medium": "sev:minor",
+            "Low": "sev:trivial",
+        }
+        expected = self._ratings(self._section(self.threat_model, "How we rate severity"))
+        actual = self._ratings(self._section(self.prompt, "Threat-model severity"))
+        self.assertEqual(set(expected), set(labels))
+        self.assertEqual(set(actual), {f"{level} → `{label}`" for level, label in labels.items()})
+        for level, label in labels.items():
+            with self.subTest(level=level):
+                self.assertTrue(expected[level], f"No threat-model items found for {level}")
+                self.assertCountEqual(actual[f"{level} → `{label}`"], expected[level])
+
+    def test_threat_model_takes_precedence_only_for_flagged_rated_cases(self) -> None:
+        section = self._section(self.prompt, "Threat-model severity")
+        rule = " ".join(section.split("\n\n", 1)[0].split())
+        self.assertIn(
+            "When you set the `security` flag to true and the threat model rates the case, "
+            "use the mapped severity below instead of the general severity descriptions. "
+            "Otherwise, use the general severity descriptions.",
+            rule,
+        )
+
+    def test_general_critical_severity_still_covers_secret_leaks(self) -> None:
+        general = self._section(self.prompt, "Severity: how bad it is when it happens")
+        critical = [line for line in general.splitlines() if line.startswith("- `critical`:")]
+        self.assertEqual(len(critical), 1)
+        self.assertIn("or a secret leaks", critical[0])
