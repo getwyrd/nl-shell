@@ -1,5 +1,5 @@
 {
-  "_comment": "Labels for issue priority triage (ADR-0026). The apply job creates any that are missing; it never edits or deletes an existing label. Names, colours and descriptions match the labels already in the repository. Owners map an area to the GitHub login assigned when an issue has no assignee; \"*\" is the fallback.",
+  "_comment": "Labels for issue priority triage (ADR-0026). The apply job creates any that are missing; it never edits or deletes an existing label. Owners map an area to the GitHub login assigned when an issue has no assignee; \"*\" is the fallback.",
   "severity": {
     "sev:critical": {"color": "5c0000", "description": "Unapproved command runs, privilege escalation, data loss, or a secret leaks"},
     "sev:major": {"color": "8b2c2c", "description": "Safety check bypassed or silently off, session ends, or core feature broken with no workaround"},
@@ -17,6 +17,11 @@
     "area:teacher-client": {"color": "0e8a16", "description": "Teacher endpoint client"},
     "area:targets": {"color": "0e8a16", "description": "OS targets and their data (incl. the command provider)"},
     "area:repl": {"color": "0e8a16", "description": "REPL loop and user interaction"},
+    "area:backend": {"color": "0e8a16", "description": "Local model backend (backend.py)"},
+    "area:config": {"color": "0e8a16", "description": "Configuration and defaults (config.py)"},
+    "area:proposals": {"color": "0e8a16", "description": "Model prompts and command proposals (prompts.py, proposal.py)"},
+    "area:packaging": {"color": "0e8a16", "description": "Packaging, installation and distribution"},
+    "area:automation": {"color": "0e8a16", "description": "Maintenance scripts and GitHub Actions (scripts/, .github/workflows)"},
     "area:docs": {"color": "0e8a16", "description": "ADRs, specs, threat model and other docs"},
     "area:tests": {"color": "0e8a16", "description": "Test suite only"}
   },

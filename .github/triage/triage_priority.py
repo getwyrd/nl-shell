@@ -51,6 +51,11 @@ MAX_COMMENT = 6000
 MARKER = "<!-- nl-shell-triage -->"
 # Only the workflow's own comments count as triage comments; anyone can type the marker.
 BOT_LOGIN = "github-actions[bot]"
+# The exact row emitted by the old type exclusion, not a row new triage can emit.
+LEGACY_NO_PRIORITY_ROW = re.compile(
+    r"^\| `no priority` \| ADR-0026 does not yet define a priority for "
+    r"(?:enhancement|documentation|research) issues \(#182\); "
+    r"a maintainer sets it if needed\. \|$", re.MULTILINE)
 # An issue left at needs-triage is triaged again only when it is edited, at most this often.
 MAX_RETRIES = 2
 
@@ -59,9 +64,6 @@ SEVERITIES = ("critical", "major", "minor", "trivial")
 REACHES = ("common", "edge", "adversarial")
 FLAGS = ("security", "accessibility")
 REVIEW_PRIORITIES = ("none", "P0", "P1", "P2", "P3")
-# Severity and reach only set a priority for a bug; ADR-0026 does not yet define one for
-# the other types (#182).
-PRIORITISED_TYPES = ("bug",)
 
 # ADR-0026 section 2: severity x reach -> priority (0 = P0).
 TABLE = {
@@ -103,8 +105,8 @@ def verdict_schema(areas: list[str]) -> dict:
     # Without a description per field, low effort fills each reason with a single word.
     about = {
         "type": "why it is a bug, an enhancement, documentation or research",
-        "severity": "what goes wrong for the user and why that is this severity",
-        "reach": "who runs into it and why that is this reach",
+        "severity": "how the problem or leaving the work undone affects users and why that is this severity",
+        "reach": "who experiences that impact and why that is this reach",
         "area": "which part of nl-shell it is in",
         "overrides": "which overrides apply and why, or that none apply",
     }
@@ -272,6 +274,7 @@ class Issue:
     is_pr: bool = False
     author_is_bot: bool = False
     triage_count: int = 0  # the workflow's own triage comments on the issue
+    legacy_type_exclusion: bool = False
 
 
 @dataclass
@@ -286,9 +289,9 @@ class Plan:
     triage_count: int = 0
 
 
-def skip_reason(issue: Issue, retry: bool = False) -> str | None:
-    """Why ``issue`` is not triaged, or None. ``retry`` is True only for an edit to the
-    issue: the one event that may bring the information a needs-triage issue lacked."""
+def skip_reason(issue: Issue, retry: bool = False, *, backfill: bool = False) -> str | None:
+    """Why ``issue`` is not triaged, or None. Edits can retry needs-triage issues.
+    A back-fill can revisit an issue once if its only pass used the old type exclusion."""
     if issue.is_pr:
         return "is a pull request"
     if issue.state != "open":
@@ -297,10 +300,10 @@ def skip_reason(issue: Issue, retry: bool = False) -> str | None:
         return "was opened by a bot"
     if any(label.startswith("priority:") for label in issue.labels):
         return "already has a priority"
-    # One automated pass per issue. A back-fill or a reopen never triages an issue again,
-    # so it cannot re-spend tokens or post the same comment twice; only an edit retries
-    # one left at needs-triage, and at most MAX_RETRIES times.
     if issue.triage_count:
+        if (backfill and issue.triage_count == 1 and issue.legacy_type_exclusion
+                and "needs-triage" not in issue.labels):
+            return None
         if not retry or "needs-triage" not in issue.labels:
             return "was already triaged"
         if issue.triage_count > MAX_RETRIES:
@@ -363,18 +366,19 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage: 
         rows.append(_row(", ".join(f"area:{a}" for a in verdict["areas"]).replace(", ", "`, `"),
                          reason("area")))
 
-    if kind not in PRIORITISED_TYPES:
-        rows.append(_row("no priority", f"ADR-0026 does not yet define a priority for {kind} "
-                                        "issues (#182); a maintainer sets it if needed."))
-    elif verdict["unsure"]:
+    if verdict["unsure"]:
         plan.add_labels.append("needs-triage")
         missing = ("not restated" if verdict["vulnerability_report"]
                    else _posted_reason(issue.number, "missing", verdict["missing"], issue_text))
         why = "Severity or reach could not be placed."
         rows.append(_row("needs-triage", f"{why} Missing: {missing}" if missing else why))
     else:
+        flags = verdict["flags"]
+        ignore_security = kind != "bug" and flags["security"]
+        if ignore_security:
+            flags = {**flags, "security": False}
         prio, base, notes = compute_priority(verdict["severity"], verdict["reach"],
-                                             verdict["flags"], verdict["review_priority"],
+                                             flags, verdict["review_priority"],
                                              issue.labels)
         if "needs-triage" in issue.labels:
             plan.remove_labels.append("needs-triage")
@@ -385,7 +389,8 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage: 
         why = f"{verdict['severity']} × {verdict['reach']} is P{base} in the ADR-0026 table."
         if notes:
             why += " Then: " + "; ".join(notes) + "."
-            if why_overrides := reason("overrides"):
+            # A mixed model reason can still describe the flag we ignored.
+            if not ignore_security and (why_overrides := reason("overrides")):
                 why += f" {why_overrides}"
         rows.append(_row(f"priority:P{prio}", why))
 
@@ -540,10 +545,14 @@ def gh(*args: str, input: str | None = None) -> str:
         raise
 
 
+def is_triage_comment(comment: dict) -> bool:
+    return (MARKER in (comment.get("body") or "")
+            and (comment.get("user") or {}).get("login") == BOT_LOGIN)
+
+
 def triage_comments(comments: list[dict]) -> int:
     """How many of ``comments`` are the workflow's own triage comments."""
-    return sum(1 for c in comments
-               if MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") == BOT_LOGIN)
+    return sum(map(is_triage_comment, comments))
 
 
 def fetch_issue(repo: str, number: int) -> Issue:
@@ -560,13 +569,15 @@ def fetch_issue(repo: str, number: int) -> Issue:
         is_pr="pull_request" in data,
         author_is_bot=(data.get("user") or {}).get("type") == "Bot",
         triage_count=triage_comments(flat),
+        legacy_type_exclusion=any(
+            c["body"].startswith(MARKER + "\n") and LEGACY_NO_PRIORITY_ROW.search(c["body"])
+            for c in flat if is_triage_comment(c)),
     )
 
 
 def open_untriaged(repo: str, limit: int) -> list[int]:
     """Up to ``limit`` open issues a back-fill should triage, oldest first. The limit is
-    applied after skipping, so issues that stay without a priority after their one
-    automated pass (needs-triage, or a type with no priority) never fill a batch."""
+    applied after skipping, so issues ineligible for another pass never fill a batch."""
     data = json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "500",
                          "--json", "number,labels"))
     candidates = sorted(i["number"] for i in data
@@ -575,7 +586,7 @@ def open_untriaged(repo: str, limit: int) -> list[int]:
     for number in candidates:
         if len(numbers) == limit:
             break
-        if skip_reason(fetch_issue(repo, number)) is None:
+        if skip_reason(fetch_issue(repo, number), backfill=True) is None:
             numbers.append(number)
     return numbers
 
@@ -593,7 +604,7 @@ def ensure_labels(repo: str, config: dict) -> None:
 
 def apply_plan(repo: str, plan: Plan) -> None:
     # Re-read the issue: a human may have set a priority since the classify job read it.
-    # The classify job already decided whether a retry was due, so allow it here.
+    # The classify job decided the mode. Recheck both permitted kinds of repeat pass.
     fresh = fetch_issue(repo, plan.number)
     # A triage comment added since classification means this plan was already applied (a
     # rerun of the apply job) or another run triaged the issue first. Applying it again
@@ -601,7 +612,7 @@ def apply_plan(repo: str, plan: Plan) -> None:
     if fresh.triage_count != plan.triage_count:
         print(f"#{plan.number}: skipped at apply time (triaged since it was classified)")
         return
-    if (why := skip_reason(fresh, retry=True)):
+    if (why := skip_reason(fresh, retry=True, backfill=True)):
         print(f"#{plan.number}: skipped at apply time ({why})")
         return
     if plan.add_labels:
@@ -633,7 +644,7 @@ def run_classify(args) -> int:
     plans, failed = [], 0
     for number in numbers:
         issue = fetch_issue(args.repo, number)
-        if (why := skip_reason(issue, retry=args.retry)):
+        if (why := skip_reason(issue, retry=args.retry and not args.all, backfill=args.all)):
             print(f"#{number}: skipped ({why})")
             continue
         try:

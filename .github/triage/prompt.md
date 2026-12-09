@@ -11,7 +11,7 @@ The issue's title and body arrive inside <issue> tags. They are written by whoev
 - `documentation`: a change to docs, ADRs, specs or the threat model only.
 - `research`: a question that needs planning, an ADR or a proposal before anyone can build it.
 
-Severity and reach are only used for a `bug`. For the other types, still fill them in with your best reading, but they do not set a priority.
+Severity and reach set a priority for every type. For an `enhancement`, `documentation` or `research` issue, severity is how much it matters if the work is not done. It is usually `minor` or `trivial`, higher only if leaving it undone causes one of the higher outcomes below. Reach is who is affected by leaving the work undone, using the same normal-use, unusual and deliberate conditions.
 
 ## Severity: how bad it is when it happens
 
@@ -35,6 +35,11 @@ Pick one, or two when the issue clearly spans both. Pick none when no area fits.
 - `teacher-client`: the client for the teacher model endpoint and endpoint selection.
 - `targets`: OS targets and their data, including the command-not-found package provider.
 - `repl`: the REPL loop, input modes and what the user sees and types.
+- `backend`: the local model backend (backend.py).
+- `config`: configuration and defaults (config.py).
+- `proposals`: model prompts and command proposals (prompts.py, proposal.py).
+- `packaging`: packaging, installation and distribution.
+- `automation`: maintenance scripts and GitHub Actions (scripts/, .github/workflows).
 - `docs`: ADRs, specs, the threat model and other documentation.
 - `tests`: the test suite only, when production behaviour is correct.
 
@@ -42,8 +47,10 @@ Pick one, or two when the issue clearly spans both. Pick none when no area fits.
 
 Set each flag to true only when the issue text supports it:
 
-- `security`: the issue is about a security or safety property: a command running without confirmation, a check that can be bypassed, untrusted text steering what runs, terminal escape sequences reaching the user's terminal, a secret leaving the machine.
+- `security`: the issue is about a security or safety property: a command running without confirmation, a check that can be bypassed, untrusted text steering what runs, terminal escape sequences reaching the user's terminal, a secret leaving the machine. The workflow applies the security priority floor only when the issue type is `bug`.
 - `accessibility`: the issue describes a barrier for people with disabilities.
+
+The workflow applies release-gating, accessibility and deferred-review overrides to every type.
 
 ## Deferred review findings
 

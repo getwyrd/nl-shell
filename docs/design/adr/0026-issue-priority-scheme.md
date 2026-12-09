@@ -35,6 +35,12 @@ triages; section 4 adds what an automated triager may and may not do.
 
 ### 1. Labels describing the issue
 
+Severity and reach apply to every type. For an `enhancement`, `documentation` or
+`research` issue, severity is how much it matters if the work is not done. It is
+usually `minor` or `trivial`, and higher only if leaving it undone causes one of the
+higher outcomes below. Reach is how many users that absence affects, using the same
+normal-use, unusual and deliberate conditions.
+
 **Severity: how bad it is when it happens**
 
 | Label | Meaning |
@@ -44,6 +50,11 @@ triages; section 4 adds what an automated triager may and may not do.
 | `sev:minor` | Wrong behaviour with a workaround, or it degrades in a way the user can see |
 | `sev:trivial` | Cosmetic, wording, docs, or a test-only gap |
 
+For security reports, use the [threat model's severity](../../../.oss-scanner/threat_model.md#how-we-rate-severity):
+Critical maps to `sev:critical`, High to `sev:major`, Medium to `sev:minor`, and Low to
+`sev:trivial`. If the general descriptions above and the threat model disagree on a
+security report, the threat model governs. Apply only the one mapped severity label.
+
 **Reach: how likely someone hits it**
 
 | Label | Meaning |
@@ -52,12 +63,17 @@ triages; section 4 adds what an automated triager may and may not do.
 | `reach:edge` | Needs an unusual setup, input or timing |
 | `reach:adversarial` | Only triggers when someone sets it up on purpose (crafted output, a hostile `.bashrc`, a hostile server) |
 
-**Area: where the bug lives** (for routing and assignment)
+**Area: where the issue lives** (for routing and assignment)
 
 `area:session`, `area:terminal`, `area:teacher-client`, `area:targets`, `area:repl`,
-`area:docs`, `area:tests`, following the source folders.
+`area:docs` and `area:tests` follow the source folders and their responsibilities.
+Use `area:backend` for `backend.py`, `area:config` for `config.py`,
+`area:proposals` for `prompts.py` and `proposal.py`, `area:packaging` for packaging
+and installation, and `area:automation` for `scripts/` and `.github/workflows`.
 
 ### 2. Priority from severity and reach
+
+Use the same table for every issue type.
 
 | | common | edge | adversarial |
 |---|---|---|---|
@@ -80,11 +96,12 @@ review finding or a bug report produced the issue.
 ### 3. Overrides
 
 - **Security or safety bugs get at least P1, even when `reach:adversarial`.** In a shell
-  that runs commands, a bypass that needs an attacker is still the main threat.
-- **`release-gating` means at least P1**, whatever the table says.
-- **`accessibility` barriers get at least P2.**
+  that runs commands, a bypass that needs an attacker is still the main threat. This
+  override does not apply to enhancements, documentation or research.
+- **`release-gating` means at least P1** for every type, whatever the table says.
+- **`accessibility` barriers get at least P2** for every type.
 - **Deferred review findings** keep the review's priority, unless the triager can show the
-  PR changed the impact.
+  PR changed the impact. This applies to every type.
 - **When unsure, leave the priority off.** If the triager can't place severity or reach,
   they set `needs-triage` and say what is missing. Never guess a lower priority.
 
@@ -93,7 +110,8 @@ review finding or a bug report produced the issue.
 When a bot triages, it does this on each new issue:
 
 1. Set type (`bug`, `enhancement`, `documentation`, or `research`), plus severity, reach,
-   area, and a `priority:*` label.
+   area, and a `priority:*` label. If severity or reach cannot be placed, set
+   `needs-triage` and explain what is missing instead of guessing those labels.
 2. Post a comment with one line of reasoning for each label, so the maintainer can check
    the call quickly.
 3. Assign by area from a fixed owner table. With one maintainer that is the maintainer, or
@@ -101,6 +119,12 @@ When a bot triages, it does this on each new issue:
 4. Leave the milestone empty. Setting it stays the maintainer's decision. The `new` label
    therefore stays on until the maintainer sets a milestone, as the Issue triage workflow
    already does.
+
+An issue normally gets one automated pass. An edit may retry a `needs-triage` issue
+at most twice. A back-fill may revisit an open issue with no `priority:*` or
+`needs-triage` label once, and only if its sole workflow triage comment says the old
+scheme omitted a priority for its type. Back-fills do not revisit it after the second
+triage comment, even if a priority label is later removed.
 
 The bot reads issue text, which anyone can write, so it is untrusted input. GitHub's
 permissions cannot draw the line we want: the `issues: write` permission that adding a
