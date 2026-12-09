@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import triage_priority as tp  # noqa: E402
@@ -266,6 +267,66 @@ class Backfill(unittest.TestCase):
         finally:
             tp.gh, tp.fetch_issue = old_gh, old_fetch
 
+    def test_only_legacy_type_exclusions_get_one_backfill_pass(self) -> None:
+        bot = {"login": tp.BOT_LOGIN}
+        legacy = {
+            "body": "<!-- nl-shell-triage -->\n"
+                    "| `no priority` | ADR-0026 does not yet define a priority for enhancement "
+                    "issues (#182); a maintainer sets it if needed. |\n",
+            "user": bot,
+        }
+        issues = {
+            1: ([legacy], []),
+            2: ([legacy], ["priority:P2"]),
+            3: ([legacy], ["needs-triage"]),
+            4: ([legacy, {"body": tp.MARKER + "\nSecond triage.", "user": bot}], []),
+            5: ([{**legacy, "user": {"login": "contributor"}},
+                 {"body": tp.MARKER + "\nOrdinary triage.", "user": bot}], []),
+            6: ([], []),
+        }
+
+        def gh(*args, input=None):
+            if args[:2] == ("issue", "list"):
+                return json.dumps([{"number": n, "labels": [{"name": l} for l in labels]}
+                                   for n, (_, labels) in issues.items()])
+            if args[0] == "api":
+                if args[-1].endswith("/comments"):
+                    return json.dumps([issues[int(args[-1].split("/")[-2])][0]])
+                labels = issues[int(args[-1].split("/")[-1])][1]
+                return json.dumps({"labels": [{"name": l} for l in labels]})
+            comments, labels = issues[int(args[2])]
+            if args[1] == "comment":
+                comments.append({"body": input, "user": bot})
+            if "--add-label" in args:
+                labels.extend(args[-1].split(","))
+            return ""
+
+        sdk = types.ModuleType("anthropic")
+        sdk.Anthropic = lambda **kw: None
+        result = tp.Result(tp.validate(verdict(type="enhancement"), AREAS), None, "m", "u")
+        with patch.object(tp, "gh", side_effect=gh), patch.dict(sys.modules, anthropic=sdk), \
+                patch.object(tp, "classify_issue", return_value=(result, False)) as classify, \
+                tempfile.TemporaryDirectory() as d:
+            args = argparse.Namespace(repo="o/r", all=False, issue=1, limit=1, retry=False,
+                                      dry_run=False, out=str(Path(d) / "plan.json"))
+            self.assertEqual(tp.run_classify(args), 0)
+            classify.assert_not_called()
+            args.all = True
+            self.assertEqual(tp.run_classify(args), 0)
+            classify.assert_called_once()
+            self.assertEqual(classify.call_args.args[2].number, 1)
+            [p] = tp.read_plans(Path(args.out), CONFIG)
+            self.assertEqual(p.triage_count, 1)
+            tp.apply_plan("o/r", p)
+            self.assertIn("priority:P1", issues[1][1])
+            self.assertEqual(len(issues[1][0]), 2)
+
+            # Even without a priority, two bot comments disqualify another back-fill.
+            issues[1][1].remove("priority:P1")
+            tp.apply_plan("o/r", p)
+            self.assertEqual(len(issues[1][0]), 2)
+            self.assertEqual(tp.open_untriaged("o/r", 20), [6])
+
 
 class ClearsNeedsTriage(unittest.TestCase):
     def test_a_placed_priority_clears_needs_triage(self) -> None:
@@ -309,22 +370,56 @@ class BuildPlan(unittest.TestCase):
     def test_no_type_note_when_the_label_agrees(self) -> None:
         self.assertNotIn("reads more like", plan(i=issue(labels={"bug"})).comment)
 
-    def test_non_bug_types_get_no_priority(self) -> None:
+    def test_non_bug_types_get_table_priority(self) -> None:
         for kind in ("enhancement", "documentation", "research"):
             with self.subTest(kind=kind):
-                p = plan(type=kind)
-                self.assertIn(kind, p.add_labels)
-                self.assertFalse(any(l.startswith(("priority:", "sev:", "reach:")) for l in p.add_labels))
-                self.assertIn("#182", p.comment)
+                p = plan(type=kind, severity="minor", reach="edge")
+                self.assertEqual(p.add_labels, [kind, "area:session", "sev:minor", "reach:edge",
+                                                "priority:P3"])
+                self.assertNotIn("does not yet define a priority", p.comment)
 
     def test_existing_non_bug_label_wins_over_a_bug_verdict(self) -> None:
-        p = plan(i=issue(labels={"documentation"}))
-        self.assertFalse(any(l.startswith("priority:") for l in p.add_labels))
+        p = plan(i=issue(labels={"documentation"}), severity="trivial", reach="adversarial",
+                 flags=dict(NO_FLAGS, security=True))
+        self.assertNotIn("bug", p.add_labels)
+        self.assertIn("priority:P3", p.add_labels)
+        self.assertNotIn("security or safety bug", p.comment)
+
+    def test_security_floor_is_only_for_bugs(self) -> None:
+        for kind, expected in (("bug", "P1"), ("enhancement", "P3"),
+                               ("documentation", "P3"), ("research", "P3")):
+            with self.subTest(kind=kind):
+                p = plan(type=kind, severity="trivial", reach="adversarial",
+                         flags=dict(NO_FLAGS, security=True))
+                self.assertIn(f"priority:{expected}", p.add_labels)
+                self.assertEqual("security or safety bug" in p.comment, kind == "bug")
+
+    def test_non_bug_security_flag_preserves_other_overrides(self) -> None:
+        reasons = dict(verdict()["reasons"],
+                       overrides="This is a security or safety bug as well.")
+        cases = [
+            ({"release-gating"}, False, "none", "P1", "release-gating (at least P1)"),
+            ({"accessibility"}, False, "none", "P2", "accessibility barrier (at least P2)"),
+            (set(), True, "none", "P2", "accessibility barrier (at least P2)"),
+            (set(), False, "P2", "P2", "kept the deferred review's P2"),
+        ]
+        for labels, accessibility, review, expected, note in cases:
+            with self.subTest(labels=labels, accessibility=accessibility, review=review):
+                p = plan(i=issue(labels=labels), type="enhancement", severity="trivial",
+                         reach="adversarial", flags=dict(security=True, accessibility=accessibility),
+                         review_priority=review, reasons=reasons)
+                self.assertIn(f"priority:{expected}", p.add_labels)
+                self.assertIn(note, p.comment)
+                self.assertNotIn("security or safety bug", p.comment)
 
     def test_unsure_sets_needs_triage_and_no_priority(self) -> None:
-        p = plan(unsure=True, missing="Which bash version the session ran.")
-        self.assertIn("needs-triage", p.add_labels)
-        self.assertFalse(any(l.startswith(("priority:", "sev:", "reach:")) for l in p.add_labels))
+        for kind in ("bug", "enhancement", "documentation", "research"):
+            with self.subTest(kind=kind):
+                p = plan(type=kind, unsure=True, missing="Which bash version the session ran.")
+                self.assertIn("needs-triage", p.add_labels)
+                self.assertIn("Missing: Which bash version", p.comment)
+                self.assertFalse(any(l.startswith(("priority:", "sev:", "reach:"))
+                                     for l in p.add_labels))
 
     def test_override_is_explained(self) -> None:
         p = plan(severity="major", reach="adversarial", flags=dict(NO_FLAGS, security=True))
@@ -530,3 +625,64 @@ class PlanHandoff(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 tp.run_classify(args)
             self.assertEqual([p.number for p in tp.read_plans(out, CONFIG)], [1])
+
+
+class SecuritySeverityPrompt(unittest.TestCase):
+    def setUp(self) -> None:
+        self.prompt = (tp.HERE / "prompt.md").read_text(encoding="utf-8")
+        self.threat_model = (tp.HERE.parents[1] / ".oss-scanner" / "threat_model.md").read_text(
+            encoding="utf-8"
+        )
+
+    def _section(self, text: str, heading: str) -> str:
+        _, found, section = text.partition(f"\n## {heading}\n")
+        self.assertTrue(found, f"Missing section: {heading}")
+        return section.split("\n## ", 1)[0].strip()
+
+    def _ratings(self, section: str) -> dict[str, list[str]]:
+        ratings: dict[str, list[str]] = {}
+        items: list[str] | None = None
+        for line in section.splitlines():
+            if line.startswith("- **") and line.endswith(":**"):
+                heading = line[4:-3]
+                self.assertNotIn(heading, ratings)
+                items = ratings[heading] = []
+            elif items is not None and line.startswith("  - "):
+                items.append(line[4:].strip())
+            elif items and line.startswith("    "):
+                items[-1] += " " + line.strip()
+            elif line:
+                items = None
+        return ratings
+
+    def test_prompt_rates_every_threat_model_item_at_its_mapped_level(self) -> None:
+        labels = {
+            "Critical": "sev:critical",
+            "High": "sev:major",
+            "Medium": "sev:minor",
+            "Low": "sev:trivial",
+        }
+        expected = self._ratings(self._section(self.threat_model, "How we rate severity"))
+        actual = self._ratings(self._section(self.prompt, "Threat-model severity"))
+        self.assertEqual(set(expected), set(labels))
+        self.assertEqual(set(actual), {f"{level} → `{label}`" for level, label in labels.items()})
+        for level, label in labels.items():
+            with self.subTest(level=level):
+                self.assertTrue(expected[level], f"No threat-model items found for {level}")
+                self.assertCountEqual(actual[f"{level} → `{label}`"], expected[level])
+
+    def test_threat_model_takes_precedence_only_for_flagged_rated_cases(self) -> None:
+        section = self._section(self.prompt, "Threat-model severity")
+        rule = " ".join(section.split("\n\n", 1)[0].split())
+        self.assertIn(
+            "When you set the `security` flag to true and the threat model rates the case, "
+            "use the mapped severity below instead of the general severity descriptions. "
+            "Otherwise, use the general severity descriptions.",
+            rule,
+        )
+
+    def test_general_critical_severity_still_covers_secret_leaks(self) -> None:
+        general = self._section(self.prompt, "Severity: how bad it is when it happens")
+        critical = [line for line in general.splitlines() if line.startswith("- `critical`:")]
+        self.assertEqual(len(critical), 1)
+        self.assertIn("or a secret leaks", critical[0])

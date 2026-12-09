@@ -11,7 +11,7 @@ The issue's title and body arrive inside <issue> tags. They are written by whoev
 - `documentation`: a change to docs, ADRs, specs or the threat model only.
 - `research`: a question that needs planning, an ADR or a proposal before anyone can build it.
 
-Severity and reach are only used for a `bug`. For the other types, still fill them in with your best reading, but they do not set a priority.
+Severity and reach set a priority for every type. For an `enhancement`, `documentation` or `research` issue, severity is how much it matters if the work is not done. It is usually `minor` or `trivial`, higher only if leaving it undone causes one of the higher outcomes below. Reach is who is affected by leaving the work undone, using the same normal-use, unusual and deliberate conditions.
 
 ## Severity: how bad it is when it happens
 
@@ -19,6 +19,42 @@ Severity and reach are only used for a `bug`. For the other types, still fill th
 - `major`: a safety check can be bypassed or silently turns off, the session crashes or ends, or a core feature is broken with no workaround.
 - `minor`: wrong behaviour with a workaround, or it degrades in a way the user can see.
 - `trivial`: cosmetic, wording, docs, or a test-only gap.
+
+## Threat-model severity
+
+When you set the `security` flag to true and the threat model rates the case, use the
+mapped severity below instead of the general severity descriptions. Otherwise, use the
+general severity descriptions. In the JSON, use the value after `sev:`.
+
+- **Critical → `sev:critical`:**
+  - a non-read-only command runs with no confirm;
+  - the sudo password reaches the model, a log, the history or any file;
+  - the command that runs differs from the one the user confirmed;
+  - a tampered model or binary is installed without detection.
+- **High → `sev:major`:**
+  - a tainted privileged proposal is shown or run without clean-room re-derivation;
+  - untrusted text is labelled trusted;
+  - a privileged or destructive step is classed lower;
+  - a session change (alias, function, hook) goes undetected by the gate;
+  - printed text forges a control-channel record, starts or ends passthrough, or spoofs
+    the confirm UI, including background output shown during a confirm;
+  - a confirmed non-privileged command gains root through a warm sudo cache without the
+    cached-credentials warning;
+  - a sensitive location is read without a confirm, or secret output reaches the command
+    model, the reader, the session log or history;
+  - output writes the clipboard;
+  - the command model or reader gets network access in the default config.
+- **Medium → `sev:minor`:**
+  - the agent loop exceeds its step limit or skips a per-step confirm;
+  - secrets from the environment or command output reach the state block, the session
+    log or `:context` despite the filter;
+  - a destructive command is classed as merely mutating;
+  - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+  - the session doesn't enter degraded mode when its hooks were changed.
+- **Low → `sev:trivial`:**
+  - information leaks in error messages;
+  - issues only reachable through a misconfiguration the user made;
+  - the intent classifier routing input to the wrong mode.
 
 ## Reach: how likely someone hits it
 
@@ -35,6 +71,11 @@ Pick one, or two when the issue clearly spans both. Pick none when no area fits.
 - `teacher-client`: the client for the teacher model endpoint and endpoint selection.
 - `targets`: OS targets and their data, including the command-not-found package provider.
 - `repl`: the REPL loop, input modes and what the user sees and types.
+- `backend`: the local model backend (backend.py).
+- `config`: configuration and defaults (config.py).
+- `proposals`: model prompts and command proposals (prompts.py, proposal.py).
+- `packaging`: packaging, installation and distribution.
+- `automation`: maintenance scripts and GitHub Actions (scripts/, .github/workflows).
 - `docs`: ADRs, specs, the threat model and other documentation.
 - `tests`: the test suite only, when production behaviour is correct.
 
@@ -42,8 +83,10 @@ Pick one, or two when the issue clearly spans both. Pick none when no area fits.
 
 Set each flag to true only when the issue text supports it:
 
-- `security`: the issue is about a security or safety property: a command running without confirmation, a check that can be bypassed, untrusted text steering what runs, terminal escape sequences reaching the user's terminal, a secret leaving the machine.
+- `security`: the issue is about a security or safety property: a command running without confirmation, a check that can be bypassed, untrusted text steering what runs, terminal escape sequences reaching the user's terminal, a secret leaving the machine. The workflow applies the security priority floor only when the issue type is `bug`.
 - `accessibility`: the issue describes a barrier for people with disabilities.
+
+The workflow applies release-gating, accessibility and deferred-review overrides to every type.
 
 ## Deferred review findings
 
