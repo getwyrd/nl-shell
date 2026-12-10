@@ -17,8 +17,8 @@ dependencies = [
     # The policy gate's parser and walker (spec policy-gate/v1 §1.2, ADR-0029): pinned
     # exactly, because the gate's rules depend on how they read bash. The tree-sitter pins
     # MUST equal the ones this bashwalker version requires.
-    "bashwalker==0.1.5",
-    "tree-sitter==0.26.1",
+    "bashwalker==0.2.0",
+    "tree-sitter==0.27.0",
     "tree-sitter-bash==0.25.1",
 ]
 

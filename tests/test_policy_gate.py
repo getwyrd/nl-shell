@@ -245,6 +245,8 @@ KIND_COVERAGE = [
     "for ((i=0; i<3; i++)); do echo $i; done",
     "echo $(( a ? b : c )) $(( (1+2) )) $(( -x )) $(( x++ ))",
     "[[ $x =~ ^a ]] && [[ -n x ]] && [ -f x ]",
+    '[ "$(rm x)" = y ]',
+    "if [ -f x ]; then :; fi",
     'echo $"x" ${a[0]} ${x:-y} $? {a,b}',
     "case x in @(a|b)) :;; esac",
     "a=(1 2); b=1 c=2; ! true",
@@ -339,6 +341,9 @@ def _tree_counts(command: str) -> tuple[int, set[str]]:
         if node.is_named:
             kinds.add("ERROR" if node.is_error else node.type)
             if node.type in ("command", "declaration_command", "unset_command"):
+                count += 1
+            elif node.type == "test_command" and node.child(0).type == "[":
+                # [ is a command, while [[ is a bash conditional construct.
                 count += 1
         stack.extend(node.children)
     return count, kinds
