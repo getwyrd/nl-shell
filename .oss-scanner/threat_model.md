@@ -208,11 +208,13 @@ Trusted:
   tree is trusted only with no `ERROR` or `MISSING` node and none of the features
   tree-sitter-bash reads differently from bash (backslash-newline outside single quotes,
   a here-doc delimiter that is not a plain or fully quoted word, `<<-`, two here-docs
-  started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`); otherwise a
-  proposal is rejected, typed input is at least `mutating` ("unparseable"), every
-  redirect except the §2 exempt forms, here-docs and parsed here-strings is rejected,
-  and no stdin fact is kept. (2) Every named node is walked exactly once and every simple command
-  gives one invocation, checked on every classification; a node kind with no handler,
+  started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`). The pinned
+  bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
+  For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
+  ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
+  here-strings is rejected, and no stdin fact is kept. (2) Every named node is walked
+  exactly once and every simple command gives one invocation, checked on every
+  classification; a node kind with no handler,
   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
   class"). (3) Stdin is `terminal`, `pipe`, `file` or `literal` only in the listed
   forms, else `unknown`, which consumers treat as the worst case; a command that can
