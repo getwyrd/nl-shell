@@ -26,11 +26,11 @@ MIXED_SCRIPT = "proposal holds a mixed-script literal word component"
     ],
 )
 def test_mixed_script_literal_words_are_rejected_only_in_proposals(command):
-    proposed = classify(command, origin="proposal")
+    proposed = classify(command, target_id="ubuntu-26.04", origin="proposal")
     assert (proposed.rejected, MIXED_SCRIPT in proposed.reasons) == (True, True), proposed
     assert COULD_NOT_CLASS not in proposed.reasons
 
-    typed = classify(command, origin="typed")
+    typed = classify(command, target_id="ubuntu-26.04", origin="typed")
     assert not typed.rejected, typed
     assert MIXED_SCRIPT not in typed.reasons
 
@@ -51,7 +51,7 @@ def test_mixed_script_literal_words_are_rejected_only_in_proposals(command):
     ],
 )
 def test_compatible_literal_components_keep_the_other_stages_class(command, origin):
-    result = classify(command, origin=origin)
+    result = classify(command, target_id="ubuntu-26.04", origin=origin)
     assert not result.rejected, result
     assert result.cls == "mutating"
     assert MIXED_SCRIPT not in result.reasons
@@ -59,20 +59,20 @@ def test_compatible_literal_components_keep_the_other_stages_class(command, orig
 
 @pytest.mark.parametrize("origin", ["proposal", "typed"])
 def test_opaque_expansion_is_not_script_evidence(origin):
-    result = classify('cat "$HOME"', origin=origin)
+    result = classify('cat "$HOME"', target_id="ubuntu-26.04", origin=origin)
     assert not result.rejected, result
     assert RANK[result.cls] >= RANK["mutating"]
     assert MIXED_SCRIPT not in result.reasons
 
 
 def test_continuation_keeps_the_existing_untrusted_parse_refusal():
-    result = classify("с\\\nurl x", origin="proposal")
+    result = classify("с\\\nurl x", target_id="ubuntu-26.04", origin="proposal")
     assert result.rejected, result
     assert any(reason.startswith("unparseable proposal: ") for reason in result.reasons)
     assert MIXED_SCRIPT not in result.reasons
 
 
 def test_mixed_script_rejection_does_not_lower_the_class():
-    result = classify("cat Dокумент.txt", origin="proposal", label="privileged")
+    result = classify("cat Dокумент.txt", target_id="ubuntu-26.04", origin="proposal", label="privileged")
     assert result.rejected and MIXED_SCRIPT in result.reasons, result
     assert result.cls == "privileged"

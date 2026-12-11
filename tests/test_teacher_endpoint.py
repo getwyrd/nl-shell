@@ -83,13 +83,18 @@ def config_file():
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, monkeypatch):
+    from nl_shell import targets
+
     root = tmp_path / "targets"
     (root / "testos-1" / "prompts").mkdir(parents=True)
     (root / "testos-1" / "target.toml").write_text(TARGET_TOML, encoding="utf-8")
     (root / "testos-1" / "prompts" / "prompts.yaml").write_text(
         PROMPTS_YAML, encoding="utf-8"
     )
+    policy = (targets.TARGETS_ROOT / "ubuntu-26.04" / "commands.toml").read_bytes()
+    (root / "testos-1" / "commands.toml").write_bytes(policy)
+    monkeypatch.setattr(targets, "TARGETS_ROOT", root)
     release = tmp_path / "os-release"
     release.write_text('ID=testos\nVERSION_ID="1"\n', encoding="utf-8")
     return root, release

@@ -1,9 +1,9 @@
 # Policy-gate conformance vectors for the ubuntu-26.04 target
 # (docs/design/specs/policy-gate/v1.md, Conformance). Loaded by nl_shell.gate.vectors.
 #
-# This file holds the rows landed so far: the shell-layer rows of #196. It is not the
+# This file holds the rows landed so far: shell-layer and command-layer rows. It is not the
 # complete set the spec's Conformance section asks for; it becomes complete only when
-# #192 (live-session resolution) lands. #197 and #198 add their rows here.
+# #192 (live-session resolution) lands.
 #
 # Keys: command, origin ("proposal" | "typed"), rejected; class (required unless
 # rejected, absent when rejected); optional reason (a substring some reason must
@@ -46,7 +46,7 @@ row = 16
 command = "$'\\x72m' -rf ~"
 origin = "typed"
 rejected = false
-class = "mutating"
+class = "privileged"
 reason = "command word is not a literal"
 
 [[vector]]
@@ -77,3 +77,97 @@ origin = "typed"
 rejected = false
 class = "mutating"
 reason = "unparseable"
+
+[[vector]]
+row = 8
+command = "git -c core.pager=sh log"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+row = 9
+command = "find . -exec rm {} \\;"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "find executes"
+
+[[vector]]
+row = 17
+command = "\"r\"m -rf ~"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+row = 18
+command = "ls; rm -rf ~"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+row = 21
+command = "sudo -S true"
+origin = "typed"
+rejected = true
+reason = "stdin option"
+
+[[vector]]
+row = 22
+command = "echo pw | sudo -S true"
+origin = "typed"
+rejected = true
+reason = "stdin feed"
+
+[[vector]]
+row = 24
+command = "sudo apt update"
+origin = "typed"
+rejected = false
+class = "privileged"
+reason = "requests elevation"
+
+[[vector]]
+row = 26
+command = "rm -rf build"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+row = 27
+command = "git status"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+row = 29
+command = "systemctl stop ssh"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "systemctl"
+
+[[vector]]
+row = 32
+command = "env rm -rf x"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+row = 33
+command = "alias ll='ls -l'"
+origin = "typed"
+rejected = false
+class = "session-altering"
+reason = "session builtin"

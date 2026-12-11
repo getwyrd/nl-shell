@@ -734,7 +734,7 @@ def run_repl(backend, prompts, *lines):
         return queue.pop(0)
 
     out = io.StringIO()
-    assert Repl(read, out, backend=backend, prompts=prompts).run() == 0
+    assert Repl(read, out, target_id="ubuntu-26.04", backend=backend, prompts=prompts).run() == 0
     assert len(reads) == len(lines) + 1, "every line must be read, then end of input"
     return out.getvalue()
 

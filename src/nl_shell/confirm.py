@@ -42,10 +42,6 @@ class Classifier(Protocol):
     def __call__(self, source: str, *, origin: str, label: str | None) -> Assessment: ...
 
 
-def _classify(source: str, *, origin: str, label: str | None) -> Assessment:
-    return Assessment(gate.classify(source, origin=origin, label=label))
-
-
 def _command_rows(source: str, assessment: Assessment, width: int) -> Iterator[str]:
     if assessment.verdict.cls != "privileged":
         yield from render.command_rows(source, width, ascii_only=True)
@@ -70,7 +66,8 @@ def confirm(
     width: int,
     origin: str = "typed",
     label: str | None = None,
-    classify: Classifier = _classify,
+    target_id: str | None = None,
+    classify: Classifier | None = None,
     edit: Callable[[str], str] | None = None,
     sudo_warm: bool = False,
     background_waiting: bool = False,
@@ -82,7 +79,10 @@ def confirm(
     to cancel. A literal Esc reply cancels. Read-only routing belongs to the caller.
     """
     while True:
-        assessment = classify(source, origin=origin, label=label)
+        if classify is None:
+            assessment = Assessment(gate.classify(source, origin=origin, label=label, target_id=target_id))
+        else:
+            assessment = classify(source, origin=origin, label=label)
         verdict = assessment.verdict
         if verdict.rejected or verdict.cls not in gate.CLASSES:
             print("Command rejected.", file=out)

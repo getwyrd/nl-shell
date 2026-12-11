@@ -100,7 +100,7 @@ def main(
     # The shipped assessment-only CLI has no reason to spawn bash.
     if authority is None:
         return Repl.interactive(
-            status_lines=status_lines, backend=client, prompts=loaded
+            status_lines=status_lines, backend=client, prompts=loaded, target_id=selection.target.id
         ).run()
     session = Session.start()
     try:
@@ -108,6 +108,7 @@ def main(
             status_lines=status_lines,
             backend=client,
             prompts=loaded,
+            target_id=selection.target.id,
             session=session,
             authority=authority,
         ).run()
