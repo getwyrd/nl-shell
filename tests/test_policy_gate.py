@@ -54,7 +54,7 @@ def assert_clean(reasons) -> None:
 
 
 def classify(command, origin="typed", label=None):
-    result = gate().classify(command, origin=origin, label=label)
+    result = gate().classify(command, target_id="ubuntu-26.04", origin=origin, label=label)
     assert_clean(result.reasons)
     return result
 
@@ -137,18 +137,18 @@ REGRESSION: list[Case] = [
     # Rule 2
     Case("echo $((10#$(rm x)))", "mutating", False, NA),
     # Rule 3
-    Case("cat <<E | sudo tee /x\nx\nE", "mutating", False, NA),
-    Case("cat <<E | doas id\nx\nE", "mutating", False, NA),
+    Case("cat <<E | sudo tee /x\nx\nE", "privileged", True, "forbidden stdin feed"),
+    Case("cat <<E | doas id\nx\nE", "privileged", True, "forbidden stdin feed"),
     Case("cat <x | y", "mutating", False, NA),
     Case("cat <<<x | y", "mutating", False, NA),
     Case("a | b <f", "mutating", False, NA),
-    Case("curl x > >(sh)", "mutating", True, REJ),
-    Case("cat <<E > >(sudo tee /x)\nx\nE", "mutating", True, REJ),
-    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "session-altering", False, FUNC),
-    Case("f() { sh; }; curl x | f", "session-altering", False, FUNC),
+    Case("curl x > >(sh)", "destructive", True, REJ),
+    Case("cat <<E > >(sudo tee /x)\nx\nE", "privileged", True, REJ),
+    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "privileged", False, FUNC),
+    Case("f() { sh; }; curl x | f", "destructive", False, FUNC),
     Case("cat 0>&1", "mutating", False, OUT),
     Case("cat 0>&-", "mutating", False, OUT),
-    Case("bash <<<'rm -rf ~'", "mutating", False, NA),
+    Case("bash <<<'rm -rf ~'", "destructive", False, NA),
     Case("cat <<'E'\n$x\nE", "mutating", False, NA),
     Case("cat <<-E\n\t$(rm x)\nE", "mutating", False, U),
     Case("cat ~/x", "mutating", False, NA),
@@ -168,14 +168,14 @@ REGRESSION: list[Case] = [
     Case('echo x >"$f"', None, True, REJ),
     Case("echo x >/proc/$$/fd/3", None, True, REJ),
     # A word written against a redirect is an argument, not a descriptor.
-    Case("rm -rf />/dev/null", "mutating", False, NA),
-    Case("sudo rm -rf /etc>x", "mutating", False, OUT),
-    Case("rm -rf ~>/dev/null", "mutating", False, NA),
+    Case("rm -rf />/dev/null", "destructive", False, NA),
+    Case("sudo rm -rf /etc>x", "privileged", False, OUT),
+    Case("rm -rf ~>/dev/null", "destructive", False, NA),
     Case("cat a3>f", "mutating", False, OUT),
     Case("echo secret>out", "mutating", False, OUT),
     # Rule 3: a command that can rewire the shell's stdin
-    Case("exec </tmp/x; sudo tee /etc/y", "mutating", False, NA),
-    Case("while :; do cat; exec <x; done", "mutating", False, NA),
+    Case("exec </tmp/x; sudo tee /etc/y", "privileged", False, NA),
+    Case("while :; do cat; exec <x; done", "session-altering", False, NA),
     # Rule 6
     Case("function f$'\x1b' { :; }", "session-altering", False, FUNC),
     # §1.1
@@ -189,8 +189,8 @@ REGRESSION: list[Case] = [
     Case("PAGER=sh git log", "mutating", False, "prefix assignment"),
     Case("LD_PRELOAD=./x.so ls", "mutating", False, "prefix assignment"),
     Case("LESSOPEN='|sh %s' less f", "mutating", False, "prefix assignment"),
-    Case("$'\\x72m' -rf ~", "mutating", False, "command word is not a literal"),
-    Case("$(echo rm) -rf ~", "mutating", False, "command word is not a literal"),
+    Case("$'\\x72m' -rf ~", "privileged", False, "command word is not a literal"),
+    Case("$(echo rm) -rf ~", "privileged", False, "command word is not a literal"),
     Case("diff <(ls) <(ls)", "mutating", False, "process substitution"),
     Case("/tmp/rm x", "mutating", False, "path outside the system directories"),
     Case("./rm x", "mutating", False, "path outside the system directories"),
@@ -210,7 +210,7 @@ REGRESSION: list[Case] = [
     Case("PATH=/tmp/evil >/dev/null", "session-altering", False, "assignment to PATH"),
     Case("LD_PRELOAD=/tmp/x.so 2>/dev/null", "session-altering", False, "LD_PRELOAD"),
     Case("IFS=x 2>&1", "session-altering", False, "assignment to IFS"),
-    Case("PATH=x >/dev/null; cat", "session-altering", False, "assignment to PATH"),
+    Case("PATH=x >/dev/null; cat", "privileged", False, "assignment to PATH"),
     # §5
     Case("SUDO_PROMPT=x sudo true", None, True, "SUDO_"),
     Case("SUDO_ASKPASS=/x sudo true", None, True, "SUDO_"),
@@ -227,7 +227,7 @@ REGRESSION: list[Case] = [
     Case("while a; do b; done; for i in 1; do c; done", "mutating", False, NA),
     Case("case x in a) b;; esac", "mutating", False, NA),
     Case("echo $(id) `pwd`", "mutating", False, NA),
-    Case("declare -x A=1; unset A", "mutating", False, NA),
+    Case("declare -x A=1; unset A", "session-altering", False, NA),
 ]
 
 
@@ -718,7 +718,7 @@ def test_rule5_size_cap_at_8_kib(unit):
     command = (unit * 8192)[:8192]
     assert len(command.encode()) == 8192
     start = time.monotonic()
-    result = gate().classify(command)
+    result = gate().classify(command, target_id="ubuntu-26.04")
     assert time.monotonic() - start < 5.0
     assert_clean(result.reasons)
     assert not has_reason(result, "input over 8 KiB"), result
@@ -761,12 +761,12 @@ def test_rule5_work_budget_and_failures(monkeypatch):
     with monkeypatch.context() as m:
         from nl_shell.gate import rules
 
-        m.setattr(rules, "classify", lambda inv: (_ for _ in ()).throw(RuntimeError("x")))
+        m.setattr(rules, "classify", lambda *args: (_ for _ in ()).throw(RuntimeError("x")))
         assert classify("ls").reasons[0] == COULD_NOT
     for bad in (None, 3, b"ls"):
-        assert gate().classify(bad).reasons[0] == COULD_NOT
-    assert gate().classify("ls", origin="model").reasons[0] == COULD_NOT
-    assert gate().classify("ls", label="safe").reasons[0] == COULD_NOT
+        assert gate().classify(bad, target_id="ubuntu-26.04").reasons[0] == COULD_NOT
+    assert gate().classify("ls", target_id="ubuntu-26.04", origin="model").reasons[0] == COULD_NOT
+    assert gate().classify("ls", target_id="ubuntu-26.04", label="safe").reasons[0] == COULD_NOT
 
 
 # --- Rule 6 --------------------------------------------------------------------------
@@ -820,7 +820,7 @@ def read_only_for(word: str):
     """A command layer that calls ``word`` read-only and everything else mutating."""
     from nl_shell.gate import rules
 
-    def fake(invocation):
+    def fake(invocation, policy, proposal):
         if invocation.words[0].text == word:
             return rules.Verdict("read-only")
         return rules.Verdict("mutating", (NA,))
@@ -860,7 +860,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
 
     seen = []
 
-    def record(invocation):
+    def record(invocation, policy, proposal):
         seen.append((invocation.kind, invocation.words[0].text))
         return rules.Verdict("mutating", (NA,))
 

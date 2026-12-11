@@ -1,0 +1,42 @@
+# These private helpers have no executable help entry point for the reference lane
+# user. The package manifests identify the exact installed builds. They do not
+# describe an empty option grammar.
+[[record]]
+alias = "krb5_child"
+scope = "main"
+package = "sssd-krb5-common"
+version = "2.12.0-1ubuntu5.7"
+source = "/var/lib/dpkg/info/sssd-krb5-common.md5sums"
+digest = "a020fc7e4f7b90f7d755556fc3a47a7f"
+rationale = "The packaged Kerberos child has mode 0750 and the lane user lacks execute access to its usage entry point."
+runtime = "Privileged for both origins. An undeclared option rejects a proposal."
+
+[[record]]
+alias = "ldap_child"
+scope = "main"
+package = "sssd-krb5-common"
+version = "2.12.0-1ubuntu5.7"
+source = "/var/lib/dpkg/info/sssd-krb5-common.md5sums"
+digest = "0063fef5d54035b84e58b32c7c58a324"
+rationale = "The packaged LDAP child has mode 0750 and the lane user lacks execute access to its usage entry point."
+runtime = "Privileged for both origins. An undeclared option rejects a proposal."
+
+[[record]]
+alias = "selinux_child"
+scope = "main"
+package = "sssd-ipa"
+version = "2.12.0-1ubuntu5.7"
+source = "/var/lib/dpkg/info/sssd-ipa.md5sums"
+digest = "e169bd464b722b6e7b7281c2416fe043"
+rationale = "The packaged IPA SELinux child has mode 0750 and the lane user lacks execute access to its usage entry point."
+runtime = "Privileged for both origins. An undeclared option rejects a proposal."
+
+[[record]]
+alias = "sssd_pam"
+scope = "main"
+package = "sssd-common"
+version = "2.12.0-1ubuntu5.7"
+source = "/var/lib/dpkg/info/sssd-common.md5sums"
+digest = "5fb1da6698f60648b537b96207e4bfeb"
+rationale = "The packaged PAM responder has mode 0750 and the lane user lacks execute access to its usage entry point."
+runtime = "Privileged for both origins. An undeclared option rejects a proposal."

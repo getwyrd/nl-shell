@@ -1,0 +1,836 @@
+# Reviewed argv semantics. Option groups describe the number of following values.
+version = 1
+dynamic = "sudo"
+forbidden_names = ["SUDO_ASKPASS", "SUDO_PROMPT"]
+
+# Reviewed inventory parents and their merged-/usr aliases. Match exactly.
+system_dirs = [
+    "/bin",
+    "/lib/cargo/bin",
+    "/lib/cargo/bin/coreutils",
+    "/lib/dbus-1.0",
+    "/lib/openssh",
+    "/lib/snapd",
+    "/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0",
+    "/lib/x86_64-linux-gnu/utempter",
+    "/sbin",
+    "/usr/bin",
+    "/usr/lib/cargo/bin",
+    "/usr/lib/cargo/bin/coreutils",
+    "/usr/lib/dbus-1.0",
+    "/usr/lib/openssh",
+    "/usr/lib/snapd",
+    "/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0",
+    "/usr/lib/x86_64-linux-gnu/utempter",
+    "/usr/libexec",
+    "/usr/libexec/sssd",
+    "/usr/sbin",
+]
+
+[[command]]
+names = ["sudo"]
+mode = "argv"
+flags = ["--askpass", "--background", "--bell", "--edit", "--help", "--list", "--login", "--no-update", "--non-interactive", "--preserve-groups", "--remove-timestamp", "--reset-timestamp", "--set-home", "--shell", "--stdin", "--validate", "--version", "-A", "-B", "-E", "-H", "-K", "-N", "-P", "-S", "-V", "-b", "-e", "-i", "-k", "-l", "-n", "-s", "-v"]
+required = ["--chdir", "--chroot", "--close-from", "--command-timeout", "--group", "--host", "--other-user", "--prompt", "--role", "--type", "--user", "-C", "-D", "-R", "-T", "-U", "-g", "-p", "-r", "-t", "-u"]
+maybe_next = ["-h"]
+union = ["--preserve-env"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-S" = "forbid-stdin", "--stdin" = "forbid-stdin", "-p" = "forbid-prompt", "--prompt" = "forbid-prompt", "-A" = "forbid-askpass", "--askpass" = "forbid-askpass", "-s" = "shell", "--shell" = "shell", "-i" = "shell", "--login" = "shell", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-l" = "query", "--list" = "query", "-v" = "query", "--validate" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+assignments = true
+
+[[command]]
+names = ["sudo.ws"]
+mode = "argv"
+flags = ["--askpass", "--background", "--bell", "--edit", "--help", "--list", "--login", "--no-update", "--non-interactive", "--preserve-groups", "--remove-timestamp", "--reset-timestamp", "--set-home", "--shell", "--stdin", "--validate", "--version", "-A", "-B", "-E", "-H", "-K", "-N", "-P", "-S", "-V", "-b", "-e", "-i", "-k", "-l", "-n", "-s", "-v"]
+required = ["--chdir", "--chroot", "--close-from", "--command-timeout", "--group", "--host", "--other-user", "--prompt", "--role", "--type", "--user", "-C", "-D", "-R", "-T", "-U", "-g", "-p", "-r", "-t", "-u"]
+optional = ["--preserve-env"]
+maybe_next = ["-h"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-S" = "forbid-stdin", "--stdin" = "forbid-stdin", "-p" = "forbid-prompt", "--prompt" = "forbid-prompt", "-A" = "forbid-askpass", "--askpass" = "forbid-askpass", "-s" = "shell", "--shell" = "shell", "-i" = "shell", "--login" = "shell", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-l" = "query", "--list" = "query", "-v" = "query", "--validate" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+assignments = true
+
+[[command]]
+names = ["sudo-rs"]
+mode = "argv"
+flags = ["--askpass", "--background", "--bell", "--edit", "--help", "--list", "--login", "--non-interactive", "--remove-timestamp", "--reset-timestamp", "--shell", "--stdin", "--validate", "--version", "-A", "-B", "-K", "-S", "-V", "-b", "-e", "-h", "-i", "-k", "-l", "-n", "-s", "-v"]
+required = ["--chdir", "--group", "--other-user", "--preserve-env", "--prompt", "--user", "-D", "-U", "-g", "-p", "-u"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-S" = "forbid-stdin", "--stdin" = "forbid-stdin", "-p" = "forbid-prompt", "--prompt" = "forbid-prompt", "-A" = "forbid-askpass", "--askpass" = "forbid-askpass", "-s" = "shell", "--shell" = "shell", "-i" = "shell", "--login" = "shell", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-l" = "query", "--list" = "query", "-v" = "query", "--validate" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+assignments = true
+
+[[command]]
+names = ["sudoedit"]
+mode = "operands"
+flags = ["--askpass", "--bell", "--help", "--non-interactive", "--reset-timestamp", "--stdin", "--version", "-A", "-B", "-S", "-V", "-k", "-n"]
+required = ["--chdir", "--chroot", "--close-from", "--command-timeout", "--group", "--host", "--prompt", "--role", "--type", "--user", "-C", "-D", "-R", "-T", "-g", "-p", "-r", "-t", "-u"]
+maybe_next = ["-h"]
+effects = { "-S" = "forbid-stdin", "--stdin" = "forbid-stdin", "-p" = "forbid-prompt", "--prompt" = "forbid-prompt", "-A" = "forbid-askpass", "--askpass" = "forbid-askpass", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+assignments = true
+
+[[command]]
+names = ["sudoedit-rs"]
+mode = "operands"
+flags = ["--bell", "--help", "--non-interactive", "--reset-timestamp", "--stdin", "--version", "-B", "-S", "-V", "-h", "-k", "-n"]
+required = ["--group", "--prompt", "--user", "-g", "-p", "-u"]
+effects = { "-S" = "forbid-stdin", "--stdin" = "forbid-stdin", "-p" = "forbid-prompt", "--prompt" = "forbid-prompt", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+assignments = true
+
+[[command]]
+names = ["doas"]
+mode = "argv"
+flags = ["-L", "-n", "-s"]
+required = ["-C", "-a", "-u"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-s" = "shell" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+
+[[command]]
+names = ["pkexec"]
+mode = "argv"
+flags = ["--disable-internal-agent", "--help", "--keep-cwd", "--version"]
+required = ["--user"]
+no_command = "shell"
+terminal = "shell"
+effects = { "--help" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+feed = true
+
+[[command]]
+names = ["su"]
+mode = "shell"
+flags = ["-", "--fast", "--help", "--login", "--no-pty", "--preserve-environment", "--pty", "--version", "-P", "-T", "-V", "-f", "-h", "-l", "-m", "-p"]
+required = ["--command", "--group", "--session-command", "--shell", "--supp-group", "--whitelist-environment", "-G", "-c", "-g", "-s", "-w"]
+no_command = "shell"
+terminal = "shell"
+effects = { "-c" = "text", "--command" = "text", "--session-command" = "text", "-s" = "file-code", "--shell" = "file-code", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+grammar = "shell"
+feed = true
+permute = true
+
+[[command]]
+names = ["su-rs"]
+mode = "shell"
+flags = ["-", "--help", "--login", "--preserve-environment", "--pty", "--version", "-P", "-V", "-h", "-l", "-m", "-p"]
+required = ["--command", "--group", "--shell", "--supp-group", "--whitelist-environment", "-G", "-c", "-g", "-s", "-w"]
+no_command = "shell"
+terminal = "shell"
+effects = { "-c" = "text", "--command" = "text", "-s" = "file-code", "--shell" = "file-code", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+grammar = "shell"
+feed = true
+permute = true
+
+[[command]]
+names = ["sg"]
+mode = "text"
+flags = ["--help", "--version", "-V", "-h"]
+required = ["-c"]
+effects = { "-c" = "text", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+grammar = "shell"
+permute = true
+
+[[command]]
+names = ["newgrp"]
+mode = "text"
+flags = ["--help", "--version", "-V", "-h"]
+required = ["-c"]
+effects = { "-c" = "text", "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+floor = "privileged"
+reason = "requests elevation"
+grammar = "shell"
+permute = true
+
+[[command]]
+names = ["run0"]
+mode = "argv"
+flags = ["--empower", "--help", "--no-ask-password", "--pipe", "--pty", "--pty-late", "--slice-inherit", "--version", "--via-shell", "-V", "-h", "-i"]
+required = ["--area", "--background", "--chdir", "--description", "--group", "--lightweight", "--machine", "--nice", "--property", "--setenv", "--shell-prompt-prefix", "--slice", "--unit", "--user", "-D", "-g", "-u"]
+no_command = "shell"
+terminal = "shell"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "--setenv" = "assignment" }
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["systemd-run"]
+mode = "argv"
+flags = ["--collect", "--help", "--ignore-failure", "--no-ask-password", "--no-block", "--no-pager", "--on-clock-change", "--on-timezone-change", "--pipe", "--pty", "--pty-late", "--quiet", "--remain-after-exit", "--same-dir", "--same-root-dir", "--scope", "--send-sighup", "--shell", "--slice-inherit", "--user", "--verbose", "--version", "--wait", "-G", "-P", "-R", "-S", "-T", "-d", "-h", "-q", "-r", "-t", "-v"]
+required = ["--background", "--description", "--expand-environment", "--gid", "--host", "--job-mode", "--json", "--machine", "--nice", "--on-active", "--on-boot", "--on-calendar", "--on-startup", "--on-unit-active", "--on-unit-inactive", "--path-property", "--property", "--root-directory", "--service-type", "--setenv", "--slice", "--socket-property", "--timer-property", "--uid", "--unit", "--working-directory", "-E", "-H", "-M", "-p", "-u"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-S" = "shell", "--shell" = "shell", "-E" = "assignment", "--setenv" = "assignment" }
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["nice"]
+mode = "argv"
+flags = ["--help", "--version", "-V", "-h"]
+required = ["--adjustment", "-n"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query" }
+
+[[command]]
+names = ["nohup"]
+mode = "argv"
+flags = ["--help", "--version", "-V", "-h"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query" }
+
+[[command]]
+names = ["time"]
+mode = "argv"
+flags = ["--append", "--help", "--portability", "--quiet", "--verbose", "--version", "-V", "-a", "-h", "-p", "-q", "-v"]
+required = ["--format", "--output", "-f", "-o"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query" }
+reserved = { "mode" = "argv", "flags" = ["-p"], "no_command" = "floor", "terminal" = "floor" }
+
+[[command]]
+names = ["timeout"]
+mode = "argv"
+flags = ["--foreground", "--help", "--preserve-status", "--verbose", "--version", "-V", "-f", "-h", "-p", "-v"]
+required = ["--kill-after", "--signal", "-k", "-s"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query" }
+skip = 1
+
+[[command]]
+names = ["env"]
+mode = "argv"
+flags = ["--debug", "--help", "--ignore-environment", "--list-signal-handling", "--null", "--version", "-0", "-V", "-h", "-i", "-v"]
+required = ["--argv0", "--chdir", "--file", "--split-string", "--unset", "-C", "-S", "-a", "-f", "-u"]
+optional = ["--block-signal", "--default-signal", "--ignore-signal"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
+assignments = true
+grammar = "env split-string"
+
+[[command]]
+names = ["xargs"]
+mode = "replace-argv"
+flags = ["--exit", "--help", "--interactive", "--no-run-if-empty", "--null", "--open-tty", "--show-limits", "--verbose", "--version", "-0", "-o", "-p", "-r", "-t", "-x"]
+required = ["--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "-E", "-I", "-L", "-P", "-a", "-d", "-n", "-s"]
+optional = ["--eof", "--replace", "-e", "-i", "-l"]
+no_command = "floor"
+terminal = "floor"
+effects = { "--help" = "query", "--version" = "query", "-a" = "stdin-file", "--arg-file" = "stdin-file", "-o" = "stdin-tty", "--open-tty" = "stdin-tty", "-i" = "replace", "-I" = "replace", "--replace" = "replace" }
+
+[[command]]
+names = ["find"]
+mode = "find"
+flags = ["--help", "--version", "-H", "-L", "-P", "-a", "-and", "-daystart", "-delete", "-depth", "-empty", "-executable", "-false", "-follow", "-ignore_readdir_race", "-ls", "-mount", "-nogroup", "-noignore_readdir_race", "-noleaf", "-not", "-nouser", "-nowarn", "-o", "-or", "-print", "-print0", "-prune", "-quit", "-readable", "-true", "-warn", "-writable", "-xdev"]
+required = ["-D", "-O", "-amin", "-anewer", "-atime", "-cmin", "-cnewer", "-context", "-ctime", "-exec", "-execdir", "-files0-from", "-fls", "-fprint", "-fprint0", "-fstype", "-gid", "-group", "-ilname", "-iname", "-inum", "-iregex", "-iwholename", "-links", "-lname", "-maxdepth", "-mindepth", "-mmin", "-mtime", "-name", "-newer", "-ok", "-okdir", "-path", "-perm", "-printf", "-regex", "-regextype", "-size", "-type", "-uid", "-used", "-user", "-wholename", "-xtype"]
+two = ["-fprintf"]
+actions = ["-delete"]
+exec_actions = ["-exec", "-execdir", "-ok", "-okdir"]
+plus_actions = ["-exec", "-execdir"]
+
+[[command]]
+names = ["git"]
+mode = "subcommands"
+flags = ["--bare", "--help", "--html-path", "--info-path", "--man-path", "--no-advice", "--no-lazy-fetch", "--no-optional-locks", "--no-pager", "--no-replace-objects", "--paginate", "--version", "-P", "-h", "-p", "-v"]
+required = ["--config-env", "--git-dir", "--namespace", "--work-tree", "-C", "-c"]
+optional = ["--exec-path"]
+[command.sub.push]
+mode = "refspec"
+flags = ["--all", "--atomic", "--branches", "--delete", "--dry-run", "--follow-tags", "--force", "--force-if-includes", "--ipv4", "--ipv6", "--mirror", "--no-all", "--no-atomic", "--no-branches", "--no-delete", "--no-dry-run", "--no-exec", "--no-follow-tags", "--no-force", "--no-force-if-includes", "--no-force-with-lease", "--no-mirror", "--no-porcelain", "--no-progress", "--no-prune", "--no-push-option", "--no-quiet", "--no-receive-pack", "--no-recurse-submodules", "--no-repo", "--no-set-upstream", "--no-signed", "--no-tags", "--no-thin", "--no-verbose", "--no-verify", "--porcelain", "--progress", "--prune", "--quiet", "--set-upstream", "--tags", "--thin", "--verbose", "--verify", "-4", "-6", "-d", "-f", "-n", "-q", "-u", "-v"]
+required = ["--exec", "--push-option", "--receive-pack", "--recurse-submodules", "--repo", "-o"]
+optional = ["--force-with-lease", "--signed"]
+effects = { "-d" = "destructive", "--delete" = "destructive", "--force" = "destructive", "--force-with-lease" = "destructive", "--force-if-includes" = "destructive", "-f" = "destructive", "--mirror" = "destructive", "--prune" = "destructive" }
+permute = true
+postfix = ["+", ":"]
+[command.sub.reset]
+mode = "operands"
+flags = ["--hard", "--intent-to-add", "--keep", "--merge", "--mixed", "--no-intent-to-add", "--no-patch", "--no-pathspec-file-nul", "--no-pathspec-from-file", "--no-quiet", "--no-recurse-submodules", "--no-refresh", "--patch", "--pathspec-file-nul", "--quiet", "--refresh", "--soft", "-N", "-p", "-q"]
+required = ["--inter-hunk-context", "--pathspec-from-file", "--unified", "-U"]
+optional = ["--recurse-submodules"]
+effects = { "--hard" = "destructive" }
+permute = true
+[command.sub.clean]
+mode = "operands"
+flags = ["--dry-run", "--force", "--interactive", "--no-dry-run", "--no-force", "--no-interactive", "--no-quiet", "--quiet", "-X", "-d", "-f", "-i", "-n", "-q", "-x"]
+required = ["--exclude", "-e"]
+permute = true
+floor = "destructive"
+reason = "destructive git clean"
+[command.sub.status]
+mode = "operands"
+flags = ["--ahead-behind", "--branch", "--long", "--no-ahead-behind", "--no-branch", "--no-column", "--no-ignore-submodules", "--no-ignored", "--no-long", "--no-null", "--no-porcelain", "--no-renames", "--no-short", "--no-show-stash", "--no-untracked-files", "--no-verbose", "--null", "--renames", "--short", "--show-stash", "--verbose", "-b", "-s", "-v", "-z"]
+optional = ["--column", "--find-renames", "--ignore-submodules", "--ignored", "--porcelain", "--untracked-files", "-M", "-u"]
+permute = true
+
+[[command]]
+names = ["systemctl"]
+mode = "subcommands"
+flags = ["--after", "--all", "--before", "--dry-run", "--failed", "--firmware-setup", "--force", "--full", "--global", "--help", "--marked", "--mkdir", "--no-ask-password", "--no-block", "--no-pager", "--no-reload", "--no-wall", "--no-warn", "--now", "--plain", "--quiet", "--read-only", "--recursive", "--reverse", "--runtime", "--show-transaction", "--show-types", "--stdin", "--system", "--user", "--value", "--verbose", "--version", "--wait", "--with-dependencies", "-T", "-a", "-f", "-h", "-i", "-l", "-q", "-r", "-v"]
+required = ["--boot-loader-entry", "--boot-loader-menu", "--capsule", "--check-inhibitors", "--drop-in", "--host", "--image", "--image-policy", "--job-mode", "--kill-subgroup", "--kill-value", "--kill-whom", "--legend", "--lines", "--machine", "--message", "--output", "--preset-mode", "--property", "--reboot-argument", "--root", "--signal", "--state", "--timestamp", "--type", "--what", "--when", "-C", "-H", "-M", "-P", "-n", "-o", "-p", "-s", "-t"]
+[command.sub.disable]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.mask]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.stop]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.kill]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.isolate]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.poweroff]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.reboot]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+[command.sub.halt]
+mode = "operands"
+inherit_options = true
+floor = "destructive"
+reason = "destructive systemctl action"
+
+[[command]]
+names = ["machinectl"]
+mode = "subcommands"
+flags = ["--all", "--force", "--full", "--help", "--mkdir", "--no-ask-password", "--no-legend", "--no-pager", "--now", "--quiet", "--read-only", "--system", "--user", "--value", "--version", "-V", "-a", "-h", "-l", "-q"]
+required = ["--host", "--kill-whom", "--lines", "--machine", "--max-addresses", "--output", "--property", "--runner", "--setenv", "--signal", "--uid", "-E", "-H", "-M", "-P", "-n", "-o", "-p", "-s"]
+[command.sub.shell]
+mode = "argv"
+inherit_options = true
+floor = "privileged"
+reason = "requests elevation"
+no_command = "shell"
+terminal = "shell"
+skip = 1
+
+[[command]]
+names = ["rm"]
+mode = "operands"
+flags = ["--dir", "--force", "--help", "--no-preserve-root", "--one-file-system", "--recursive", "--verbose", "--version", "-I", "-R", "-d", "-f", "-i", "-r", "-v"]
+optional = ["--interactive", "--preserve-root"]
+effects = { "-r" = "recursive-removal", "-R" = "recursive-removal", "--recursive" = "recursive-removal" }
+glob = true
+permute = true
+
+[[command]]
+names = ["chmod"]
+mode = "operands"
+flags = ["--changes", "--dereference", "--no-dereference", "--no-preserve-root", "--preserve-root", "--quiet", "--recursive", "--silent", "--verbose", "-H", "-L", "-P", "-R", "-c", "-f", "-h", "-v"]
+required = ["--from", "--reference"]
+effects = { "-R" = "recursive", "--recursive" = "recursive" }
+permute = true
+
+[[command]]
+names = ["chown"]
+mode = "operands"
+flags = ["--changes", "--dereference", "--no-dereference", "--no-preserve-root", "--preserve-root", "--quiet", "--recursive", "--silent", "--verbose", "-H", "-L", "-P", "-R", "-c", "-f", "-h", "-v"]
+required = ["--from", "--reference"]
+effects = { "-R" = "recursive", "--recursive" = "recursive" }
+permute = true
+
+[[command]]
+names = ["dd", "mkfs*", "wipefs", "shred", "truncate", "fdisk", "sfdisk", "parted", "gdisk", "mke2fs", "mkswap", "mkdosfs"]
+mode = "operands"
+floor = "destructive"
+reason = "destructive filesystem command"
+
+[[command]]
+names = ["kill"]
+mode = "signal"
+flags = ["-1", "-15", "-9", "-KILL", "-L", "-SIGKILL", "-SIGTERM", "-TERM", "-l"]
+required = ["--signal", "-n", "-s"]
+effects = { "-KILL" = "kill", "-SIGKILL" = "kill", "-9" = "kill", "-n" = "signal", "-s" = "signal", "--signal" = "signal", "-1" = "target-all" }
+when = ["9", "KILL", "SIGKILL"]
+permute = true
+
+[[command]]
+names = ["bash", "rbash"]
+mode = "shell"
+flags = ["--debug", "--debugger", "--dump-po-strings", "--dump-strings", "--help", "--login", "--noediting", "--noprofile", "--norc", "--posix", "--pretty-print", "--restricted", "--verbose", "--version", "-B", "-C", "-D", "-E", "-H", "-P", "-T", "-a", "-b", "-e", "-f", "-h", "-i", "-k", "-l", "-m", "-n", "-p", "-r", "-s", "-t", "-u", "-v", "-x"]
+required = ["--init-file", "--rcfile", "-O", "-c", "-o"]
+no_command = "code"
+terminal = "shell"
+effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
+grammar = "bash"
+
+[[command]]
+names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
+mode = "shell"
+flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
+required = ["-c", "-o"]
+no_command = "code"
+terminal = "shell"
+effects = { "-c" = "text" }
+grammar = "shell"
+
+[[command]]
+names = ["python", "python2", "python3", "python3.14"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["-c", "-m"]
+no_command = "code"
+terminal = "code"
+effects = { "-c" = "text", "-m" = "text", "--help" = "query", "--version" = "query" }
+grammar = "python"
+
+[[command]]
+names = ["perl", "perl5.40.1"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["-E", "-e"]
+no_command = "code"
+terminal = "code"
+effects = { "-e" = "text", "-E" = "text", "--help" = "query", "--version" = "query" }
+grammar = "perl"
+
+[[command]]
+names = ["ruby", "ruby3.3"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["-e"]
+no_command = "code"
+terminal = "code"
+effects = { "-e" = "text", "--help" = "query", "--version" = "query" }
+grammar = "ruby"
+
+[[command]]
+names = ["node", "nodejs"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["--eval", "--print", "-e", "-p"]
+no_command = "code"
+terminal = "code"
+effects = { "-e" = "text", "--eval" = "text", "-p" = "text", "--print" = "text", "--help" = "query", "--version" = "query" }
+grammar = "javascript"
+
+[[command]]
+names = ["gdb", "gdb-multiarch"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["--command", "--eval-command", "-ex", "-iex", "-x"]
+no_command = "code"
+terminal = "code"
+effects = { "-ex" = "text", "-iex" = "text", "-x" = "text", "--command" = "text", "--eval-command" = "text", "--help" = "query", "--version" = "query" }
+grammar = "gdb"
+
+[[command]]
+names = ["gjs", "gjs-console"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["--command", "-c"]
+no_command = "code"
+terminal = "code"
+effects = { "-c" = "text", "--command" = "text", "--help" = "query", "--version" = "query" }
+grammar = "javascript"
+
+[[command]]
+names = ["tclsh", "tclsh8.6"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+no_command = "code"
+terminal = "code"
+effects = { "--help" = "query", "--version" = "query" }
+grammar = "tcl"
+
+[[command]]
+names = ["lua", "luajit"]
+mode = "interpreter"
+flags = ["--help", "--version", "-i", "-q"]
+required = ["-e"]
+no_command = "code"
+terminal = "code"
+effects = { "-e" = "text", "--help" = "query", "--version" = "query" }
+grammar = "lua"
+
+[[command]]
+names = ["busybox"]
+mode = "argv"
+flags = ["--help", "--list", "--list-full", "-s"]
+optional = ["--install"]
+no_command = "floor"
+terminal = "floor"
+effects = { "--help" = "query", "--list" = "query", "--list-full" = "query" }
+
+[[command]]
+names = ["awk", "gawk", "mawk", "nawk"]
+mode = "interpreter"
+flags = ["-W"]
+required = ["-F", "-f", "-v"]
+no_command = "code"
+terminal = "floor"
+effects = { "-f" = "file-code" }
+grammar = "awk"
+
+[[command]]
+names = ["watch"]
+mode = "text"
+flags = ["--beep", "--chgexit", "--color", "--errexit", "--exec", "--help", "--no-color", "--no-rerun", "--no-title", "--no-wrap", "--precise", "--version", "-C", "-b", "-c", "-e", "-g", "-h", "-p", "-r", "-t", "-v", "-w", "-x"]
+required = ["--equexit", "--interval", "-n", "-q"]
+optional = ["--differences", "-d"]
+grammar = "shell"
+
+[[command]]
+names = ["screen"]
+mode = "text"
+flags = ["-4", "-6", "-A", "-D", "-L", "-O", "-Q", "-R", "-U", "-X", "-a", "-d", "-f", "-i", "-list", "-m", "-q", "-v", "-x"]
+required = ["-Logfile", "-S", "-T", "-c", "-dmS", "-e", "-h", "-p", "-s", "-t"]
+optional = ["-ls", "-r", "-wipe"]
+effects = { "-c" = "file-code", "-s" = "shell-program" }
+grammar = "screen"
+
+[[command]]
+names = ["tmux"]
+mode = "text"
+flags = ["-2", "-C", "-D", "-N", "-V", "-l", "-u", "-v"]
+required = ["-L", "-S", "-T", "-c", "-f"]
+effects = { "-c" = "text", "-f" = "file-code" }
+grammar = "shell"
+
+[[command]]
+names = ["script"]
+mode = "text"
+flags = ["--append", "--flush", "--force", "--help", "--quiet", "--return", "--version", "-V", "-a", "-e", "-f", "-h", "-q"]
+required = ["--command", "--echo", "--log-in", "--log-io", "--log-out", "--log-timing", "--logging-format", "--output-limit", "-B", "-E", "-I", "-O", "-T", "-c", "-m", "-o"]
+optional = ["--timing", "-t"]
+effects = { "-c" = "text", "--command" = "text" }
+grammar = "shell"
+
+[[command]]
+names = ["alias", "trap"]
+mode = "operands"
+floor = "session-altering"
+reason = "session builtin"
+operand_role = "stored-code"
+grammar = "bash"
+
+[[command]]
+names = ["unalias", "hash"]
+mode = "operands"
+floor = "session-altering"
+reason = "session builtin"
+operand_role = "names"
+
+[[command]]
+names = ["unset", "export"]
+mode = "operands"
+floor = "session-altering"
+reason = "session builtin"
+operand_role = "writes"
+
+[[command]]
+names = ["set", "shopt"]
+mode = "operands"
+floor = "session-altering"
+reason = "session builtin"
+
+[[command]]
+names = ["eval"]
+mode = "text"
+floor = "session-altering"
+reason = "session builtin"
+grammar = "bash"
+
+[[command]]
+names = ["source", "."]
+mode = "interpreter"
+no_command = "floor"
+terminal = "floor"
+floor = "session-altering"
+reason = "session builtin"
+grammar = "bash"
+
+[[command]]
+names = ["enable"]
+mode = "operands"
+flags = ["-a", "-d", "-n", "-p", "-s"]
+required = ["-f"]
+effects = { "-f" = "file-code" }
+floor = "session-altering"
+reason = "session builtin"
+grammar = "bash"
+
+[[command]]
+names = ["bind"]
+mode = "operands"
+flags = ["-P", "-S", "-V", "-l", "-p", "-s", "-v"]
+required = ["-f", "-x"]
+effects = { "-x" = "stored", "-f" = "file-code" }
+floor = "session-altering"
+reason = "session builtin"
+grammar = "bash"
+
+[[command]]
+names = ["complete"]
+mode = "operands"
+flags = ["-p", "-r"]
+required = ["-A", "-C", "-F", "-W"]
+effects = { "-C" = "stored", "-F" = "names" }
+floor = "session-altering"
+reason = "session builtin"
+grammar = "bash"
+
+[[command]]
+names = ["builtin"]
+mode = "argv"
+no_command = "floor"
+terminal = "floor"
+floor = "session-altering"
+reason = "session builtin"
+
+[[command]]
+names = ["exec"]
+mode = "argv"
+flags = ["-c", "-l"]
+required = ["-a"]
+no_command = "floor"
+terminal = "floor"
+floor = "session-altering"
+reason = "session builtin"
+
+[[command]]
+names = ["command"]
+mode = "argv"
+flags = ["-V", "-p", "-v"]
+no_command = "floor"
+terminal = "floor"
+effects = { "-v" = "query-names", "-V" = "query-names" }
+floor = "session-altering"
+reason = "session builtin"
+
+[[command]]
+names = ["declare", "typeset", "local", "readonly"]
+mode = "declare"
+flags = ["-A", "-F", "-a", "-f", "-g", "-i", "-l", "-n", "-p", "-r", "-t", "-u", "-x"]
+
+[[command]]
+names = ["fc"]
+mode = "stored"
+grammar = "bash history"
+
+[[command]]
+names = ["mapfile", "readarray", "compgen"]
+mode = "operands"
+required = ["-C", "-F"]
+effects = { "-C" = "stored", "-F" = "names" }
+grammar = "bash"
+
+[[command]]
+names = ["tar"]
+mode = "operands"
+required = ["--to-command"]
+
+[[command]]
+names = ["ssh"]
+mode = "operands"
+required = ["-F", "-o"]
+
+[[command]]
+names = ["mount"]
+mode = "operands"
+flags = ["--all", "--bind", "--fake", "--fork", "--help", "--internal-only", "--make-private", "--make-rprivate", "--make-rshared", "--make-rslave", "--make-runbindable", "--make-shared", "--make-slave", "--make-unbindable", "--move", "--no-canonicalize", "--no-mtab", "--onlyonce", "--options-source-force", "--rbind", "--read-only", "--read-write", "--rw", "--show-labels", "--verbose", "--version", "-B", "-F", "-M", "-R", "-V", "-a", "-c", "-f", "-h", "-i", "-l", "-n", "-r", "-v", "-w"]
+required = ["--fstab", "--label", "--map-groups", "--map-users", "--namespace", "--options", "--options-mode", "--options-source", "--source", "--target", "--target-prefix", "--test-opts", "--types", "--uuid", "-L", "-N", "-O", "-T", "-U", "-o", "-t"]
+optional = ["--mkdir", "-m"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["umount"]
+mode = "operands"
+flags = ["--all", "--all-targets", "--detach-loop", "--fake", "--force", "--help", "--internal-only", "--lazy", "--no-canonicalize", "--no-mtab", "--quiet", "--read-only", "--recursive", "--verbose", "--version", "-A", "-R", "-V", "-a", "-c", "-d", "-f", "-h", "-i", "-l", "-n", "-q", "-r", "-v"]
+required = ["--namespace", "--test-opts", "--types", "-N", "-O", "-t"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["mount.ntfs", "mount.ntfs-3g", "ntfs-3g"]
+mode = "operands"
+required = ["-o"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["ping", "ping4", "ping6"]
+mode = "operands"
+flags = ["-3", "-4", "-6", "-A", "-B", "-C", "-D", "-H", "-L", "-O", "-R", "-U", "-V", "-a", "-b", "-d", "-f", "-h", "-n", "-q", "-v"]
+required = ["-F", "-I", "-M", "-N", "-Q", "-S", "-T", "-W", "-c", "-e", "-i", "-l", "-m", "-p", "-s", "-t", "-w"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["fusermount", "fusermount3"]
+mode = "operands"
+flags = ["-V", "-h", "-o", "-q", "-u", "-z"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["expiry"]
+mode = "operands"
+flags = ["--check", "--force", "--help", "-c", "-f", "-h"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["passwd"]
+mode = "operands"
+flags = ["--all", "--delete", "--expire", "--help", "--keep-tokens", "--lock", "--quiet", "--status", "--stdin", "--unlock", "-S", "-a", "-d", "-e", "-h", "-k", "-l", "-q", "-s", "-u"]
+required = ["--inactive", "--maxdays", "--mindays", "--prefix", "--repository", "--root", "--warndays", "-P", "-R", "-i", "-n", "-r", "-w", "-x"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["chfn"]
+mode = "operands"
+flags = ["--extrausers", "--help", "-u"]
+required = ["--full-name", "--home-phone", "--other", "--room", "--root", "--work-phone", "-R", "-f", "-h", "-o", "-r", "-w"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["chsh"]
+mode = "operands"
+flags = ["--help", "-h"]
+required = ["--root", "--shell", "-R", "-s"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["crontab"]
+mode = "operands"
+flags = ["-e", "-h", "-i", "-l", "-n", "-r", "-u"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["chage"]
+mode = "operands"
+flags = ["--help", "--iso8601", "--list", "-h", "-i", "-l"]
+required = ["--expiredate", "--inactive", "--lastday", "--maxdays", "--mindays", "--prefix", "--root", "--warndays", "-E", "-I", "-M", "-P", "-R", "-W", "-d", "-m"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["gpasswd"]
+mode = "operands"
+flags = ["--extrausers", "--help", "--remove-password", "--restrict", "-R", "-h", "-r"]
+required = ["--add", "--administrators", "--delete", "--members", "--root", "-A", "-M", "-Q", "-a", "-d"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["mount.cifs", "mount.smb3"]
+mode = "operands"
+required = ["-o"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["ssh-agent"]
+mode = "argv"
+flags = ["-D", "-T", "-U", "-c", "-d", "-k", "-s", "-u"]
+required = ["-E", "-O", "-P", "-a", "-t"]
+no_command = "floor"
+terminal = "floor"
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["pppd"]
+mode = "keywords"
+flags = ["+chap", "+ipv6", "+mppe", "+mppe-128", "+mppe-40", "+mschap", "+mschap-v2", "+pap", "--help", "--version", "-ac", "-all", "-am", "-bsdcomp", "-ccp", "-chap", "-crtscts", "-d", "-defaultroute", "-defaultroute6", "-deflate", "-detach", "-ecp", "-h", "-ip", "-ipv6", "-mn", "-mppe", "-mppe-128", "-mppe-40", "-mru", "-mschap", "-mschap-v2", "-p", "-pap", "-pc", "-predictor1", "-proxyarp", "-v", "-vj", "-vjccomp", "auth", "cdtrcts", "chapms-strip-domain", "crtscts", "debug", "default-asyncmap", "default-mru", "defaultroute", "defaultroute6", "demand", "dryrun", "dump", "enable-session", "hide-password", "ipcp-accept-local", "ipcp-accept-remote", "ipcp-no-address", "ipcp-no-addresses", "ipv6cp-accept-local", "ipv6cp-accept-remote", "ipv6cp-noremote", "ipv6cp-nosend", "ipv6cp-use-ipaddr", "ipv6cp-use-persistent", "ipv6cp-use-remotenumber", "ktune", "lcp-echo-adaptive", "local", "lock", "login", "master_detach", "modem", "mp", "mppe-stateful", "mpshortseq", "multilink", "need-peer-eap", "noaccomp", "noauth", "nobsdcomp", "noccp", "nocdtrcts", "nocrtscts", "nodefaultroute", "nodefaultroute6", "nodeflate", "nodeflatedraft", "nodetach", "noecp", "noendpoint", "noip", "noipdefault", "noipv6", "noktune", "nolock", "nolog", "nologfd", "nomagic", "nomp", "nomppe", "nomppe-128", "nomppe-40", "nomppe-stateful", "nompshortseq", "nomultilink", "nopcomp", "nopersist", "nopredictor1", "noproxyarp", "noremoteip", "noreplacedefaultroute", "noresolvconf", "nosendip", "notty", "novj", "novjccomp", "papcrypt", "passive", "persist", "predictor1", "proxyarp", "receive-all", "refuse-chap", "refuse-eap", "refuse-mschap", "refuse-mschap-v2", "refuse-pap", "replacedefaultroute", "require-chap", "require-eap", "require-mppe", "require-mppe-128", "require-mppe-40", "require-mschap", "require-mschap-v2", "require-pap", "show-options", "show-password", "silent", "sync", "tls-verify-key-usage", "up_sdnotify", "updetach", "usehostname", "usepeerdns", "usepeerwins", "xonxoff"]
+required = ["+ua", "-as", "active-filter", "allow-ip", "allow-number", "asyncmap", "bsdcomp", "bundle", "ca", "call", "callback", "capath", "cert", "chap-interval", "chap-max-challenge", "chap-restart", "chap-secrets", "chap-timeout", "child-timeout", "connect", "connect-delay", "crl", "crl-dir", "datarate", "defaultroute-metric", "deflate", "disconnect", "domain", "eap-interval", "eap-max-rreq", "eap-max-sreq", "eap-restart", "eap-timeout", "endpoint", "escape", "file", "holdoff", "idle", "ifname", "init", "ip-down-script", "ip-pre-up-script", "ip-up-script", "ipcp-max-configure", "ipcp-max-failure", "ipcp-max-terminate", "ipcp-restart", "ipparam", "ipv6", "ipv6-down-script", "ipv6-up-script", "ipv6cp-max-configure", "ipv6cp-max-failure", "ipv6cp-max-terminate", "ipv6cp-restart", "kdebug", "key", "lcp-echo-failure", "lcp-echo-interval", "lcp-max-configure", "lcp-max-failure", "lcp-max-terminate", "lcp-restart", "lcp-rtt-file", "linkname", "logfd", "logfile", "max-tls-version", "maxconnect", "maxfail", "maxoctets", "mo", "mo-direction", "mo-timeout", "mrru", "mru", "ms-dns", "ms-wins", "mtu", "name", "net-down-script", "net-init-script", "net-pre-up-script", "netmask", "pap-max-authreq", "pap-restart", "pap-secrets", "pap-timeout", "pass-filter", "password", "pkcs12", "plugin", "privgroup", "pty", "record", "remotename", "remotenumber", "set", "socket", "stop-bits", "tls-verify-method", "unit", "unset", "user", "vj-max-slots", "welcome"]
+floor = "privileged"
+reason = "requests elevation"
+permute = true
+
+[[command]]
+names = ["snap-confine"]
+mode = "argv"
+flags = ["--classic", "--version"]
+required = ["--base"]
+no_command = "floor"
+terminal = "floor"
+floor = "privileged"
+reason = "requests elevation"
+skip = 1
+
+[[command]]
+names = ["gst-ptp-helper"]
+mode = "operands"
+flags = ["--verbose", "-v"]
+required = ["--clock-id", "--interface", "--ttl", "-c", "-i"]
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["newuidmap", "newgidmap", "ssh-keysign", "dbus-daemon-launch-helper", "mtr-packet", "unix_chkpwd", "pam_extrausers_chkpwd", "utempter"]
+mode = "operands"
+floor = "privileged"
+reason = "requests elevation"
+
+[[command]]
+names = ["bashbug", "clear_console", "cpp", "cpp-15", "dh_bash-completion", "git-receive-pack", "git-upload-archive", "git-upload-pack", "x86_64-linux-gnu-cpp", "x86_64-linux-gnu-cpp-15"]
+mode = "operands"
+floor = "mutating"
+reason = "not allowlisted"
+
+[[command]]
+names = ["halt", "poweroff", "reboot", "shutdown"]
+mode = "operands"
+floor = "destructive"
+reason = "destructive system action"
+
+[[command]]
+names = ["camel-lock-helper-1.2", "krb5_child", "ldap_child", "selinux_child", "spice-client-glib-usb-acl-helper", "sssd_pam"]
+mode = "operands"
+floor = "privileged"
+reason = "requests elevation"

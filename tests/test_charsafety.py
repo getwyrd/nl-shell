@@ -68,7 +68,7 @@ def session(*lines, responses=()):
     loaded = prompts.load(target.folder, prompts.user_path())
     stub = RecordingStub(responses)
     out = io.StringIO()
-    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded)
+    repl = Repl(scripted(*lines), out, target_id="ubuntu-26.04", backend=stub, prompts=loaded)
     assert repl.run() == 0
     return stub, out.getvalue()
 
