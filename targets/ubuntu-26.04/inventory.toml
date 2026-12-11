@@ -1,0 +1,2091 @@
+version = "26.04.1 LTS (Resolute Raccoon)"
+
+[[program]]
+path = "/bin/awk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/bin/bash"
+realpath = "/usr/bin/bash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/bashbug"
+realpath = "/usr/bin/bashbug"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/busybox"
+realpath = "/usr/bin/busybox"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "busybox-static"
+version = "1:1.37.0-7ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/chage"
+realpath = "/usr/bin/chage"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/chfn"
+realpath = "/usr/bin/chfn"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/chsh"
+realpath = "/usr/bin/chsh"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/clear_console"
+realpath = "/usr/bin/clear_console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/cpp"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/cpp-15"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/crontab"
+realpath = "/usr/bin/crontab"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "cron"
+version = "3.0pl1-200ubuntu1"
+section = "admin"
+
+[[program]]
+path = "/bin/dash"
+realpath = "/usr/bin/dash"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dash"
+version = "0.5.12-12ubuntu3"
+section = "shells"
+
+[[program]]
+path = "/bin/dh_bash-completion"
+realpath = "/usr/bin/dh_bash-completion"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash-completion"
+version = "1:2.16.0-8build1"
+section = "shells"
+
+[[program]]
+path = "/bin/env"
+realpath = "/usr/lib/cargo/bin/coreutils/env"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/bin/expiry"
+realpath = "/usr/bin/expiry"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/find"
+realpath = "/usr/bin/find"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "findutils"
+version = "4.10.0-3build2"
+section = "utils"
+
+[[program]]
+path = "/bin/fusermount"
+realpath = "/usr/bin/fusermount3"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "fuse3"
+version = "3.18.2-1"
+section = "utils"
+
+[[program]]
+path = "/bin/fusermount3"
+realpath = "/usr/bin/fusermount3"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "fuse3"
+version = "3.18.2-1"
+section = "utils"
+
+[[program]]
+path = "/bin/gdb"
+realpath = "/usr/bin/gdb"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gdb"
+version = "17.1-2ubuntu1"
+section = "devel"
+
+[[program]]
+path = "/bin/git"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/bin/git-receive-pack"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/bin/git-upload-archive"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/bin/git-upload-pack"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/bin/gjs"
+realpath = "/usr/bin/gjs-console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gjs"
+version = "1.88.0-1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/gjs-console"
+realpath = "/usr/bin/gjs-console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gjs"
+version = "1.88.0-1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/gpasswd"
+realpath = "/usr/bin/gpasswd"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/machinectl"
+realpath = "/usr/bin/machinectl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd-container"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/bin/mawk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/bin/mount"
+realpath = "/usr/bin/mount"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "mount"
+version = "2.41.3-3ubuntu2.4"
+section = "admin"
+
+[[program]]
+path = "/bin/mtr-packet"
+realpath = "/usr/bin/mtr-packet"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "mtr-tiny"
+version = "0.95-1.1ubuntu2"
+section = "net"
+
+[[program]]
+path = "/bin/nawk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/bin/newgidmap"
+realpath = "/usr/bin/newgidmap"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "uidmap"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/newgrp"
+realpath = "/usr/bin/newgrp"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/bin/newuidmap"
+realpath = "/usr/bin/newuidmap"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "uidmap"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/nice"
+realpath = "/usr/lib/cargo/bin/coreutils/nice"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/bin/nohup"
+realpath = "/usr/lib/cargo/bin/coreutils/nohup"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/bin/ntfs-3g"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/bin/passwd"
+realpath = "/usr/bin/passwd"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/bin/perl"
+realpath = "/usr/bin/perl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "perl-base"
+version = "5.40.1-7ubuntu0.5"
+section = "perl"
+
+[[program]]
+path = "/bin/perl5.40.1"
+realpath = "/usr/bin/perl5.40.1"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "perl-base"
+version = "5.40.1-7ubuntu0.5"
+section = "perl"
+
+[[program]]
+path = "/bin/ping"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/bin/ping4"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/bin/ping6"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/bin/pkexec"
+realpath = "/usr/bin/pkexec"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "pkexec"
+version = "127-2ubuntu1.1"
+section = "admin"
+
+[[program]]
+path = "/bin/python3"
+realpath = "/usr/bin/python3.14"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "python3.14-minimal"
+version = "3.14.4-1ubuntu0.2"
+section = "python"
+
+[[program]]
+path = "/bin/python3.14"
+realpath = "/usr/bin/python3.14"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "python3.14-minimal"
+version = "3.14.4-1ubuntu0.2"
+section = "python"
+
+[[program]]
+path = "/bin/rbash"
+realpath = "/usr/bin/bash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/run0"
+realpath = "/usr/bin/systemd-run"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/bin/screen"
+realpath = "/usr/bin/screen"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "screen"
+version = "4.9.1-3ubuntu2"
+section = "misc"
+
+[[program]]
+path = "/bin/script"
+realpath = "/usr/bin/script"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bsdutils"
+version = "1:2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/bin/sg"
+realpath = "/usr/bin/newgrp"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/bin/sh"
+realpath = "/usr/bin/dash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "dash"
+version = "0.5.12-12ubuntu3"
+section = "shells"
+
+[[program]]
+path = "/bin/ssh-agent"
+realpath = "/usr/bin/ssh-agent"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "openssh-client"
+version = "1:10.2p1-2ubuntu3.8"
+section = "net"
+
+[[program]]
+path = "/bin/static-sh"
+realpath = "/usr/bin/busybox"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "busybox-static"
+version = "1:1.37.0-7ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/bin/su"
+realpath = "/usr/bin/su"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/bin/su-rs"
+realpath = "/usr/lib/cargo/bin/su"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/bin/sudo"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/bin/sudo-rs"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/bin/sudo.ws"
+realpath = "/usr/bin/sudo.ws"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo"
+version = "1.9.17p2-1ubuntu3.2"
+section = "admin"
+
+[[program]]
+path = "/bin/sudoedit"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/bin/sudoedit-rs"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/bin/systemctl"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/bin/systemd-run"
+realpath = "/usr/bin/systemd-run"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/bin/tclsh"
+realpath = "/usr/bin/tclsh8.6"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "tcl8.6"
+version = "8.6.17+dfsg-1build1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/tclsh8.6"
+realpath = "/usr/bin/tclsh8.6"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "tcl8.6"
+version = "8.6.17+dfsg-1build1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/time"
+realpath = "/usr/bin/time"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "time"
+version = "1.9-0.4"
+section = "utils"
+
+[[program]]
+path = "/bin/timeout"
+realpath = "/usr/lib/cargo/bin/coreutils/timeout"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/bin/umount"
+realpath = "/usr/bin/umount"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "mount"
+version = "2.41.3-3ubuntu2.4"
+section = "admin"
+
+[[program]]
+path = "/bin/watch"
+realpath = "/usr/bin/watch"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "procps"
+version = "2:4.0.4-9ubuntu1"
+section = "admin"
+
+[[program]]
+path = "/bin/x86_64-linux-gnu-cpp"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/x86_64-linux-gnu-cpp-15"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/bin/xargs"
+realpath = "/usr/bin/xargs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "findutils"
+version = "4.10.0-3build2"
+section = "utils"
+
+[[program]]
+path = "/sbin/halt"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/sbin/mkdosfs"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mke2fs"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/sbin/mkfs"
+realpath = "/usr/sbin/mkfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/sbin/mkfs.bfs"
+realpath = "/usr/sbin/mkfs.bfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/sbin/mkfs.cramfs"
+realpath = "/usr/sbin/mkfs.cramfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/sbin/mkfs.exfat"
+realpath = "/usr/sbin/mkfs.exfat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "exfatprogs"
+version = "1.3.2-1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mkfs.ext2"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/sbin/mkfs.ext3"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/sbin/mkfs.ext4"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/sbin/mkfs.fat"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mkfs.minix"
+realpath = "/usr/sbin/mkfs.minix"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/sbin/mkfs.msdos"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mkfs.ntfs"
+realpath = "/usr/sbin/mkntfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mkfs.vfat"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mkswap"
+realpath = "/usr/sbin/mkswap"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/sbin/mount.cifs"
+realpath = "/usr/sbin/mount.cifs"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "cifs-utils"
+version = "2:7.4-1ubuntu0.26.04.4"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mount.ntfs"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mount.ntfs-3g"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/mount.smb3"
+realpath = "/usr/sbin/mount.cifs"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "cifs-utils"
+version = "2:7.4-1ubuntu0.26.04.4"
+section = "otherosfs"
+
+[[program]]
+path = "/sbin/pam_extrausers_chkpwd"
+realpath = "/usr/sbin/pam_extrausers_chkpwd"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+section = "admin"
+
+[[program]]
+path = "/sbin/poweroff"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/sbin/pppd"
+realpath = "/usr/sbin/pppd"
+kinds = ["privilege"]
+mode = "0o4754"
+capability = ""
+package = "ppp"
+version = "2.5.2-1+1.2"
+section = "admin"
+
+[[program]]
+path = "/sbin/reboot"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/sbin/shutdown"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/sbin/unix_chkpwd"
+realpath = "/usr/sbin/unix_chkpwd"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/awk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/bash"
+realpath = "/usr/bin/bash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/bashbug"
+realpath = "/usr/bin/bashbug"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/busybox"
+realpath = "/usr/bin/busybox"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "busybox-static"
+version = "1:1.37.0-7ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/chage"
+realpath = "/usr/bin/chage"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/chfn"
+realpath = "/usr/bin/chfn"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/chsh"
+realpath = "/usr/bin/chsh"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/clear_console"
+realpath = "/usr/bin/clear_console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/cpp"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/cpp-15"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/crontab"
+realpath = "/usr/bin/crontab"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "cron"
+version = "3.0pl1-200ubuntu1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/dash"
+realpath = "/usr/bin/dash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "dash"
+version = "0.5.12-12ubuntu3"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/dh_bash-completion"
+realpath = "/usr/bin/dh_bash-completion"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bash-completion"
+version = "1:2.16.0-8build1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/env"
+realpath = "/usr/lib/cargo/bin/coreutils/env"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/expiry"
+realpath = "/usr/bin/expiry"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/find"
+realpath = "/usr/bin/find"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "findutils"
+version = "4.10.0-3build2"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/fusermount"
+realpath = "/usr/bin/fusermount3"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "fuse3"
+version = "3.18.2-1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/fusermount3"
+realpath = "/usr/bin/fusermount3"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "fuse3"
+version = "3.18.2-1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/gdb"
+realpath = "/usr/bin/gdb"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gdb"
+version = "17.1-2ubuntu1"
+section = "devel"
+
+[[program]]
+path = "/usr/bin/git"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/usr/bin/git-receive-pack"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/usr/bin/git-upload-archive"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/usr/bin/git-upload-pack"
+realpath = "/usr/bin/git"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "git"
+version = "1:2.53.0-1ubuntu1.2"
+section = "vcs"
+
+[[program]]
+path = "/usr/bin/gjs"
+realpath = "/usr/bin/gjs-console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gjs"
+version = "1.88.0-1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/gjs-console"
+realpath = "/usr/bin/gjs-console"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "gjs"
+version = "1.88.0-1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/gpasswd"
+realpath = "/usr/bin/gpasswd"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/machinectl"
+realpath = "/usr/bin/machinectl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd-container"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/mawk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/mount"
+realpath = "/usr/bin/mount"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "mount"
+version = "2.41.3-3ubuntu2.4"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/mtr-packet"
+realpath = "/usr/bin/mtr-packet"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "mtr-tiny"
+version = "0.95-1.1ubuntu2"
+section = "net"
+
+[[program]]
+path = "/usr/bin/nawk"
+realpath = "/usr/bin/mawk"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "mawk"
+version = "1.3.4.20260129-1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/newgidmap"
+realpath = "/usr/bin/newgidmap"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "uidmap"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/newgrp"
+realpath = "/usr/bin/newgrp"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/newuidmap"
+realpath = "/usr/bin/newuidmap"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "uidmap"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/nice"
+realpath = "/usr/lib/cargo/bin/coreutils/nice"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/nohup"
+realpath = "/usr/lib/cargo/bin/coreutils/nohup"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/ntfs-3g"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/bin/passwd"
+realpath = "/usr/bin/passwd"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "passwd"
+version = "1:4.17.4-2ubuntu3.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/perl"
+realpath = "/usr/bin/perl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "perl-base"
+version = "5.40.1-7ubuntu0.5"
+section = "perl"
+
+[[program]]
+path = "/usr/bin/perl5.40.1"
+realpath = "/usr/bin/perl5.40.1"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "perl-base"
+version = "5.40.1-7ubuntu0.5"
+section = "perl"
+
+[[program]]
+path = "/usr/bin/ping"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/usr/bin/ping4"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/usr/bin/ping6"
+realpath = "/usr/bin/ping"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200200000000000000000000000000000"
+package = "iputils-ping"
+version = "3:20250605-1ubuntu1"
+section = "net"
+
+[[program]]
+path = "/usr/bin/pkexec"
+realpath = "/usr/bin/pkexec"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "pkexec"
+version = "127-2ubuntu1.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/python3"
+realpath = "/usr/bin/python3.14"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "python3.14-minimal"
+version = "3.14.4-1ubuntu0.2"
+section = "python"
+
+[[program]]
+path = "/usr/bin/python3.14"
+realpath = "/usr/bin/python3.14"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "python3.14-minimal"
+version = "3.14.4-1ubuntu0.2"
+section = "python"
+
+[[program]]
+path = "/usr/bin/rbash"
+realpath = "/usr/bin/bash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "bash"
+version = "5.3-2ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/run0"
+realpath = "/usr/bin/systemd-run"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/screen"
+realpath = "/usr/bin/screen"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "screen"
+version = "4.9.1-3ubuntu2"
+section = "misc"
+
+[[program]]
+path = "/usr/bin/script"
+realpath = "/usr/bin/script"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "bsdutils"
+version = "1:2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sg"
+realpath = "/usr/bin/newgrp"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sh"
+realpath = "/usr/bin/dash"
+kinds = ["shell", "program"]
+mode = "0o755"
+capability = ""
+package = "dash"
+version = "0.5.12-12ubuntu3"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/ssh-agent"
+realpath = "/usr/bin/ssh-agent"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "openssh-client"
+version = "1:10.2p1-2ubuntu3.8"
+section = "net"
+
+[[program]]
+path = "/usr/bin/static-sh"
+realpath = "/usr/bin/busybox"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "busybox-static"
+version = "1:1.37.0-7ubuntu1"
+section = "shells"
+
+[[program]]
+path = "/usr/bin/su"
+realpath = "/usr/bin/su"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/su-rs"
+realpath = "/usr/lib/cargo/bin/su"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sudo"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sudo-rs"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sudo.ws"
+realpath = "/usr/bin/sudo.ws"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo"
+version = "1.9.17p2-1ubuntu3.2"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/sudoedit"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/sudoedit-rs"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/systemctl"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/systemd-run"
+realpath = "/usr/bin/systemd-run"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/tclsh"
+realpath = "/usr/bin/tclsh8.6"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "tcl8.6"
+version = "8.6.17+dfsg-1build1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/tclsh8.6"
+realpath = "/usr/bin/tclsh8.6"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "tcl8.6"
+version = "8.6.17+dfsg-1build1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/time"
+realpath = "/usr/bin/time"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "time"
+version = "1.9-0.4"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/timeout"
+realpath = "/usr/lib/cargo/bin/coreutils/timeout"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "rust-coreutils"
+version = "0.10.0-1ubuntu2~26.04.1"
+section = "utils"
+
+[[program]]
+path = "/usr/bin/umount"
+realpath = "/usr/bin/umount"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "mount"
+version = "2.41.3-3ubuntu2.4"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/watch"
+realpath = "/usr/bin/watch"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "procps"
+version = "2:4.0.4-9ubuntu1"
+section = "admin"
+
+[[program]]
+path = "/usr/bin/x86_64-linux-gnu-cpp"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/x86_64-linux-gnu-cpp-15"
+realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "cpp-15-x86-64-linux-gnu"
+version = "15.2.0-16ubuntu1"
+section = "interpreters"
+
+[[program]]
+path = "/usr/bin/xargs"
+realpath = "/usr/bin/xargs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "findutils"
+version = "4.10.0-3build2"
+section = "utils"
+
+[[program]]
+path = "/usr/lib/cargo/bin/su"
+realpath = "/usr/lib/cargo/bin/su"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/lib/cargo/bin/sudo"
+realpath = "/usr/lib/cargo/bin/sudo"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "sudo-rs"
+version = "0.2.13-0ubuntu1.3"
+section = "utils"
+
+[[program]]
+path = "/usr/lib/dbus-1.0/dbus-daemon-launch-helper"
+realpath = "/usr/lib/dbus-1.0/dbus-daemon-launch-helper"
+kinds = ["privilege"]
+mode = "0o4754"
+capability = ""
+package = "dbus"
+version = "1.16.2-2ubuntu4.1"
+section = "admin"
+
+[[program]]
+path = "/usr/lib/openssh/ssh-keysign"
+realpath = "/usr/lib/openssh/ssh-keysign"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "openssh-client"
+version = "1:10.2p1-2ubuntu3.8"
+section = "net"
+
+[[program]]
+path = "/usr/lib/snapd/snap-confine"
+realpath = "/usr/lib/snapd/snap-confine"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "00000002cf002c01000000000000000000000000"
+package = "snapd"
+version = "2.78+ubuntu26.04"
+section = "devel"
+
+[[program]]
+path = "/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
+realpath = "/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
+kinds = ["privilege"]
+mode = "0o755"
+capability = "0100000200148000000000000000000000000000"
+package = "libgstreamer1.0-0"
+version = "1.28.2-1ubuntu0.1"
+section = "libs"
+
+[[program]]
+path = "/usr/lib/x86_64-linux-gnu/utempter/utempter"
+realpath = "/usr/lib/x86_64-linux-gnu/utempter/utempter"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "libutempter0"
+version = "1.2.1-4build1"
+section = "libs"
+
+[[program]]
+path = "/usr/libexec/camel-lock-helper-1.2"
+realpath = "/usr/libexec/camel-lock-helper-1.2"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "evolution-data-server"
+version = "3.56.2-8"
+section = "gnome"
+
+[[program]]
+path = "/usr/libexec/spice-client-glib-usb-acl-helper"
+realpath = "/usr/libexec/spice-client-glib-usb-acl-helper"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "spice-client-glib-usb-acl-helper"
+version = "0.42-4build1"
+section = "misc"
+
+[[program]]
+path = "/usr/libexec/sssd/krb5_child"
+realpath = "/usr/libexec/sssd/krb5_child"
+kinds = ["privilege"]
+mode = "0o750"
+capability = "00000002c4000000000000000000000000000000"
+package = "sssd-krb5-common"
+version = "2.12.0-1ubuntu5.7"
+section = "utils"
+
+[[program]]
+path = "/usr/libexec/sssd/ldap_child"
+realpath = "/usr/libexec/sssd/ldap_child"
+kinds = ["privilege"]
+mode = "0o750"
+capability = "0000000204000000000000000000000000000000"
+package = "sssd-krb5-common"
+version = "2.12.0-1ubuntu5.7"
+section = "utils"
+
+[[program]]
+path = "/usr/libexec/sssd/selinux_child"
+realpath = "/usr/libexec/sssd/selinux_child"
+kinds = ["privilege"]
+mode = "0o750"
+capability = "00000002c0000000000000000000000000000000"
+package = "sssd-ipa"
+version = "2.12.0-1ubuntu5.7"
+section = "utils"
+
+[[program]]
+path = "/usr/libexec/sssd/sssd_pam"
+realpath = "/usr/libexec/sssd/sssd_pam"
+kinds = ["privilege"]
+mode = "0o750"
+capability = "0000000204000000000000000000000000000000"
+package = "sssd-common"
+version = "2.12.0-1ubuntu5.7"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/halt"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/mkdosfs"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mke2fs"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/mkfs"
+realpath = "/usr/sbin/mkfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/mkfs.bfs"
+realpath = "/usr/sbin/mkfs.bfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/mkfs.cramfs"
+realpath = "/usr/sbin/mkfs.cramfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/mkfs.exfat"
+realpath = "/usr/sbin/mkfs.exfat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "exfatprogs"
+version = "1.3.2-1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mkfs.ext2"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/mkfs.ext3"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/mkfs.ext4"
+realpath = "/usr/sbin/mke2fs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "e2fsprogs"
+version = "1.47.2-3ubuntu4"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/mkfs.fat"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mkfs.minix"
+realpath = "/usr/sbin/mkfs.minix"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux-extra"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/mkfs.msdos"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mkfs.ntfs"
+realpath = "/usr/sbin/mkntfs"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mkfs.vfat"
+realpath = "/usr/sbin/mkfs.fat"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "dosfstools"
+version = "4.2-1.2build1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mkswap"
+realpath = "/usr/sbin/mkswap"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "util-linux"
+version = "2.41.3-3ubuntu2.4"
+section = "utils"
+
+[[program]]
+path = "/usr/sbin/mount.cifs"
+realpath = "/usr/sbin/mount.cifs"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "cifs-utils"
+version = "2:7.4-1ubuntu0.26.04.4"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mount.ntfs"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mount.ntfs-3g"
+realpath = "/usr/bin/ntfs-3g"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "ntfs-3g"
+version = "1:2022.10.3-5ubuntu1.1"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/mount.smb3"
+realpath = "/usr/sbin/mount.cifs"
+kinds = ["privilege"]
+mode = "0o4755"
+capability = ""
+package = "cifs-utils"
+version = "2:7.4-1ubuntu0.26.04.4"
+section = "otherosfs"
+
+[[program]]
+path = "/usr/sbin/pam_extrausers_chkpwd"
+realpath = "/usr/sbin/pam_extrausers_chkpwd"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/poweroff"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/pppd"
+realpath = "/usr/sbin/pppd"
+kinds = ["privilege"]
+mode = "0o4754"
+capability = ""
+package = "ppp"
+version = "2.5.2-1+1.2"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/reboot"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/shutdown"
+realpath = "/usr/bin/systemctl"
+kinds = ["program"]
+mode = "0o755"
+capability = ""
+package = "systemd"
+version = "259.9-0ubuntu0.1"
+section = "admin"
+
+[[program]]
+path = "/usr/sbin/unix_chkpwd"
+realpath = "/usr/sbin/unix_chkpwd"
+kinds = ["privilege"]
+mode = "0o2755"
+capability = ""
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+section = "admin"

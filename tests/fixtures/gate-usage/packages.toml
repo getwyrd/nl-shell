@@ -1,0 +1,111 @@
+[[record]]
+alias = "ssh-keysign"
+package = "openssh-client"
+version = "1:10.2p1-2ubuntu3.8"
+source = "/usr/share/man/man8/ssh-keysign.8.gz"
+witnesses = [".Sh SYNOPSIS\n.Nm\n.Sh DESCRIPTION"]
+usage = "ssh-keysign"
+rationale = "OpenSSH starts this internal signing helper on its protocol descriptors. The packaged synopsis has no arguments."
+options = {  }
+
+[[record]]
+alias = "mtr-packet"
+package = "mtr-tiny"
+version = "0.95-1.1ubuntu2"
+source = "/usr/share/man/man8/mtr-packet.8.gz"
+witnesses = ["reads command requests from", "stdin"]
+usage = "mtr-packet"
+rationale = "The transport receives TOKEN COMMAND and argument pairs on stdin. Starting it would start the network probe protocol."
+options = {  }
+
+[[record]]
+alias = "unix_chkpwd"
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+source = "/usr/sbin/unix_chkpwd"
+witnesses = ["nullok", "nonull", "chkexpiry"]
+usage = "unix_chkpwd USER {nullok|nonull|chkexpiry}"
+rationale = "Private PAM interface. unix_chkpwd(8) documents direct invocation as a security violation. The matching package helper names its positional operations."
+options = {  }
+
+[[record]]
+alias = "pam_extrausers_chkpwd"
+package = "libpam-modules-bin"
+version = "1.7.0-5ubuntu3.2"
+source = "/usr/sbin/pam_extrausers_chkpwd"
+witnesses = ["nullok", "nonull", "chkexpiry"]
+usage = "pam_extrausers_chkpwd USER {nullok|nonull|chkexpiry}"
+rationale = "Private PAM interface. unix_chkpwd(8) documents direct invocation as a security violation. The matching package helper names its positional operations."
+options = {  }
+
+[[record]]
+alias = "dbus-daemon-launch-helper"
+package = "dbus"
+version = "1.16.2-2ubuntu4.1"
+source = "/usr/lib/dbus-1.0/dbus-daemon-launch-helper"
+witnesses = ["bus name '%s' is not a valid bus name"]
+usage = "dbus-daemon-launch-helper SERVICE"
+rationale = "The packaged activator is executable only by its service group. Its argument must be a D-Bus service name."
+options = {  }
+
+[[record]]
+alias = "utempter"
+package = "libutempter0"
+version = "1.2.1-4build1"
+source = "/usr/lib/x86_64-linux-gnu/utempter/utempter"
+witnesses = ["usage error", "add\u0000del"]
+usage = "utempter {add|del} [HOST]"
+rationale = "The library calls this helper with a PTY descriptor and positional operation. It changes login records and has no usage-display mode."
+options = {  }
+
+[[record]]
+alias = "pppd"
+package = "ppp"
+version = "2.5.2-1+1.2"
+source = "/usr/sbin/pppd"
+witnesses = ["Usage: %s [ options ]", "See pppd(8) for more options.", "Set asyncmap (for received packets)"]
+usage = "pppd [option ...]"
+rationale = "pppd --help displays the short listing. show-options requires a configured device even to enumerate options. The version-matched installed executable records the additional options in its linked option_t tables."
+options = { "asyncmap" = "required", "auth" = "flags", "connect" = "required", "crtscts" = "flags", "defaultroute" = "flags", "file" = "required", "modem" = "flags", "mru" = "required", "show-options" = "flags" }
+supplements = { "flags" = ["+chap", "+ipv6", "+mppe", "+mppe-128", "+mppe-40", "+mschap", "+mschap-v2", "+pap", "--help", "--version", "-ac", "-all", "-am", "-bsdcomp", "-ccp", "-chap", "-crtscts", "-d", "-defaultroute", "-defaultroute6", "-deflate", "-detach", "-ecp", "-h", "-ip", "-ipv6", "-mn", "-mppe", "-mppe-128", "-mppe-40", "-mru", "-mschap", "-mschap-v2", "-p", "-pap", "-pc", "-predictor1", "-proxyarp", "-v", "-vj", "-vjccomp", "cdtrcts", "chapms-strip-domain", "debug", "default-asyncmap", "default-mru", "defaultroute6", "demand", "dryrun", "dump", "enable-session", "hide-password", "ipcp-accept-local", "ipcp-accept-remote", "ipcp-no-address", "ipcp-no-addresses", "ipv6cp-accept-local", "ipv6cp-accept-remote", "ipv6cp-noremote", "ipv6cp-nosend", "ipv6cp-use-ipaddr", "ipv6cp-use-persistent", "ipv6cp-use-remotenumber", "ktune", "lcp-echo-adaptive", "local", "lock", "login", "master_detach", "mp", "mppe-stateful", "mpshortseq", "multilink", "need-peer-eap", "noaccomp", "noauth", "nobsdcomp", "noccp", "nocdtrcts", "nocrtscts", "nodefaultroute", "nodefaultroute6", "nodeflate", "nodeflatedraft", "nodetach", "noecp", "noendpoint", "noip", "noipdefault", "noipv6", "noktune", "nolock", "nolog", "nologfd", "nomagic", "nomp", "nomppe", "nomppe-128", "nomppe-40", "nomppe-stateful", "nompshortseq", "nomultilink", "nopcomp", "nopersist", "nopredictor1", "noproxyarp", "noremoteip", "noreplacedefaultroute", "noresolvconf", "nosendip", "notty", "novj", "novjccomp", "papcrypt", "passive", "persist", "predictor1", "proxyarp", "receive-all", "refuse-chap", "refuse-eap", "refuse-mschap", "refuse-mschap-v2", "refuse-pap", "replacedefaultroute", "require-chap", "require-eap", "require-mppe", "require-mppe-128", "require-mppe-40", "require-mschap", "require-mschap-v2", "require-pap", "show-password", "silent", "sync", "tls-verify-key-usage", "up_sdnotify", "updetach", "usehostname", "usepeerdns", "usepeerwins", "xonxoff"], "required" = ["+ua", "-as", "active-filter", "allow-ip", "allow-number", "bsdcomp", "bundle", "ca", "call", "callback", "capath", "cert", "chap-interval", "chap-max-challenge", "chap-restart", "chap-secrets", "chap-timeout", "child-timeout", "connect-delay", "crl", "crl-dir", "datarate", "defaultroute-metric", "deflate", "disconnect", "domain", "eap-interval", "eap-max-rreq", "eap-max-sreq", "eap-restart", "eap-timeout", "endpoint", "escape", "holdoff", "idle", "ifname", "init", "ip-down-script", "ip-pre-up-script", "ip-up-script", "ipcp-max-configure", "ipcp-max-failure", "ipcp-max-terminate", "ipcp-restart", "ipparam", "ipv6", "ipv6-down-script", "ipv6-up-script", "ipv6cp-max-configure", "ipv6cp-max-failure", "ipv6cp-max-terminate", "ipv6cp-restart", "kdebug", "key", "lcp-echo-failure", "lcp-echo-interval", "lcp-max-configure", "lcp-max-failure", "lcp-max-terminate", "lcp-restart", "lcp-rtt-file", "linkname", "logfd", "logfile", "max-tls-version", "maxconnect", "maxfail", "maxoctets", "mo", "mo-direction", "mo-timeout", "mrru", "ms-dns", "ms-wins", "mtu", "name", "net-down-script", "net-init-script", "net-pre-up-script", "netmask", "pap-max-authreq", "pap-restart", "pap-secrets", "pap-timeout", "pass-filter", "password", "pkcs12", "plugin", "privgroup", "pty", "record", "remotename", "remotenumber", "set", "socket", "stop-bits", "tls-verify-method", "unit", "unset", "user", "vj-max-slots", "welcome"] }
+sha256 = "da4500bda31e7944ba279cf52ba5c296ea30523343abecb76c97fddf7c125f9a"
+
+[[record]]
+alias = "snap-confine"
+package = "snapd"
+version = "2.78+ubuntu26.04"
+source = "/usr/share/man/man8/snap-confine.8.gz"
+witnesses = ["SECURITY_TAG COMMAND", "base BASE"]
+usage = "snap-confine [--classic] [--base BASE] TAG COMMAND ..."
+rationale = "The manual documents a confinement launcher with a required command. The package also implements --version."
+options = { "--classic" = "flags", "--version" = "flags", "--base" = "required" }
+
+[[record]]
+alias = "camel-lock-helper-1.2"
+package = "evolution-data-server"
+version = "3.56.2-8"
+source = "/usr/libexec/camel-lock-helper-1.2"
+witnesses = ["src/camel/camel-lock-helper.c"]
+usage = "camel-lock-helper-1.2"
+rationale = "Private Camel mailbox-lock protocol uses the parent process descriptors."
+options = {  }
+
+[[record]]
+alias = "spice-client-glib-usb-acl-helper"
+package = "spice-client-glib-usb-acl-helper"
+version = "0.42-4build1"
+source = "/usr/libexec/spice-client-glib-usb-acl-helper"
+witnesses = ["EOF while waiting for bus and device num"]
+usage = "spice-client-glib-usb-acl-helper"
+rationale = "The helper reads a USB bus and device number on stdin."
+options = {  }
+
+[[record]]
+alias = "gst-ptp-helper"
+package = "libgstreamer1.0-0"
+version = "1.28.2-1ubuntu0.1"
+source = "/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
+witnesses = ["No interface following -i", "No clock-id following -c", "No TTL following --ttl"]
+usage = "gst-ptp-helper [-v] [-i INTERFACE] [-c CLOCK-ID] [--ttl TTL]"
+rationale = "This PTP helper sets up multicast sockets. The packaged argument parser describes the three value options."
+options = { "-v" = "flags", "--verbose" = "flags", "-i" = "required", "--interface" = "required", "-c" = "required", "--clock-id" = "required", "--ttl" = "required" }

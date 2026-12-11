@@ -1,28 +1,644 @@
-"""The policy gate's command layer: a stub (issue #196).
-
-Spec ``policy-gate/v1`` §1 step 4: the static, session-altering, destructive and
-privileged rules and the allowlist, per simple command. #197 (wrappers, sudo, destructive
-commands, builtins, decisions A and B) and #198 (the allowlist, the terminal-read rule,
-the here-doc exemption) replace this stub. Until then every simple command is
-``mutating``, "not allowlisted": decision A's floor, so nothing is ``read-only``.
-"""
+"""Reviewed per-target command semantics, applied solely to bashwalker's published facts."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import posixpath
+import re
+import tomllib
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import NamedTuple
+
+from nl_shell import targets
+from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
 
 NOT_ALLOWLISTED = "not allowlisted"
+OPAQUE = "runs code the gate cannot read"
+MODES = {
+    "operands",
+    "argv",
+    "text",
+    "interpreter",
+    "shell",
+    "find",
+    "assignments",
+    "keywords",
+    "signal",
+    "refspec",
+    "subcommands",
+    "replace-argv",
+    "stored",
+    "declare",
+}
+CODE_EFFECTS = {"text", "file-code", "stored", "split", "shell-program"}
+EFFECTS = {
+    "recursive",
+    "recursive-removal",
+    "destructive",
+    "forbid-stdin",
+    "forbid-prompt",
+    "forbid-askpass",
+    "shell",
+    "stdin-file",
+    "stdin-tty",
+    "replace",
+    "query",
+    "query-names",
+    "signal",
+    "kill",
+    "target-all",
+    "assignment",
+    "names",
+} | CODE_EFFECTS
+ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
 
 
 @dataclass(frozen=True)
 class Verdict:
-    """One step's answer for one simple command."""
-
     cls: str
     reasons: tuple[str, ...] = ()
     rejected: bool = False
 
 
-def classify(invocation) -> Verdict:
-    """Class one ``nl_shell.gate.parse.Invocation``."""
-    return Verdict("mutating", (NOT_ALLOWLISTED,))
+@dataclass(frozen=True)
+class Rule:
+    mode: str
+    floor: str
+    reason: str
+    options: dict[str, str]
+    effects: dict[str, str]
+    subs: dict[str, Rule]
+    reserved: Rule | None
+    attrs: dict
+
+
+class Policy(NamedTuple):
+    rows: dict[str, Rule]
+    dynamic: Rule
+    forbidden_names: frozenset[str]
+    system_dirs: frozenset[str]
+
+
+def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
+    """Return the lexical spelling when the absolute path has a reviewed parent."""
+    if path.startswith("/"):
+        normalized = posixpath.normpath("/" + path.lstrip("/"))
+        if posixpath.dirname(normalized) in system_dirs:
+            return normalized
+    return None
+
+
+def _strings(xs):
+    if not isinstance(xs, list) or not all(isinstance(s, str) and s for s in xs):
+        raise ValueError("expected an array of names")
+    return xs
+
+
+def _rule(data, parent_options=None):
+    fields = {
+        "mode",
+        "floor",
+        "reason",
+        "effects",
+        "sub",
+        "grammar",
+        "no_command",
+        "terminal",
+        "feed",
+        "assignments",
+        "skip",
+        "permute",
+        "operand_role",
+        "reserved",
+        "inherit_options",
+        "when",
+        "glob",
+        "actions",
+        "exec_actions",
+        "plus_actions",
+        "postfix",
+    }
+    if data.keys() - fields - set(ARITIES):
+        raise ValueError("unknown command-policy field")
+    mode = data["mode"]
+    floor = data.get("floor", "mutating")
+    if mode not in MODES or floor not in RANK or floor == "read-only":
+        raise ValueError("invalid command semantics")
+    if data.get("operand_role") not in {None, "stored-code", "names", "writes"}:
+        raise ValueError("invalid operand role")
+    for key in ("terminal", "no_command"):
+        if key in data or mode in {"argv", "replace-argv", "shell", "interpreter"}:
+            if data.get(key) not in {"floor", "shell", "code", "unknown-command"}:
+                raise ValueError(f"invalid or missing {key}")
+    options = {}
+    if "inherit_options" in data:
+        if data["inherit_options"] is not True or parent_options is None:
+            raise ValueError("invalid option inheritance")
+        options.update(parent_options)
+    for arity in ARITIES:
+        for opt in _strings(data.get(arity, [])):
+            if (mode != "keywords" and not opt.startswith("-")) or opt in options or opt == "--":
+                raise ValueError("invalid or duplicate option")
+            options[opt] = arity
+    effects = data.get("effects", {})
+    if not isinstance(effects, dict) or set(effects) - options.keys():
+        raise ValueError("effect has no option grammar")
+    if set(effects.values()) - EFFECTS:
+        raise ValueError("unknown option effect")
+    grammar = data.get("grammar")
+    if (
+        data.get("operand_role") == "stored-code"
+        or mode in {"text", "interpreter", "shell", "stored"}
+        or CODE_EFFECTS.intersection(effects.values())
+    ):
+        if not isinstance(grammar, str) or not grammar:
+            raise ValueError("code needs a grammar")
+    for key in ("feed", "assignments", "permute", "glob"):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError(f"invalid {key}")
+    for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
+        _strings(data.get(key, []))
+    if type(data.get("skip", 0)) is not int or data.get("skip", 0) < 0:
+        raise ValueError("invalid operand count")
+    if mode == "find":
+        for key in ("actions", "exec_actions", "plus_actions"):
+            if not set(_strings(data[key])) <= options.keys():
+                raise ValueError("undeclared find action")
+        if not set(data["plus_actions"]) <= set(data["exec_actions"]):
+            raise ValueError("invalid find command terminator")
+    if mode == "refspec" and not _strings(data["postfix"]):
+        raise ValueError("missing refspec grammar")
+    if "signal" in effects.values() and not _strings(data["when"]):
+        raise ValueError("missing signal names")
+    if mode == "subcommands" and not data.get("sub"):
+        raise ValueError("missing subcommands")
+    reason = data.get("reason", NOT_ALLOWLISTED)
+    if not isinstance(reason, str) or not reason:
+        raise ValueError("invalid reason")
+    return Rule(
+        mode,
+        floor,
+        reason,
+        options,
+        effects,
+        {k: _rule(v, options) for k, v in data.get("sub", {}).items()},
+        _rule(data["reserved"]) if "reserved" in data else None,
+        data,
+    )
+
+
+@lru_cache(maxsize=8)
+def _decode(contents):
+    doc = tomllib.loads(contents.decode())
+    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs"}
+    if set(doc) != fields or doc["version"] != 1:
+        raise ValueError("invalid command-policy schema")
+    directories = _strings(doc["system_dirs"])
+    if not directories or any(
+        path == "/" or "\0" in path or posixpath.normpath("/" + path.lstrip("/")) != path
+        for path in directories
+    ):
+        raise ValueError("expected normalized absolute system directories")
+    rows = {}
+    for entry in doc["command"]:
+        entry = dict(entry)
+        names = _strings(entry.pop("names"))
+        if not names or rows.keys() & set(names) or len(set(names)) != len(names):
+            raise ValueError("duplicate or empty command")
+        rule = _rule(entry)
+        rows.update(dict.fromkeys(names, rule))
+    dynamic = rows[doc["dynamic"]]
+    if not dynamic.attrs.get("feed") or dynamic.floor != "privileged":
+        raise ValueError("missing dynamic elevation semantics")
+    return Policy(
+        rows, dynamic, frozenset(_strings(doc["forbidden_names"])), frozenset(directories)
+    )
+
+
+def load(target_id: str | None) -> Policy:
+    root = targets.TARGETS_ROOT.resolve()
+    if not isinstance(target_id, str) or not targets.is_plain_id(target_id):
+        raise GateFailure("invalid or missing target")
+    try:
+        target = targets.load(target_id, root)
+        folder = target.folder.resolve(strict=True)
+        path = (folder / "commands.toml").resolve(strict=True)
+        if folder.parent != root or folder.name != target_id or not path.is_relative_to(folder):
+            raise ValueError("command policy outside selected target")
+        return _decode(path.read_bytes())
+    except (targets.TargetError, OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        raise GateFailure("invalid or missing command policy") from exc
+
+
+def _literal(word):
+    return word.text if word.literal else None
+
+
+def _prefix(word):
+    if word.literal:
+        return word.text
+    return "".join(p.text for p in _leading_parts(word))
+
+
+def _leading_parts(word):
+    for part in word.parts or ():
+        if not part.literal:
+            break
+        yield part
+
+
+def _tilde(word):
+    parts = word.parts or ()
+    return len(parts) >= 1 and parts[0].source == "~" and all(p.literal for p in parts[1:])
+
+
+def _signal(text):
+    return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
+
+
+def _replaced(words, marker):
+    return [Word("", False, w.source) if marker in w.text else w for w in words]
+
+
+def _stdin(inv):
+    # The walker supplies the final stdin and local redirects in source order.
+    # Replay descriptor copies solely to retain an established here-feed when the
+    # final stdin is unknown (e.g. a here-document with expanding contents).
+    if inv.stdin.kind in {"literal", "pipe"}:
+        return "feed"
+    descriptors = {}
+    for redir in inv.redirects:
+        op = redir.operator
+        fd = redir.descriptor or ("0" if op.startswith("<") else "1")
+        if redir.kind in {"heredoc_redirect", "herestring_redirect"}:
+            descriptors[fd] = "feed"
+        elif op in {">&", "<&"} and redir.target and redir.target.literal:
+            src = redir.target.text
+            descriptors[fd] = descriptors.get(src.rstrip("-"), "unknown")
+            if src.endswith("-"):
+                descriptors[src[:-1]] = "unknown"
+        else:
+            descriptors[fd] = "unknown"
+    return descriptors.get("0", inv.stdin.kind)
+
+
+@dataclass
+class _Assessment:
+    rows: dict
+    dynamic: Rule
+    forbidden_names: frozenset
+    system_dirs: frozenset[str]
+    proposal: bool
+    cls: str = "mutating"
+    reasons: list[str] = field(default_factory=list)
+    rejected: bool = False
+    remaining: int = 32768
+
+    def add(self, cls, reason, reject=False):
+        if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
+            self.cls = cls
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+        self.rejected |= reject
+
+    def spend(self, count):
+        self.remaining -= count
+        if self.remaining < 0:
+            raise GateFailure("command work budget exhausted")
+
+    def lookup(self, name):
+        base = posixpath.basename(name)
+        return self.rows.get(base) or next(
+            (r for n, r in self.rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
+        )
+
+    def conservative(self, words, stdin, elevated):
+        """Only whole, identifiable system names can contribute an independent raise."""
+        self.spend(len(words))
+        for i, word in enumerate(words):
+            if not word.literal and not (
+                word.parts and all(p.literal or p.quoting == "ansi-c" for p in word.parts)
+            ):
+                continue
+            name = word.text
+            if "/" in name:
+                name = system_command_path(name, self.system_dirs)
+                if name is None:
+                    continue
+            row = self.lookup(name)
+            if not row:
+                continue
+            if (
+                row.floor in {"privileged", "destructive"}
+                or row.subs
+                or row.mode == "find"
+                or row.attrs.get("glob")
+                or bool({"recursive", "recursive-removal"} & set(row.effects.values()))
+                or elevated
+                and row.mode in {"shell", "text", "interpreter"}
+            ):
+                self.evaluate(row, words[i + 1 :], stdin, elevated, uncertain=True)
+                # Respect proved argv and text boundaries in recognized command positions.
+                # A possible find action can raise the floor without claiming the remaining argv.
+                if row.mode in {"argv", "replace-argv", "text", "interpreter", "shell"}:
+                    return
+
+    def unknown(self, words, stdin):
+        self.add("privileged", "unreadable command word", self.proposal)
+        self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
+
+    def command(self, words, stdin, elevated=False, *, reserved=False):
+        if not words or not words[0].source:
+            return
+        word, *args = words
+        if elevated and self.proposal and any(not arg.literal for arg in args):
+            self.add("privileged", "unreadable elevated argv", True)
+        if not word.literal and not _tilde(word):
+            self.unknown(args, stdin)
+            return
+        rule = self.lookup(word.text)
+        if rule is None:
+            self.add("mutating", NOT_ALLOWLISTED)
+            if (
+                elevated
+                and self.proposal
+                and any(w.literal and w.text.startswith("-") for w in args)
+            ):
+                self.add("privileged", "undeclared elevated option", True)
+            self.conservative(args, stdin, elevated)
+        else:
+            if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
+                rule = rule.reserved
+            self.evaluate(rule, args, stdin, elevated)
+
+    def code(self, words, stdin, elevated):
+        self.add("destructive", OPAQUE, elevated and self.proposal)
+        self.conservative(words, stdin, elevated)
+
+    def default(self, action, elevated):
+        if action == "code":
+            self.add("destructive", OPAQUE, elevated and self.proposal)
+        elif action == "shell" and elevated:
+            self.add("privileged", "opens a shell", self.proposal)
+        elif action == "unknown-command":
+            self.add("privileged", "unreadable command word", self.proposal)
+
+    def evaluate(self, row, words, stdin, elevated, *, uncertain=False, dynamic=False):
+        self.spend(1 + len(words))
+        elevates = row.floor == "privileged"
+        elevated |= elevates
+        if row.mode != "find":
+            opts, args, unknown = self.scan(row, words, stdin, elevated)
+            if not unknown and any(row.effects.get(o) == "query-names" for o, _ in opts):
+                self.add("mutating", NOT_ALLOWLISTED)
+                return
+        self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+        if row.attrs.get("feed") and stdin == "feed":
+            self.add("privileged", "forbidden stdin feed", True)
+        if row.mode == "find":
+            self.find_actions(row, words, stdin, elevated)
+            return
+        active = []
+        values = []
+        replacement = None
+        signal = False
+        for opt, value in opts:
+            effect = row.effects.get(opt)
+            if effect:
+                active.append(effect)
+            if effect in {"recursive", "recursive-removal"}:
+                self.add(
+                    "destructive",
+                    "recursive removal" if effect == "recursive-removal" else "recursive change",
+                )
+            elif effect == "destructive":
+                self.add("destructive", "destructive option")
+            elif effect and effect.startswith("forbid-"):
+                self.add("privileged", f"forbidden {effect[7:]} option", True)
+            elif effect == "shell":
+                self.add("privileged", "opens a shell", self.proposal)
+            elif effect in CODE_EFFECTS:
+                if value:
+                    values.append(value)
+                self.code(([value] if value else []) + args, stdin, elevated)
+            elif effect == "stdin-tty":
+                stdin = "terminal"
+            elif effect == "assignment" and value:
+                key, sep, _ = _prefix(value).partition("=")
+                if sep and key in self.forbidden_names:
+                    self.add("mutating", f"assignment to {key} is rejected", True)
+            elif effect == "replace":
+                replacement = value.text if value and value.literal else "{}"
+            elif (
+                effect == "kill"
+                or effect == "signal"
+                and value
+                and value.literal
+                and _signal(value.text) in row.attrs["when"]
+            ):
+                signal = True
+        if unknown:
+            if row.attrs.get("feed") and not dynamic:
+                self.add("privileged", "indeterminate elevation option", True)
+            elif elevated:
+                self.add("privileged", "indeterminate elevated argv", self.proposal)
+            if row.mode in {"argv", "replace-argv", "subcommands"}:
+                self.conservative(words, stdin, elevated)
+            if row.mode in {"argv", "replace-argv"} and not dynamic:
+                self.add("privileged", "indeterminate inner command", self.proposal)
+            if (
+                row.mode in {"shell", "interpreter", "signal", "refspec"}
+                or row.attrs.get("glob")
+                or set(row.effects.values()).intersection(
+                    {"recursive", "recursive-removal", "text", "shell-program", "destructive", "file-code"}
+                )
+            ):
+                self.add("destructive", "indeterminate option")
+            for child in row.subs.values():
+                if child.floor == "privileged":
+                    self.add("privileged", "indeterminate subcommand", self.proposal)
+                elif child.floor == "destructive":
+                    self.add("destructive", "indeterminate subcommand")
+        if "query" in active and not unknown and not args:
+            return
+        if row.attrs.get("assignments"):
+            while args:
+                key, sep, _ = _prefix(args[0]).partition("=")
+                if not sep or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key):
+                    break
+                if key in self.forbidden_names:
+                    self.add("mutating", f"assignment to {key} is rejected", True)
+                args = args[1:]
+        if dynamic:
+            self.conservative(args, stdin, True)
+            return
+        if values:
+            self.conservative(args, stdin, elevated)
+        if row.mode in {"argv", "replace-argv"}:
+            args = args[row.attrs.get("skip", 0) :]
+            if args:
+                if row.mode == "replace-argv":
+                    if "stdin-file" not in active and "stdin-tty" not in active:
+                        stdin = "unknown"
+                    args = (
+                        _replaced(args, replacement)
+                        if replacement
+                        else [*args, Word("", False, "<input argument>")]
+                    )
+                self.command(args, stdin, elevated)
+            elif "query" not in active:
+                self.default(
+                    row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
+                )
+        elif row.mode == "subcommands":
+            if args:
+                child = row.subs.get(_literal(args[0]))
+                if child:
+                    self.evaluate(child, args[1:], stdin, elevated, uncertain=uncertain)
+                elif not args[0].literal:
+                    self.conservative(args[1:], stdin, elevated)
+                    if any(c.floor == "privileged" for c in row.subs.values()):
+                        self.add("privileged", "indeterminate subcommand", self.proposal)
+                    elif row.subs:
+                        self.add("destructive", "indeterminate subcommand")
+        elif row.mode in {"interpreter", "shell"}:
+            if args or values or stdin != "terminal":
+                self.code(args, stdin, elevated)
+            else:
+                self.default(row.attrs["terminal"], elevated)
+        elif row.mode in {"text", "stored"} and (args or elevated):
+            self.code(args, stdin, elevated)
+        elif (
+            row.mode == "signal"
+            and signal
+            and ("target-all" in active or any(_literal(w) == "-1" for w in args))
+        ):
+            self.add("destructive", "signals all processes")
+        elif row.mode == "refspec" and any(
+            w.literal and len(w.text) > 1 and w.text.startswith(tuple(row.attrs["postfix"]))
+            for w in args
+        ):
+            self.add("destructive", "destructive refspec")
+        elif row.mode == "declare" and any("=" in _prefix(w) for w in args):
+            self.add("session-altering", "variable assignment")
+        elif row.mode in {"operands", "keywords"} and (unknown or row.floor == "privileged"):
+            self.conservative(args, stdin, elevated)
+        if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
+            self.add("destructive", "indeterminate removal operand")
+
+    def find_actions(self, row, args, stdin, elevated):
+        i = 0
+        while i < len(args):
+            name = _literal(args[i])
+            if name is None:
+                self.add("destructive", "indeterminate find action")
+                self.conservative(args[i + 1 :], stdin, elevated)
+            elif name in row.attrs["actions"]:
+                self.add("destructive", "destructive find action")
+            elif name in row.attrs["exec_actions"]:
+                start = i + 1
+                i = start
+                while i < len(args):
+                    token = _literal(args[i])
+                    if token == ";" or (
+                        token == "+"
+                        and name in row.attrs["plus_actions"]
+                        and i > start
+                        and _literal(args[i - 1]) == "{}"
+                    ):
+                        break
+                    i += 1
+                self.add("destructive", "find executes a command")
+                self.command(_replaced(args[start:i], "{}"), stdin, elevated)
+            elif name in row.options:
+                i += {"required": 1, "two": 2}.get(row.options[name], 0)
+            i += 1
+
+    def scan(self, row, words, stdin, elevated):
+        opts, operands = [], []
+        unknown = False
+        i = 0
+        while i < len(words):
+            word = words[i]
+            name = _literal(word)
+            if name == "--":
+                operands.extend(words[i + 1 :])
+                break
+            if row.mode == "keywords" and name in row.options:
+                i += 1
+                if row.options[name] == "required":
+                    if i >= len(words):
+                        unknown = True
+                    else:
+                        opts.append((name, words[i]))
+                        i += 1
+                continue
+            if name is None or name == "-" or not name.startswith("-"):
+                if name is None and not _tilde(word) and not re.match(r"^[^-].*", _prefix(word)):
+                    unknown = True
+                if not row.attrs.get("permute"):
+                    operands.extend(words[i:])
+                    break
+                operands.append(word)
+                i += 1
+                continue
+            i += 1
+            if row.mode == "signal" and name not in row.options:
+                signal_option = "-" + _signal(name[1:])
+                if row.effects.get(signal_option) == "kill":
+                    name = signal_option
+            long = name.startswith("--") or name in row.options
+            letters = [name.split("=", 1)[0]] if long else ["-" + c for c in name[1:]]
+            for j, opt in enumerate(letters):
+                arity = row.options.get(opt)
+                if not arity:
+                    unknown = True
+                    break
+                attached = (
+                    (name.partition("=")[2] if "=" in name else None)
+                    if long
+                    else name[j + 2 :] or None
+                )
+                if arity == "flags":
+                    if long and attached is not None:
+                        unknown = True
+                    opts.append((opt, None))
+                    continue
+                value = None
+                if attached is not None:
+                    # This slice is inside one proven literal option, never re-lexed.
+                    value = Word(attached, True, attached)
+                elif i < len(words) and arity != "optional":
+                    next_word = words[i]
+                    if (
+                        arity == "required"
+                        and not row.attrs.get("feed")
+                        or next_word.literal
+                        and not next_word.text.startswith("-")
+                    ):
+                        if arity == "union":
+                            # One implementation starts its child here. Check that reading
+                            # as well as the implementation consuming the separate value.
+                            self.command(words[i:], stdin, elevated)
+                        value = next_word
+                        i += 1
+                    elif arity == "required":
+                        unknown = True
+                elif arity == "required":
+                    unknown = True
+                if arity == "two":
+                    if i >= len(words):
+                        unknown = True
+                    else:
+                        i += 1
+                opts.append((opt, value))
+                if row.effects.get(opt) == "split":
+                    return opts, operands + list(words[i:]), unknown
+                break
+        return opts, operands, unknown
+
+
+def classify(invocation: Invocation, policy: Policy, proposal: bool) -> Verdict:
+    state = _Assessment(*policy, proposal)
+    state.command(invocation.words, _stdin(invocation), reserved=invocation.time_reserved)
+    return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)

@@ -148,7 +148,7 @@ class Scenario:
 
         loaded = prompts.Prompts("Fixture", (), "State={state}\nRequest={request}", ())
         self.repl = Repl(
-            read, self.out, backend=self.backend, prompts=loaded,
+            read, self.out, target_id="ubuntu-26.04", backend=self.backend, prompts=loaded,
             session=self.recorder, authority=self.recorder.authorize,
         )
         # Keep the existing constructor usable when the C4 runner reverts production hunks.

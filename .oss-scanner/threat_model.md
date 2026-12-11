@@ -228,8 +228,17 @@ Trusted:
   `/dev/fd` or `/proc/*/fd` path, or a non-literal target. (5) Input over 8 KiB is
   decision C before it is parsed, and the walk has a node and depth budget; any internal
   error is decision C, and `classify` never raises. (6) No reason string carries a raw
-  control or hidden character from the input. The command layer, §7 and §8 are still
-  stubs that fail closed: every simple command is at least `mutating`.
+  control or hidden character from the input. The command layer applies the selected target's reviewed argv grammar.
+  Missing or invalid policy rejects the assessment. An unknown command starts at
+  `mutating`. A dynamic command may elevate and rejects a proposal. Typed
+  `git log | $PAGER` is privileged; bashwalker 0.2.0 reports unknown stdin, so the
+  pipe alone cannot establish a §5 rejection. Executable text stays opaque (#205),
+  an unelevated interpreter behind an unknown wrapper may be missed, and protected
+  names and stored code await #206. Git `-c`/`--config-env`, tar's command options
+  and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+  The command layer cannot determine whether a redirect truncates an existing file
+  outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+  No allowlist entry is active.
 - **The command model and the reader have no network**; the model server listens only on
   a `0600` Unix socket (ADR-0018).
 - **Locally complete**: no telemetry and no outbound connection in the default config.

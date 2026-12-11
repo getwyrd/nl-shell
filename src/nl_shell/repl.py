@@ -149,6 +149,7 @@ class Repl:
         out: TextIO,
         status_lines: Sequence[StatusLine] = (),
         *,
+        target_id: str | None = None,
         backend: Backend | None = None,
         prompts: Prompts | None = None,
         session: Session | None = None,
@@ -165,6 +166,7 @@ class Repl:
         # (see the `StatusLine` comment in nl_shell.input_modes).
         self._status_lines = tuple(status_lines)
         # No backend is the interactive default until the CLI builds the model client.
+        self._target_id = target_id
         self._backend = backend
         self._prompts = prompts
         self._session = session
@@ -181,6 +183,7 @@ class Repl:
         cls,
         status_lines: Sequence[StatusLine] = (),
         *,
+        target_id: str | None = None,
         backend: Backend | None = None,
         prompts: Prompts | None = None,
         session: Session | None = None,
@@ -193,6 +196,7 @@ class Repl:
             reader.prompt,
             sys.stdout,
             status_lines,
+            target_id=target_id,
             backend=backend,
             prompts=prompts,
             session=session,
@@ -260,7 +264,9 @@ class Repl:
                 return Decision(
                     source, assessment, session, snapshot, authorization.terminal
                 )
-        assessment = confirm.Assessment(gate.classify(source, origin=origin, label=label))
+        assessment = confirm.Assessment(
+            gate.classify(source, origin=origin, label=label, target_id=self._target_id)
+        )
         return Decision(source, assessment)
 
     def _review(

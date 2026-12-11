@@ -32,7 +32,7 @@ def scripted(*lines):
 
 def run(*lines):
     out = io.StringIO()
-    status = Repl(scripted(*lines), out).run()
+    status = Repl(scripted(*lines), out, target_id="ubuntu-26.04").run()
     return status, out.getvalue()
 
 
@@ -175,7 +175,7 @@ def test_path_is_read_on_every_line(fake_path, tmp_path, monkeypatch):
         return "frobnicate the widgets"
 
     out = io.StringIO()
-    assert Repl(read, out).run() == 0
+    assert Repl(read, out, target_id="ubuntu-26.04").run() == 0
     assert out.getvalue() == NATURAL_LANGUAGE + "\n" + COMMAND + "\n"
 
 

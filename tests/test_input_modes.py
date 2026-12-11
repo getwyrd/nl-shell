@@ -76,7 +76,7 @@ def scripted(*lines):
 
 def run(*lines):
     out = io.StringIO()
-    status = Repl(scripted(*lines), out).run()
+    status = Repl(scripted(*lines), out, target_id="ubuntu-26.04").run()
     return status, out.getvalue()
 
 
@@ -161,7 +161,7 @@ def test_status_lines_can_be_extended(fake_path):
     import nl_shell
 
     out = io.StringIO()
-    assert Repl(scripted(":status"), out, status_lines=[lambda: "extra: yes"]).run() == 0
+    assert Repl(scripted(":status"), out, target_id="ubuntu-26.04", status_lines=[lambda: "extra: yes"]).run() == 0
     lines = out.getvalue().splitlines()
     assert lines.index("extra: yes") > lines.index(STATUS + nl_shell.__version__)
     # The line belongs to that session only: a new Repl does not show it.
