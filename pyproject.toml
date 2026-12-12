@@ -43,4 +43,5 @@ markers = [
     "vm: needs the throwaway reference VM (NL_SHELL_TEST_VM=1)",
     "gpu: needs a GPU (NL_SHELL_TEST_GPU=1)",
     "teacher: calls the teacher endpoint (NL_SHELL_TEST_TEACHER=1)",
+    "reference_host: audits the 26.04 reference host (NL_SHELL_TEST_REFERENCE_HOST=1)",
 ]

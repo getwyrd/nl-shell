@@ -40,7 +40,8 @@ def test_privilege_commands_hit_the_guard(name):
 
 
 @pytest.mark.parametrize("marker,env", [("sudo", "NL_SHELL_TEST_VM"), ("vm", "NL_SHELL_TEST_VM"),
-                                        ("gpu", "NL_SHELL_TEST_GPU"), ("teacher", "NL_SHELL_TEST_TEACHER")])
+                                        ("gpu", "NL_SHELL_TEST_GPU"), ("teacher", "NL_SHELL_TEST_TEACHER"),
+                                        ("reference_host", "NL_SHELL_TEST_REFERENCE_HOST")])
 def test_environment_markers_skip_unless_enabled(pytester, monkeypatch, marker, env):
     pytester.makeconftest((Path(__file__).parent / "conftest.py").read_text())
     pytester.makepyfile(f"""

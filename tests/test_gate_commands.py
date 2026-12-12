@@ -722,6 +722,7 @@ def test_permission_exclusion_requires_inaccessible_help(tmp_path, monkeypatch):
         audit.restricted_scope(helper, record, {}, {})
 
 
+@pytest.mark.reference_host
 def test_reference_live_usage():
     import platform
     import gate_usage as audit
@@ -731,8 +732,12 @@ def test_reference_live_usage():
     except OSError:
         release = {}
     packages = audit.installed() if Path("/var/lib/dpkg/status").is_file() else {}
-    if not audit.reference(release, packages):
-        pytest.skip("requires Ubuntu 26.04 with both installed sudo packages")
+    # Selected by NL_SHELL_TEST_REFERENCE_HOST=1, never by guessing the host: a CI runner
+    # on Ubuntu 26.04 has both sudo packages too. Asked for by name, a host that is not the
+    # reference fails rather than skips.
+    assert audit.reference(release, packages), (
+        "NL_SHELL_TEST_REFERENCE_HOST=1 requires Ubuntu 26.04 with sudo and sudo-rs installed"
+    )
     assert release["VERSION"] == "26.04.1 LTS (Resolute Raccoon)"
     assert Path("/usr/bin/sudo.ws").is_file() and Path("/usr/bin/sudo-rs").is_file()
     assert POLICY.is_file() and INVENTORY.is_file()
