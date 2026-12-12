@@ -123,7 +123,7 @@ def session(monkeypatch, recorder, turns, *, decisions, responses=(), state=()):
     stub = RecordingStub(responses)
     out = io.StringIO()
     loaded = prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ())
-    repl = Repl(scripted(recorder, *turns), out, backend=stub, prompts=loaded)
+    repl = Repl(scripted(recorder, *turns), out, target_id="ubuntu-26.04", backend=stub, prompts=loaded)
     # Existing entry point and imports work even when C4 reverts all production changes.
     monkeypatch.setattr(repl, "_session", recorder, raising=False)
     monkeypatch.setattr(repl, "_authority", authority(recorder, decisions), raising=False)
@@ -381,7 +381,7 @@ def test_missing_or_changed_snapshot_and_missing_protected_path_cannot_submit(mo
         (snapshot_as(SNAPSHOT), (EXPLICIT, shift_after_review)),
         (snapshot_as(SNAPSHOT), (EXPLICIT, "protected")),
     )
-    repl = Repl(read, out, backend=stub, prompts=prompts.Prompts("x", (), "{state}{request}", ()))
+    repl = Repl(read, out, target_id="ubuntu-26.04", backend=stub, prompts=prompts.Prompts("x", (), "{state}{request}", ()))
     monkeypatch.setattr(repl, "_session", recorder, raising=False)
     monkeypatch.setattr(repl, "_authority", decide, raising=False)
     assert repl.run() == 0
@@ -402,8 +402,8 @@ def test_shipped_cli_assesses_but_only_complete_authority_can_submit(monkeypatch
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     actual_gate = gate.classify
 
-    def observe(source, *, origin="typed", label=None):
-        verdict = actual_gate(source, origin=origin, label=label)
+    def observe(source, *, origin="typed", label=None, target_id=None):
+        verdict = actual_gate(source, origin=origin, label=label, target_id=target_id)
         recorder.trace.append(("real gate", origin, label, source, verdict.cls, verdict.rejected))
         return verdict
 
@@ -438,7 +438,7 @@ def test_shipped_cli_assesses_but_only_complete_authority_can_submit(monkeypatch
         assert session is recorder and snapshot is SNAPSHOT
         recorder.trace.append(assessed(text, origin, snapshot))
         return SimpleNamespace(
-            assessment=confirm.Assessment(gate.classify(text, origin=origin, label="read-only")),
+            assessment=confirm.Assessment(gate.classify(text, origin=origin, label="read-only", target_id="ubuntu-26.04")),
             terminal=None,
         )
 

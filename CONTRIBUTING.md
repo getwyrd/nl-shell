@@ -40,6 +40,7 @@ This appends a `Signed-off-by: Your Name <you@example.com>` trailer (using your
   | `vm` | `NL_SHELL_TEST_VM=1` | anything else that must run in the reference VM |
   | `gpu` | `NL_SHELL_TEST_GPU=1` | model inference or training on a GPU |
   | `teacher` | `NL_SHELL_TEST_TEACHER=1` | calls to the teacher endpoint |
+  | `reference_host` | `NL_SHELL_TEST_REFERENCE_HOST=1` | checking `targets/ubuntu-26.04/commands.toml` against the installed help and packages of the Ubuntu 26.04 reference host; on any other host it fails |
 
   Never set `NL_SHELL_TEST_VM=1` on your own machine: `sudo` tests then use the real sudo.
 - **Build-time code lives apart from the shipped package.** The data pipeline and training

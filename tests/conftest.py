@@ -13,6 +13,9 @@ the environment variable says that environment is available:
     vm       NL_SHELL_TEST_VM=1         anything else that must run in the reference VM
     gpu      NL_SHELL_TEST_GPU=1        model inference or training on a GPU
     teacher  NL_SHELL_TEST_TEACHER=1    calls to the teacher endpoint
+    reference_host  NL_SHELL_TEST_REFERENCE_HOST=1
+                                        audit of the installed help and packages on the
+                                        Ubuntu 26.04 reference host
 
 A `sudo`-marked test also gets the real PATH back, since it is in the VM by definition.
 """
@@ -31,6 +34,7 @@ ENV_FOR_MARKER = {
     "vm": "NL_SHELL_TEST_VM",
     "gpu": "NL_SHELL_TEST_GPU",
     "teacher": "NL_SHELL_TEST_TEACHER",
+    "reference_host": "NL_SHELL_TEST_REFERENCE_HOST",
 }
 
 GUARDED = ("sudo", "su", "pkexec", "doas")

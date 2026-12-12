@@ -132,7 +132,7 @@ def session(*lines, responses=(), out=None):
 
     stub = RecordingStub(responses)
     out = io.StringIO() if out is None else out
-    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded_prompts())
+    repl = Repl(scripted(*lines), out, target_id="ubuntu-26.04", backend=stub, prompts=loaded_prompts())
     assert repl.run() == 0
     return stub, out.getvalue()
 
@@ -234,9 +234,9 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
 
     scripted_lines = scripted(*lines)
 
-    def interactive(cls, status_lines=(), *, backend=None, prompts=None):
+    def interactive(cls, status_lines=(), *, backend=None, prompts=None, target_id=None):
         started.repl = True
-        return Repl(read, out, status_lines, backend=stub, prompts=prompts)
+        return Repl(read, out, status_lines, backend=stub, prompts=prompts, target_id=target_id)
 
     monkeypatch.setattr(cli.Repl, "interactive", classmethod(interactive))
     kwargs = {"os_release_paths": [release]}
@@ -426,7 +426,7 @@ def test_lone_surrogate_command_is_rejected_on_a_utf8_stream():
 
     stub = RecordingStub([raw, DF])
     repl = Repl(
-        scripted("show disk usage", "@list files"), out, backend=stub,
+        scripted("show disk usage", "@list files"), out, target_id="ubuntu-26.04", backend=stub,
         prompts=loaded_prompts(),
     )
     assert repl.run() == 0
@@ -580,7 +580,7 @@ def test_status_lists_the_loaded_prompt_files(
 @pytest.mark.parametrize("line", ["show disk usage", "@show disk usage"])
 def test_without_a_backend_requests_get_the_no_backend_reply(line):
     out = io.StringIO()
-    assert Repl(scripted(line), out).run() == 0
+    assert Repl(scripted(line), out, target_id="ubuntu-26.04").run() == 0
     assert out.getvalue() == NO_BACKEND + "\n"
 
 
@@ -591,7 +591,7 @@ def test_every_repl_reply_escapes_hidden_characters():
     # An unknown meta-command echoes what was typed; a raw U+202E or ESC there would
     # reach the terminal unless the REPL escapes every reply it prints.
     out = io.StringIO()
-    assert Repl(scripted(":foo‮\x1b[2J"), out).run() == 0
+    assert Repl(scripted(":foo‮\x1b[2J"), out, target_id="ubuntu-26.04").run() == 0
     printed = out.getvalue()
     assert printed.startswith("Unknown meta-command :foo\\u202e\\x1b[2J. Known: :")
     assert printed.endswith(".\n") and printed.count("\n") == 1
@@ -616,7 +616,7 @@ def confirmation(source, *answers, width=80, **options):
             raise reply
         return reply
 
-    approved = confirm(source, record, out, width=width, **options)
+    approved = confirm(source, record, out, width=width, target_id="ubuntu-26.04", **options)
     return approved, out.getvalue(), prompts
 
 

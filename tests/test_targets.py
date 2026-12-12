@@ -144,8 +144,14 @@ def start(fake, monkeypatch, capsys):
     the result #12 will read directly, not only through printed text.
     """
 
+    from nl_shell import targets
+
+    policy = (targets.TARGETS_ROOT / "ubuntu-26.04" / "commands.toml").read_bytes()
+    for folder in fake.root.iterdir():
+        (folder / "commands.toml").write_bytes(policy)
+    monkeypatch.setattr(targets, "TARGETS_ROOT", fake.root)
+
     def run(argv, *lines):
-        from nl_shell import targets
 
         out = io.StringIO()
         started = []

@@ -4,16 +4,9 @@
 returns a ``Result`` with the session-log ``gate`` shape
 (``{"class", "reasons", "rejected"}``, spec ``session-log/v1``). It never raises.
 
-This package ships the **shell layer** (issue #196): the character check (§1.1), the
-parse and walk (``nl_shell.gate.parse``, Rules 1-5), and the shell-level rules of §2, §3
-and §5 that need no per-command meaning. The later steps are stubs the pipeline already
-calls, for the issues that replace them:
-
-- ``rules`` (the command layer, #197/#198): every simple command is ``mutating``,
-  "not allowlisted" (decision A's floor);
-- ``live`` (§7, #192): every simple command still ``read-only`` becomes ``mutating``,
-  "live-session resolution not implemented";
-- ``sensitive`` (§8, #190) and ``words`` (#191): no-ops.
+The shell layer establishes syntax and stdin facts. The command layer reads the selected
+target's reviewed command policy. Live read-only resolution (§7) and sensitive paths (§8)
+remain separate steps.
 
 Decision C: any gate failure (an unhandled node kind, the work budget, input over the size
 cap, any internal error) gives ``privileged``, rejected, reason "could not class".
@@ -24,7 +17,6 @@ character or any character ``nl_shell.render.is_hidden`` reports.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from nl_shell import render
@@ -76,7 +68,6 @@ _SESSION_NAMES = frozenset(
 )
 _SESSION_PREFIXES = ("LD_", "SUDO_", "PYTHON", "PERL5", "GIT_")
 _SUDO_REJECTED = ("SUDO_PROMPT", "SUDO_ASKPASS")  # §5
-_SYSTEM_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
 
 
 @dataclass(frozen=True)
@@ -144,23 +135,26 @@ def _could_not_class(detail: str) -> Result:
     return Result(cls="privileged", reasons=(COULD_NOT_CLASS, detail), rejected=True)
 
 
-def classify(command: str, *, origin: str = "typed", label: str | None = None) -> Result:
+def classify(
+    command: str, *, origin: str = "typed", label: str | None = None, target_id: str | None = None
+) -> Result:
     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
     any. Never raises: a failure is decision C."""
     try:
-        return _classify(command, origin, label)
+        return _classify(command, origin, label, target_id)
     except parse.GateFailure as exc:
         return _could_not_class(str(exc))
     except Exception as exc:  # decision C: any internal error fails closed
         return _could_not_class(f"internal error ({type(exc).__name__})")
 
 
-def _classify(command: str, origin: str, label: str | None) -> Result:
+def _classify(command: str, origin: str, label: str | None, target_id: str | None) -> Result:
     if not isinstance(command, str) or origin not in ORIGINS:
         raise parse.GateFailure("bad arguments")
     if label is not None and label not in CLASSES:
         raise parse.GateFailure("unknown model label")
+    policy = rules.load(target_id)
     proposal = origin == "proposal"
     tally = _Tally()
 
@@ -197,8 +191,8 @@ def _classify(command: str, origin: str, label: str | None) -> Result:
             tally.verdict(word_verdict)
 
     for invocation in layer.invocations:
-        _shell_rules(tally, invocation)
-        verdict = rules.classify(invocation)
+        _shell_rules(tally, invocation, policy.system_dirs)
+        verdict = rules.classify(invocation, policy, proposal)
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
         extra = sensitive.check(invocation)
@@ -248,7 +242,7 @@ def _assignments(tally: _Tally, layer: parse.ShellLayer) -> None:
             tally.raise_to("session-altering", f"assignment to {name}")
 
 
-def _shell_rules(tally: _Tally, invocation: Invocation) -> None:
+def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[str]) -> None:
     """§2 rules that need no per-command meaning."""
     for assignment in invocation.assignments:
         if assignment.role == "prefix":
@@ -258,18 +252,12 @@ def _shell_rules(tally: _Tally, invocation: Invocation) -> None:
         return  # no command word (`PATH=x >/dev/null`): nothing to judge here
     if not word.literal:
         tally.raise_to("mutating", f"command word is not a literal: {word.source}")
-    elif "/" in word.text and not _system_path(word.text):
-        tally.raise_to(
-            "mutating",
-            f"command word is a path outside the system directories: {word.text}",
-        )
-
-
-def _system_path(path: str) -> bool:
-    if not path.startswith("/"):
-        return False
-    parts = path.split("/")
-    if ".." in parts or "." in parts:
-        return False
-    directory, _, name = re.sub(r"/+", "/", path).rpartition("/")
-    return bool(name) and directory in _SYSTEM_DIRS
+    elif "/" in word.text:
+        if rules.system_command_path(word.text, system_dirs) is None:
+            tally.raise_to(
+                "mutating", f"command word is a path outside the system directories: {word.text}"
+            )
+        elif word.text.endswith("/") or {".", ".."}.intersection(word.text.split("/")):
+            tally.raise_to(
+                "mutating", f"command path has a trailing slash or dot component: {word.text}"
+            )
