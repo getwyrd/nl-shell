@@ -231,8 +231,8 @@ Trusted:
   control or hidden character from the input. The command layer applies the selected target's reviewed argv grammar.
   Missing or invalid policy rejects the assessment. An unknown command starts at
   `mutating`. A dynamic command may elevate and rejects a proposal. Typed
-  `git log | $PAGER` is privileged; bashwalker 0.2.0 reports unknown stdin, so the
-  pipe alone cannot establish a §5 rejection. Executable text stays opaque (#205),
+  `git log | $PAGER` is privileged. The walker reports unknown stdin, so the pipe
+  alone cannot establish a §5 rejection. Executable text stays opaque (#205),
   an unelevated interpreter behind an unknown wrapper may be missed, and protected
   names and stored code await #206. Git `-c`/`--config-env`, tar's command options
   and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.

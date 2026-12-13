@@ -332,9 +332,44 @@ def test_rule1_untrusted_redirects():
 # --- Rule 2 --------------------------------------------------------------------------
 
 
+def _literal_continuation(root, offset: int) -> bool:
+    node = root.descendant_for_byte_range(offset, offset + 1)
+    literal = False
+    while node is not None:
+        if node.type in ("comment", "raw_string", "ansi_c_string"):
+            literal = True
+        if node.type == "heredoc_body":
+            # Bash reads the body before parsing its expansions. Delimiter quoting
+            # controls whether the body keeps backslash-newlines.
+            for child in node.parent.named_children:
+                if child.type == "heredoc_start":
+                    literal = any(mark in child.text for mark in (b"'", b'"', b"\\"))
+                    break
+        node = node.parent
+    return literal
+
+
+def _rule2_tree(command: str):
+    parse_source = shell().parse_source
+    source = command.encode("utf-8", "surrogatepass")
+    tree = parse_source(source)
+    backslashes_before_lf = re.compile(rb"(\\+)\n")
+    offset = 0
+    while match := backslashes_before_lf.search(source, offset):
+        offset = match.end()
+        backslash = offset - 2
+        if len(match[1]) % 2 == 0 or _literal_continuation(tree.root_node, backslash):
+            continue
+        # Bash joins continued lines before counting commands. A join can change
+        # how the following text is read, so parse again before testing the next one.
+        source = source[:backslash] + source[offset:]
+        offset = match.start()
+        tree = parse_source(source)
+    return tree
+
+
 def _tree_counts(command: str) -> tuple[int, set[str]]:
-    parse = shell()
-    tree = parse.parse_source(command.encode("utf-8", "surrogatepass"))
+    tree = _rule2_tree(command)
     count, kinds, stack = 0, set(), [tree.root_node]
     while stack:
         node = stack.pop()
@@ -381,6 +416,38 @@ def test_rule2_one_invocation_per_simple_command():
         assert len(layer.invocations) == expected, command
     layer = parse.shell_layer("echo $((10#$(rm x)))")
     assert [i.words[0].text for i in layer.invocations] == ["rm", "echo"]
+
+
+@pytest.mark.parametrize(
+    "command, count",
+    [
+        ("# c \\\necho y", 1),
+        ("echo a\\\\\necho y", 2),
+        ("echo a\\\\\\\necho y", 1),
+        ("cat <<'E'\nx\\\nE\necho y", 2),
+        ('cat <<"E"\nx\\\nE\necho y', 2),
+        ("cat <<\\E\nx\\\nE\necho y", 2),
+    ],
+)
+def test_rule2_continuation_contexts(command, count):
+    assert _tree_counts(command)[0] == count
+    assert len(shell().shell_layer(command).invocations) == count
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<E\nx\\\nE\necho y",  # Joining x and E makes the body consume the next line.
+        "echo a\\\n#b\\\necho y",  # The first join makes #b part of the word.
+    ],
+)
+def test_rule2_continuation_changes_parse_context(command):
+    assert _tree_counts(command)[0] == 1
+
+
+@pytest.mark.parametrize("command", ["echo 'a\\\nb'", "echo $'a\\\nb'"])
+def test_rule2_single_quoted_continuation(command):
+    assert _rule2_tree(command).root_node.text == command.encode()
 
 
 def test_rule2_every_kind_has_a_handler():

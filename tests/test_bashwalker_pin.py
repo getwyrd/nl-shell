@@ -31,4 +31,4 @@ def test_bashwalker_and_tree_sitter_pins_match_installed_requirements():
         assert pin(dependencies, name) == f"=={version(name)}", name
     for name in grammar_packages:
         assert pin(dependencies, name) == pin(walker_requirements, name), name
-    assert pin(dependencies, "bashwalker") == "==0.2.0"
+    assert pin(dependencies, "bashwalker") == "==0.2.1"
