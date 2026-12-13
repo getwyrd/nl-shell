@@ -58,7 +58,8 @@ the STOP guard uses and lose the fixes from bashwalker's review.
   lists them; the loosenings are lines main misread (`3&>f`, where bash takes no
   descriptor before `&>`, and redirects whose target tree-sitter-bash runs on into the
   following words). Moving to bashwalker 0.2.0 also changed verdicts, as listed in the
-  PR for #280.
+  PR for #280. Moving to bashwalker 0.2.1 also changed verdicts, as listed in the PR
+  for #289.
 - `policy-gate/v1` §1 step 2 names bashwalker as the parser layer.
 - Reversing this means taking the walker back into nl-shell at a pinned bashwalker
   version, which the shared history makes straightforward.
