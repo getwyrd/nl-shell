@@ -171,3 +171,29 @@ origin = "typed"
 rejected = false
 class = "session-altering"
 reason = "session builtin"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'true'"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'true &&'"
+origin = "proposal"
+rejected = true
+reason = "unparseable proposal"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'export SUDO_PROMPT=x'"
+origin = "proposal"
+rejected = true
+reason = "assignment to SUDO_PROMPT is rejected"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C PATH=. /usr/bin/bash --noprofile --norc -c 'ls'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"

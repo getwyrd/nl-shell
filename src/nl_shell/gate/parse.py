@@ -21,6 +21,7 @@ from bashwalker.core import (
     MAX_INPUT_BYTES,
     Assignment,
     Invocation,
+    Limits,
     ParseRefused,
     Redirect,
     Stdin,
@@ -209,12 +210,20 @@ class ShellLayer:
     words: list[Word] = field(default_factory=list)
 
 
-def shell_layer(source: str) -> ShellLayer:
+@dataclass
+class WalkBudget:
+    remaining: int = Limits().max_work
+
+
+def shell_layer(source: str, budget: WalkBudget | None = None) -> ShellLayer:
     """Parse and walk ``source``. Raises ``GateFailure`` for decision C."""
+    if budget is None:
+        budget = WalkBudget()
     try:
-        walked = walk(source)
+        walked = walk(source, limits=Limits(max_work=budget.remaining))
     except ParseRefused as exc:
         raise GateFailure(str(exc)) from None
+    budget.remaining -= walked.work
     verdicts = {id(r): judge(r) for r in walked.redirects}
     layer = ShellLayer(
         untrusted=walked.untrusted,

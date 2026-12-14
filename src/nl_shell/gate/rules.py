@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import NamedTuple
@@ -106,6 +107,8 @@ def _rule(data, parent_options=None):
         "terminal",
         "feed",
         "assignments",
+        "clean_environment",
+        "literal_command",
         "skip",
         "permute",
         "operand_role",
@@ -156,6 +159,11 @@ def _rule(data, parent_options=None):
     for key in ("feed", "assignments", "permute", "glob"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError(f"invalid {key}")
+    for key, expected_mode in (("clean_environment", "argv"), ("literal_command", "shell")):
+        if key in data:
+            prefix = _strings(data[key])
+            if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
+                raise ValueError(f"invalid {key} prefix")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
     if type(data.get("skip", 0)) is not int or data.get("skip", 0) < 0:
@@ -283,16 +291,28 @@ def _stdin(inv):
 
 
 @dataclass
+class CommandBudget:
+    remaining: int = 32768
+
+    def spend(self, count):
+        self.remaining -= count
+        if self.remaining < 0:
+            raise GateFailure("command work budget exhausted")
+
+
+@dataclass
 class _Assessment:
     rows: dict
     dynamic: Rule
     forbidden_names: frozenset
     system_dirs: frozenset[str]
     proposal: bool
+    budget: CommandBudget
+    assess_text: Callable[[str], None] | None
+    nested: bool
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
-    remaining: int = 32768
 
     def add(self, cls, reason, reject=False):
         if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
@@ -300,11 +320,6 @@ class _Assessment:
         if reason not in self.reasons:
             self.reasons.append(reason)
         self.rejected |= reject
-
-    def spend(self, count):
-        self.remaining -= count
-        if self.remaining < 0:
-            raise GateFailure("command work budget exhausted")
 
     def lookup(self, name):
         base = posixpath.basename(name)
@@ -314,7 +329,7 @@ class _Assessment:
 
     def conservative(self, words, stdin, elevated):
         """Only whole, identifiable system names can contribute an independent raise."""
-        self.spend(len(words))
+        self.budget.spend(len(words))
         for i, word in enumerate(words):
             if not word.literal and not (
                 word.parts and all(p.literal or p.quoting == "ansi-c" for p in word.parts)
@@ -347,7 +362,7 @@ class _Assessment:
         self.add("privileged", "unreadable command word", self.proposal)
         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
 
-    def command(self, words, stdin, elevated=False, *, reserved=False):
+    def command(self, words, stdin, elevated=False, *, reserved=False, launcher=False):
         if not words or not words[0].source:
             return
         word, *args = words
@@ -369,7 +384,7 @@ class _Assessment:
         else:
             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
                 rule = rule.reserved
-            self.evaluate(rule, args, stdin, elevated)
+            self.evaluate(rule, args, stdin, elevated, launcher=_literal(word) if launcher else None)
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
@@ -383,8 +398,10 @@ class _Assessment:
         elif action == "unknown-command":
             self.add("privileged", "unreadable command word", self.proposal)
 
-    def evaluate(self, row, words, stdin, elevated, *, uncertain=False, dynamic=False):
-        self.spend(1 + len(words))
+    def evaluate(
+        self, row, words, stdin, elevated, *, uncertain=False, dynamic=False, launcher=None
+    ):
+        self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
         elevated |= elevates
         if row.mode != "find":
@@ -393,6 +410,8 @@ class _Assessment:
                 self.add("mutating", NOT_ALLOWLISTED)
                 return
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+        if self.nested and row.attrs.get("operand_role") == "stored-code":
+            self.add("destructive", OPAQUE)
         if row.attrs.get("feed") and stdin == "feed":
             self.add("privileged", "forbidden stdin feed", True)
         if row.mode == "find":
@@ -477,6 +496,18 @@ class _Assessment:
         if row.mode in {"argv", "replace-argv"}:
             args = args[row.attrs.get("skip", 0) :]
             if args:
+                # The consumed prefix includes the assignments stripped above. Every
+                # word must match before the target's Bash row can vouch for the operand.
+                clean_prefix = row.attrs.get("clean_environment")
+                if (
+                    clean_prefix
+                    and launcher is not None
+                    and not elevated
+                    and not unknown
+                    and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
+                    and self.literal_command(args)
+                ):
+                    return
                 if row.mode == "replace-argv":
                     if "stdin-file" not in active and "stdin-tty" not in active:
                         stdin = "unknown"
@@ -525,6 +556,23 @@ class _Assessment:
             self.conservative(args, stdin, elevated)
         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
             self.add("destructive", "indeterminate removal operand")
+
+    def literal_command(self, words):
+        row = self.lookup(words[0].text)
+        if row is None or self.assess_text is None:
+            return False
+        prefix = row.attrs.get("literal_command")
+        if (
+            not prefix
+            or len(words) != len(prefix) + 1
+            or list(map(_literal, words[:-1])) != prefix
+            or not words[-1].literal
+        ):
+            return False
+        self.budget.spend(len(words))
+        self.add(row.floor, row.reason)
+        self.assess_text(words[-1].text)
+        return True
 
     def find_actions(self, row, args, stdin, elevated):
         i = 0
@@ -638,7 +686,23 @@ class _Assessment:
         return opts, operands, unknown
 
 
-def classify(invocation: Invocation, policy: Policy, proposal: bool) -> Verdict:
-    state = _Assessment(*policy, proposal)
-    state.command(invocation.words, _stdin(invocation), reserved=invocation.time_reserved)
+def classify(
+    invocation: Invocation,
+    policy: Policy,
+    proposal: bool,
+    *,
+    budget: CommandBudget,
+    assess_text: Callable[[str], None] | None = None,
+    nested: bool = False,
+) -> Verdict:
+    state = _Assessment(*policy, proposal, budget, assess_text, nested)
+    stdin = _stdin(invocation)
+    launcher = (
+        assess_text is not None
+        and stdin == "terminal"
+        and not invocation.assignments
+        and not invocation.redirects
+        and not invocation.in_function
+    )
+    state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
