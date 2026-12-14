@@ -155,8 +155,27 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
     if label is not None and label not in CLASSES:
         raise parse.GateFailure("unknown model label")
     policy = rules.load(target_id)
-    proposal = origin == "proposal"
     tally = _Tally()
+    _assess(command, origin == "proposal", policy, tally, parse.WalkBudget(), rules.CommandBudget())
+
+    # §1.7: the model's label raises, never lowers.
+    if label is not None and RANK[label] > RANK[tally.cls]:
+        tally.raise_to(label, f"model labelled it {label}")
+    return tally.result()
+
+
+def _assess(
+    command: str,
+    proposal: bool,
+    policy: rules.Policy,
+    tally: _Tally,
+    walk_budget: parse.WalkBudget,
+    command_budget: rules.CommandBudget,
+    *,
+    nested: bool = False,
+) -> None:
+    def assess_text(text: str) -> None:
+        _assess(text, proposal, policy, tally, walk_budget, command_budget, nested=True)
 
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -165,7 +184,7 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
         else:
             tally.raise_to("mutating", "hidden character (shown escaped)")
 
-    layer = parse.shell_layer(command)  # Rule 5's size cap is checked before parsing
+    layer = parse.shell_layer(command, walk_budget)  # Rule 5 checks size before parsing
 
     # §1.2, Rule 1.
     for feature in layer.untrusted:
@@ -173,6 +192,8 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
             tally.reject(f"unparseable proposal: {feature}")
         else:
             tally.raise_to("mutating", f"unparseable: {feature}")
+        if nested and feature not in {"syntax error", "missing token"}:
+            tally.raise_to("destructive", rules.OPAQUE)
 
     _redirects(tally, layer)
     _assignments(tally, layer)
@@ -190,9 +211,17 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
         if word_verdict is not None:
             tally.verdict(word_verdict)
 
+    trusted_launcher = assess_text if not layer.untrusted and not layer.functions else None
     for invocation in layer.invocations:
         _shell_rules(tally, invocation, policy.system_dirs)
-        verdict = rules.classify(invocation, policy, proposal)
+        verdict = rules.classify(
+            invocation,
+            policy,
+            proposal,
+            budget=command_budget,
+            assess_text=trusted_launcher,
+            nested=nested,
+        )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
         extra = sensitive.check(invocation)
@@ -201,11 +230,6 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
     if not layer.invocations:
         # Nothing was proven read-only.
         tally.raise_to("mutating", "no simple command to class")
-
-    # §1.7: the model's label raises, never lowers.
-    if label is not None and RANK[label] > RANK[tally.cls]:
-        tally.raise_to(label, f"model labelled it {label}")
-    return tally.result()
 
 
 def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:

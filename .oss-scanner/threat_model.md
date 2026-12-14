@@ -226,16 +226,24 @@ Trusted:
   `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tcp/…`, `/dev/udp/…`); every other
   redirect is rejected, so fd 3 cannot be reached by a literal descriptor, a dup, a
   `/dev/fd` or `/proc/*/fd` path, or a non-literal target. (5) Input over 8 KiB is
-  decision C before it is parsed, and the walk has a node and depth budget; any internal
-  error is decision C, and `classify` never raises. (6) No reason string carries a raw
-  control or hidden character from the input. The command layer applies the selected target's reviewed argv grammar.
+  decision C before it is parsed. Each classification shares 4,096 units of walker work
+  and 32,768 units of command work across root and nested assessment. Each walk starts
+  with the remaining walker allowance and retains its depth limit. Budget exhaustion
+  and internal errors are decision C, and `classify` never raises. (6) No reason string carries
+  a raw control or hidden character from the input. The command layer applies the selected
+  target's reviewed argv grammar.
   Missing or invalid policy rejects the assessment. An unknown command starts at
   `mutating`. A dynamic command may elevate and rejects a proposal. Typed
   `git log | $PAGER` is privileged. The walker reports unknown stdin, so the pipe
-  alone cannot establish a §5 rejection. Executable text stays opaque (#205),
-  an unelevated interpreter behind an unknown wrapper may be missed, and protected
-  names and stored code await #206. Git `-c`/`--config-env`, tar's command options
-  and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+  alone cannot establish a §5 rejection. On Ubuntu 26.04, the gate assesses a single
+  literal `-c` operand through the same policy stages when the reviewed absolute Bash
+  launcher establishes default noninteractive execution with an environment cleared by
+  `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
+  class and rejections. An unproven execution context, unresolved stored code or a
+  walker finding that makes execution uncertain retains the unreadable-code floor.
+  Stdin scripts stay opaque. An unelevated interpreter behind an unknown wrapper may
+  be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
+  tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
   No allowlist entry is active.

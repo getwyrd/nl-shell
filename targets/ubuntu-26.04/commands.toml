@@ -237,6 +237,7 @@ terminal = "floor"
 effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
 assignments = true
 grammar = "env split-string"
+clean_environment = ["/usr/bin/env", "-i", "LC_MESSAGES=C"]
 
 [[command]]
 names = ["xargs"]
@@ -401,6 +402,7 @@ no_command = "code"
 terminal = "shell"
 effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
 grammar = "bash"
+literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
 
 [[command]]
 names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
