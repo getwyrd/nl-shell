@@ -173,10 +173,8 @@ def _assess(
     command_budget: rules.CommandBudget,
     *,
     nested: bool = False,
+    cwd_unplaced: bool = False,
 ) -> None:
-    def assess_text(text: str) -> None:
-        _assess(text, proposal, policy, tally, walk_budget, command_budget, nested=True)
-
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
         if proposal:
@@ -184,7 +182,22 @@ def _assess(
         else:
             tally.raise_to("mutating", "hidden character (shown escaped)")
 
-    layer = parse.shell_layer(command, walk_budget)  # Rule 5 checks size before parsing
+    # Rule 5 checks size before parsing.
+    layer = parse.shell_layer(command, walk_budget, cwd_unplaced=cwd_unplaced)
+
+    def assess_text(text: str) -> None:
+        # The launched Bash inherits this shell's cwd: an unplaced move here still
+        # leaves the nested operand's relative redirect targets unplaced (Rule 4).
+        _assess(
+            text,
+            proposal,
+            policy,
+            tally,
+            walk_budget,
+            command_budget,
+            nested=True,
+            cwd_unplaced=layer.moves_cwd,
+        )
 
     # §1.2, Rule 1.
     for feature in layer.untrusted:
