@@ -404,6 +404,16 @@ effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code"
 grammar = "bash"
 literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
 
+[command.literal_stdin]
+argv = ["/usr/bin/bash", "--noprofile", "--norc"]
+builtins = [":", "false", "true"]
+# Plain assignments to these variables cannot change the parser or consume input.
+declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
+# Each executable in a standalone chain must have its reviewed absolute spelling.
+# Bash's default PATH can include directories outside the reviewed inventory.
+wrapper = ["/usr/bin/env", "-i"]
+leaf = "/usr/bin/true"
+
 [[command]]
 names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
 mode = "shell"

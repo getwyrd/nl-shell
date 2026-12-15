@@ -173,9 +173,19 @@ def _assess(
     command_budget: rules.CommandBudget,
     *,
     nested: bool = False,
+    stdin_policy: dict | None = None,
 ) -> None:
-    def assess_text(text: str) -> None:
-        _assess(text, proposal, policy, tally, walk_budget, command_budget, nested=True)
+    def assess_text(text: str, stdin_policy: dict | None) -> None:
+        _assess(
+            text,
+            proposal,
+            policy,
+            tally,
+            walk_budget,
+            command_budget,
+            nested=True,
+            stdin_policy=stdin_policy,
+        )
 
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -185,6 +195,10 @@ def _assess(
             tally.raise_to("mutating", "hidden character (shown escaped)")
 
     layer = parse.shell_layer(command, walk_budget)  # Rule 5 checks size before parsing
+    if stdin_policy is not None and not rules.preserves_script_stdin(command, layer, stdin_policy):
+        # A command may consume later bytes or change how Bash reads them. Still
+        # assess the supplied text for independent raises and hard rejections.
+        tally.raise_to("destructive", rules.OPAQUE)
 
     # §1.2, Rule 1.
     for feature in layer.untrusted:
