@@ -828,7 +828,7 @@ def test_rule5_work_budget_and_failures(monkeypatch):
     with monkeypatch.context() as m:
         from nl_shell.gate import rules
 
-        m.setattr(rules, "classify", lambda *args: (_ for _ in ()).throw(RuntimeError("x")))
+        m.setattr(rules, "classify", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("x")))
         assert classify("ls").reasons[0] == COULD_NOT
     for bad in (None, 3, b"ls"):
         assert gate().classify(bad, target_id="ubuntu-26.04").reasons[0] == COULD_NOT
@@ -887,7 +887,7 @@ def read_only_for(word: str):
     """A command layer that calls ``word`` read-only and everything else mutating."""
     from nl_shell.gate import rules
 
-    def fake(invocation, policy, proposal):
+    def fake(invocation, policy, proposal, **kwargs):
         if invocation.words[0].text == word:
             return rules.Verdict("read-only")
         return rules.Verdict("mutating", (NA,))
@@ -927,7 +927,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
 
     seen = []
 
-    def record(invocation, policy, proposal):
+    def record(invocation, policy, proposal, **kwargs):
         seen.append((invocation.kind, invocation.words[0].text))
         return rules.Verdict("mutating", (NA,))
 
