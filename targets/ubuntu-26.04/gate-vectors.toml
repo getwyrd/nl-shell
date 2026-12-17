@@ -197,3 +197,30 @@ origin = "proposal"
 rejected = false
 class = "destructive"
 reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'true'"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<'EOF'\ntrue\nEOF"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'true' <<< 'export SUDO_PROMPT=x'"
+origin = "proposal"
+rejected = true
+reason = "assignment to SUDO_PROMPT is rejected"
+
+[[vector]]
+command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'env -i true'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"

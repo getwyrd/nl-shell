@@ -174,6 +174,7 @@ def _assess(
     *,
     nested: bool = False,
     cwd_unplaced: bool = False,
+    stdin_policy: dict | None = None,
 ) -> None:
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -184,8 +185,12 @@ def _assess(
 
     # Rule 5 checks size before parsing.
     layer = parse.shell_layer(command, walk_budget, cwd_unplaced=cwd_unplaced)
+    if stdin_policy is not None and not rules.preserves_script_stdin(command, layer, stdin_policy):
+        # A command may consume later bytes or change how Bash reads them. Still
+        # assess the supplied text for independent raises and hard rejections.
+        tally.raise_to("destructive", rules.OPAQUE)
 
-    def assess_text(text: str) -> None:
+    def assess_text(text: str, stdin_policy: dict | None) -> None:
         # The launched Bash inherits this shell's cwd: an unplaced move here still
         # leaves the nested operand's relative redirect targets unplaced (Rule 4).
         _assess(
@@ -197,6 +202,7 @@ def _assess(
             command_budget,
             nested=True,
             cwd_unplaced=layer.moves_cwd,
+            stdin_policy=stdin_policy,
         )
 
     # §1.2, Rule 1.

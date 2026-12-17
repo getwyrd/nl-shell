@@ -29,6 +29,7 @@ def test_literal_command_string(origin):
         ("not allowlisted",),
     )
     assert classify(command_string("true"), origin) == direct
+    assert classify(f"{LAUNCHER} <<< 'true'", origin) == direct
 
 
 @pytest.mark.parametrize(
@@ -120,7 +121,6 @@ def test_outer_rejection_and_deeper_assessment_survive():
         f"{LAUNCHER} -O extglob -c 'true'",
         f"{LAUNCHER} -c 'true' arg",
         f"{LAUNCHER} -c 'true' <<< 'true'",
-        f"{LAUNCHER} <<< 'true'",
         f"{LAUNCHER} -c \"trap ':' EXIT; true\"",
         f"{LAUNCHER} -c \"trap ':' EXIT\"",
         f"/usr/bin/env --debug LC_MESSAGES=C {BASH} -c 'true'",

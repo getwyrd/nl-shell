@@ -95,7 +95,7 @@ def _strings(xs):
     return xs
 
 
-def _rule(data, parent_options=None):
+def _rule(data, system_dirs, parent_options=None):
     fields = {
         "mode",
         "floor",
@@ -109,6 +109,7 @@ def _rule(data, parent_options=None):
         "assignments",
         "clean_environment",
         "literal_command",
+        "literal_stdin",
         "skip",
         "permute",
         "operand_role",
@@ -166,6 +167,22 @@ def _rule(data, parent_options=None):
                 raise ValueError(f"invalid {key} prefix")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
+    if "literal_stdin" in data:
+        spec = data["literal_stdin"]
+        if mode != "shell" or grammar != "bash" or not isinstance(spec, dict):
+            raise ValueError("invalid literal stdin policy")
+        if set(spec) != {"argv", "builtins", "declarations", "wrapper", "leaf"}:
+            raise ValueError("invalid literal stdin fields")
+        for key in ("argv", "builtins", "wrapper"):
+            if not _strings(spec[key]):
+                raise ValueError("empty literal stdin rule")
+        if not isinstance(spec["declarations"], dict):
+            raise ValueError("invalid literal stdin declarations")
+        for names in spec["declarations"].values():
+            _strings(names)
+        for path in (spec["argv"][0], spec["wrapper"][0], spec["leaf"]):
+            if not isinstance(path, str) or system_command_path(path, system_dirs) != path:
+                raise ValueError("literal stdin executable needs an exact reviewed system path")
     if type(data.get("skip", 0)) is not int or data.get("skip", 0) < 0:
         raise ValueError("invalid operand count")
     if mode == "find":
@@ -189,8 +206,8 @@ def _rule(data, parent_options=None):
         reason,
         options,
         effects,
-        {k: _rule(v, options) for k, v in data.get("sub", {}).items()},
-        _rule(data["reserved"]) if "reserved" in data else None,
+        {k: _rule(v, system_dirs, options) for k, v in data.get("sub", {}).items()},
+        _rule(data["reserved"], system_dirs) if "reserved" in data else None,
         data,
     )
 
@@ -201,7 +218,7 @@ def _decode(contents):
     fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs"}
     if set(doc) != fields or doc["version"] != 1:
         raise ValueError("invalid command-policy schema")
-    directories = _strings(doc["system_dirs"])
+    directories = frozenset(_strings(doc["system_dirs"]))
     if not directories or any(
         path == "/" or "\0" in path or posixpath.normpath("/" + path.lstrip("/")) != path
         for path in directories
@@ -213,14 +230,12 @@ def _decode(contents):
         names = _strings(entry.pop("names"))
         if not names or rows.keys() & set(names) or len(set(names)) != len(names):
             raise ValueError("duplicate or empty command")
-        rule = _rule(entry)
+        rule = _rule(entry, directories)
         rows.update(dict.fromkeys(names, rule))
     dynamic = rows[doc["dynamic"]]
     if not dynamic.attrs.get("feed") or dynamic.floor != "privileged":
         raise ValueError("missing dynamic elevation semantics")
-    return Policy(
-        rows, dynamic, frozenset(_strings(doc["forbidden_names"])), frozenset(directories)
-    )
+    return Policy(rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories)
 
 
 def load(target_id: str | None) -> Policy:
@@ -290,6 +305,49 @@ def _stdin(inv):
     return descriptors.get("0", inv.stdin.kind)
 
 
+def _literal_stdin(inv):
+    """Keep the walker's final bytes only for a sequence of reviewed fd 0 feeds."""
+    if inv.stdin.kind != "literal" or not inv.redirects:
+        return None
+    for r in inv.redirects:
+        if r.descriptor not in (None, "0") or r.feed is None or r.feed.kind != "literal":
+            return None
+        if r.kind == "herestring_redirect" and r.operator == "<<<":
+            continue
+        # bashwalker also reports literal bytes for some *unquoted* delimiters.
+        # Its trusted << record's display includes the original delimiter spelling.
+        if r.kind != "heredoc_redirect" or not r.display.startswith(("<<'", '<<"')):
+            return None
+    return inv.stdin.value if inv.stdin == inv.redirects[-1].feed else None
+
+
+def preserves_script_stdin(source, layer, spec):
+    """Prove that every statement leaves the remaining script available to Bash."""
+    # Match the entire source to the walker's literal argv. A list of invocation
+    # facts alone can omit control syntax, redirects, assignments or expansions.
+    statements = [s.strip(" \t") for s in re.split("[;\n]", source) if s.strip(" \t")]
+    if layer.untrusted or len(layer.invocations) != len(statements):
+        return False
+    for statement, inv in zip(statements, layer.invocations):
+        argv = [_literal(w) for w in inv.words]
+        if not argv or argv != re.split("[ \t]+", statement):
+            return False
+        if len(argv) == 1 and argv[0] in spec["builtins"]:
+            continue
+        names = spec["declarations"].get(argv[0])
+        if names and len(argv) > 1 and all(
+            "=" in arg and arg.partition("=")[0] in names for arg in argv[1:]
+        ):
+            continue
+        # Only a standalone chain of reviewed absolute executables. In particular,
+        # clearing the environment does not establish Bash's or a child's search path.
+        prefix = spec["wrapper"]
+        repeats = (len(argv) - 1) // len(prefix)
+        if statement != source.strip(" \t\n") or argv != prefix * repeats + [spec["leaf"]]:
+            return False
+    return True
+
+
 @dataclass
 class CommandBudget:
     remaining: int = 32768
@@ -308,7 +366,8 @@ class _Assessment:
     system_dirs: frozenset[str]
     proposal: bool
     budget: CommandBudget
-    assess_text: Callable[[str], None] | None
+    assess_text: Callable[[str, dict | None], None] | None
+    stdin_script: str | None
     nested: bool
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
@@ -561,17 +620,25 @@ class _Assessment:
         row = self.lookup(words[0].text)
         if row is None or self.assess_text is None:
             return False
-        prefix = row.attrs.get("literal_command")
-        if (
-            not prefix
-            or len(words) != len(prefix) + 1
-            or list(map(_literal, words[:-1])) != prefix
-            or not words[-1].literal
-        ):
-            return False
+        if self.stdin_script is not None:
+            spec = row.attrs.get("literal_stdin")
+            if not spec or list(map(_literal, words)) != spec["argv"]:
+                return False
+            text = self.stdin_script
+        else:
+            spec = None
+            prefix = row.attrs.get("literal_command")
+            if (
+                not prefix
+                or len(words) != len(prefix) + 1
+                or list(map(_literal, words[:-1])) != prefix
+                or not words[-1].literal
+            ):
+                return False
+            text = words[-1].text
         self.budget.spend(len(words))
         self.add(row.floor, row.reason)
-        self.assess_text(words[-1].text)
+        self.assess_text(text, spec)
         return True
 
     def find_actions(self, row, args, stdin, elevated):
@@ -692,16 +759,16 @@ def classify(
     proposal: bool,
     *,
     budget: CommandBudget,
-    assess_text: Callable[[str], None] | None = None,
+    assess_text: Callable[[str, dict | None], None] | None = None,
     nested: bool = False,
 ) -> Verdict:
-    state = _Assessment(*policy, proposal, budget, assess_text, nested)
+    script = _literal_stdin(invocation)
+    state = _Assessment(*policy, proposal, budget, assess_text, script, nested)
     stdin = _stdin(invocation)
     launcher = (
         assess_text is not None
-        and stdin == "terminal"
+        and (script is not None or (stdin == "terminal" and not invocation.redirects))
         and not invocation.assignments
-        and not invocation.redirects
         and not invocation.in_function
     )
     state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
