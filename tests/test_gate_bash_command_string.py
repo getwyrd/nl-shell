@@ -67,6 +67,34 @@ def test_nested_policy(origin, text, reason):
     assert set(direct.reasons) <= set(result.reasons)
 
 
+MOVED = "the command moves where the gate cannot place it"
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    ("outer", "target"),
+    [("cd /dev && ", "sda"), ("cd /proc && ", "f"), ('cd "$d" && ', "f")],
+)
+@pytest.mark.parametrize("depth", [1, 2])
+def test_outer_cwd_move_reaches_nested_redirects(origin, outer, target, depth):
+    # The launched Bash inherits the outer cwd, so the direct form's Rule 4 rejection holds.
+    text = f"echo x >{target}"
+    direct = classify(outer + text, origin)
+    assert direct.rejected and any(MOVED in r for r in direct.reasons)
+    for _ in range(depth):
+        text = command_string(text)
+    result = classify(outer + text, origin)
+    assert result.rejected
+    assert any(MOVED in r for r in result.reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_placed_outer_cwd_keeps_nested_redirects(origin):
+    result = classify("cd /tmp && " + command_string("echo x >f"), origin)
+    assert not result.rejected
+    assert not any(MOVED in r for r in result.reasons)
+
+
 def test_outer_label_keeps_nested_rejection():
     result = classify(command_string("export SUDO_PROMPT=x"), "proposal", label="privileged")
     assert (result.cls, result.rejected) == ("privileged", True)

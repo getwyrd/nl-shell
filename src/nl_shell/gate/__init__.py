@@ -173,9 +173,26 @@ def _assess(
     command_budget: rules.CommandBudget,
     *,
     nested: bool = False,
+    cwd_unplaced: bool = False,
     stdin_policy: dict | None = None,
 ) -> None:
+    # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+    if render.has_hidden(command):
+        if proposal:
+            tally.reject("proposal holds a hidden character")
+        else:
+            tally.raise_to("mutating", "hidden character (shown escaped)")
+
+    # Rule 5 checks size before parsing.
+    layer = parse.shell_layer(command, walk_budget, cwd_unplaced=cwd_unplaced)
+    if stdin_policy is not None and not rules.preserves_script_stdin(command, layer, stdin_policy):
+        # A command may consume later bytes or change how Bash reads them. Still
+        # assess the supplied text for independent raises and hard rejections.
+        tally.raise_to("destructive", rules.OPAQUE)
+
     def assess_text(text: str, stdin_policy: dict | None) -> None:
+        # The launched Bash inherits this shell's cwd: an unplaced move here still
+        # leaves the nested operand's relative redirect targets unplaced (Rule 4).
         _assess(
             text,
             proposal,
@@ -184,21 +201,9 @@ def _assess(
             walk_budget,
             command_budget,
             nested=True,
+            cwd_unplaced=layer.moves_cwd,
             stdin_policy=stdin_policy,
         )
-
-    # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
-    if render.has_hidden(command):
-        if proposal:
-            tally.reject("proposal holds a hidden character")
-        else:
-            tally.raise_to("mutating", "hidden character (shown escaped)")
-
-    layer = parse.shell_layer(command, walk_budget)  # Rule 5 checks size before parsing
-    if stdin_policy is not None and not rules.preserves_script_stdin(command, layer, stdin_policy):
-        # A command may consume later bytes or change how Bash reads them. Still
-        # assess the supplied text for independent raises and hard rejections.
-        tally.raise_to("destructive", rules.OPAQUE)
 
     # §1.2, Rule 1.
     for feature in layer.untrusted:

@@ -208,6 +208,9 @@ class ShellLayer:
     redirects: list[JudgedRedirect] = field(default_factory=list)
     process_substitutions: int = 0
     words: list[Word] = field(default_factory=list)
+    # The input can move the cwd or ``HOME`` where the gate cannot place it (or the
+    # shell that runs it inherited such a move); a nested ``-c`` operand inherits this.
+    moves_cwd: bool = False
 
 
 @dataclass
@@ -215,8 +218,11 @@ class WalkBudget:
     remaining: int = Limits().max_work
 
 
-def shell_layer(source: str, budget: WalkBudget | None = None) -> ShellLayer:
-    """Parse and walk ``source``. Raises ``GateFailure`` for decision C."""
+def shell_layer(
+    source: str, budget: WalkBudget | None = None, *, cwd_unplaced: bool = False
+) -> ShellLayer:
+    """Parse and walk ``source``. Raises ``GateFailure`` for decision C. ``cwd_unplaced``
+    says the shell running ``source`` starts in a cwd the gate cannot place."""
     if budget is None:
         budget = WalkBudget()
     try:
@@ -234,7 +240,7 @@ def shell_layer(source: str, budget: WalkBudget | None = None) -> ShellLayer:
         process_substitutions=walked.process_substitutions,
         words=walked.words,
     )
-    _unplaced_targets(layer)
+    _unplaced_targets(layer, cwd_unplaced)
     return layer
 
 
@@ -267,15 +273,14 @@ def _cd_placed(invocation: Invocation, head: Word) -> bool:
     return not operands or (len(operands) == 1 and _placed(operands[0]))
 
 
-def _unplaced_targets(layer: ShellLayer) -> None:
+def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:
     """Rule 4: reject accepted relative and ``~`` targets when the input itself can move
     the cwd or ``HOME`` somewhere the gate cannot place (``cd "$d" && echo x >f``,
     ``HOME=/dev; echo x >~/sda``): in source order or on a later loop pass, it cannot
     prove where they land. ``cd /tmp`` and ``HOME=/home/u`` keep them out of ``/dev``,
-    ``/proc`` and ``/sys``; where the session's own cwd is, is the live layer's check."""
-    if not any(r.relative for r in layer.redirects):
-        return
-    moves = bool(layer.functions) or any(
+    ``/proc`` and ``/sys``; where the session's own cwd is, is the live layer's check.
+    ``inherited`` carries an outer shell's unplaced move into a nested ``-c`` operand."""
+    moves = inherited or bool(layer.functions) or any(
         not a.name
         or a.name == "CDPATH"
         or (a.name in _PLACE_NAMES and not _placed(a.value))
@@ -289,7 +294,8 @@ def _unplaced_targets(layer: ShellLayer) -> None:
             moves = True
         elif head.text in _CWD_CHANGERS and not _cd_placed(invocation, head):
             moves = True
-    if not moves:
+    layer.moves_cwd = moves
+    if not moves or not any(r.relative for r in layer.redirects):
         return
     why = "target relative to a cwd or ~ the command moves where the gate cannot place it"
     layer.redirects = [
