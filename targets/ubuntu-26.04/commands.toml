@@ -3,6 +3,10 @@ version = 1
 dynamic = "sudo"
 forbidden_names = ["SUDO_ASKPASS", "SUDO_PROMPT"]
 
+# Variables glibc's dynamic loader reads before a program's own code runs (ld.so(8)).
+# A trailing * matches any suffix.
+loader_variables = ["GLIBC_TUNABLES", "LD_*"]
+
 # Reviewed inventory parents and their merged-/usr aliases. Match exactly.
 system_dirs = [
     "/bin",
