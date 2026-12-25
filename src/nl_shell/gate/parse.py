@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from itertools import cycle
 
 from bashwalker.core import (
     HANDLERS,
@@ -271,6 +272,92 @@ def _cd_placed(invocation: Invocation, head: Word) -> bool:
     if operands and operands[0].literal and operands[0].text == "--":
         operands.pop(0)
     return not operands or (len(operands) == 1 and _placed(operands[0]))
+
+
+# Builtins that write or export a variable an operand names, with no `=` for the walker to
+# publish as an assignment, and their option letters that take a value. The value is data
+# (`read -p LD_x`), except for `-a` and `-v`, which name the destination.
+_NAME_WRITERS = {"export": "", "declare": "", "typeset": "", "read": "adinNptu", "printf": "v"}
+# Options with which these only display, act on functions or take the export mark away.
+# `export -p NAME` is not among them: bash still exports NAME.
+_NOT_A_WRITE = {"export": "fn", "declare": "fFp", "typeset": "fFp"}
+# One conversion of a printf format. Besides its letter, a `*` width or precision takes an
+# argument. A lone `(` is a time format this pattern does not read.
+_CONVERSION = re.compile(
+    r"%(?:%|[-+ #0']*+(\*|\d*+)(?:\.(\*|-?\d*+))?+[hjlLtz]*+(\([^()]*\)T|[a-zA-Z(]))"
+)
+
+
+def _counted(operands: list[Word]) -> list[Word]:
+    """The arguments ``printf`` writes a ``%n`` count to, given its format and arguments.
+    Bash reuses the format until no argument is left. Every argument counts when an unread
+    format, argument or time format hides which one ``%n`` takes."""
+    if not operands:
+        return []
+    fmt, *arguments = operands
+    if not fmt.literal:
+        return arguments
+    takes = []
+    for width, precision, conversion in _CONVERSION.findall(fmt.text):
+        takes += [part for part in (width, precision) if part == "*"]
+        takes += [conversion] if conversion else []  # `%%` takes none
+    if "n" not in takes:
+        return []
+    if "(" in takes or not all(w.literal for w in arguments):
+        return arguments
+    return [w for w, taker in zip(arguments, cycle(takes)) if taker == "n"]
+
+
+def _written_names(invocation: Invocation) -> list[str]:
+    """The literal operands that name a variable this command writes or exports. An operand
+    the walker cannot read already makes the tree untrusted; an option value does not."""
+    head = command_head(invocation)
+    if head is None or not head.literal:
+        return []
+    words = list(invocation.words)
+    operands = words[words.index(head) + 1 :]
+    if head.text == "getopts":
+        if operands and operands[0].text == "--":
+            operands.pop(0)
+        return [w.text for w in operands[1:2]]  # after the option string
+    if head.text not in _NAME_WRITERS:
+        return []
+    names = []
+    while operands and operands[0].literal and re.match(r"-.", operands[0].text, re.S):
+        option = operands.pop(0).text
+        if option == "--":
+            break
+        for end, letter in enumerate(option[1:], start=2):
+            if letter in _NOT_A_WRITE.get(head.text, ""):
+                return []
+            if letter not in _NAME_WRITERS[head.text]:
+                continue
+            value = option[end:]
+            if not value and operands:
+                if not operands[0].literal:
+                    # `read -p $p -p NAME x`: an empty $p makes NAME a destination.
+                    return names + [w.text for w in operands if w.literal]
+                value = operands.pop(0).text
+            if letter in "av":
+                names = [value]  # bash writes only the last one given
+            break
+    if head.text == "printf":
+        operands = _counted(operands)
+    elif names:
+        operands = []  # `read -a ARRAY` ignores further names
+    return names + [w.text for w in operands if w.literal]
+
+
+def writes_variable(layer: ShellLayer, patterns: frozenset[str]) -> bool:
+    """Whether the input itself writes or exports a variable one of ``patterns`` names (a
+    trailing ``*`` matches any suffix), anywhere in source order. Values, scope and export
+    status are not tracked."""
+    exact = {p for p in patterns if not p.endswith("*")}
+    prefixes = tuple(p[:-1] for p in patterns if p.endswith("*"))
+    names = [a.name for a in layer.assignments]
+    for invocation in layer.invocations:
+        names += _written_names(invocation)
+    return any(name in exact or name.startswith(prefixes) for name in names)
 
 
 def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:

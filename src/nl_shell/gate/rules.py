@@ -78,6 +78,7 @@ class Policy(NamedTuple):
     dynamic: Rule
     forbidden_names: frozenset[str]
     system_dirs: frozenset[str]
+    loader_variables: frozenset[str]
 
 
 def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
@@ -215,7 +216,7 @@ def _rule(data, system_dirs, parent_options=None):
 @lru_cache(maxsize=8)
 def _decode(contents):
     doc = tomllib.loads(contents.decode())
-    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs"}
+    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs", "loader_variables"}
     if set(doc) != fields or doc["version"] != 1:
         raise ValueError("invalid command-policy schema")
     directories = frozenset(_strings(doc["system_dirs"]))
@@ -224,6 +225,11 @@ def _decode(contents):
         for path in directories
     ):
         raise ValueError("expected normalized absolute system directories")
+    loader_variables = frozenset(_strings(doc["loader_variables"]))
+    if not loader_variables or not all(
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\*?", name) for name in loader_variables
+    ):
+        raise ValueError("expected loader variable names")
     rows = {}
     for entry in doc["command"]:
         entry = dict(entry)
@@ -235,7 +241,9 @@ def _decode(contents):
     dynamic = rows[doc["dynamic"]]
     if not dynamic.attrs.get("feed") or dynamic.floor != "privileged":
         raise ValueError("missing dynamic elevation semantics")
-    return Policy(rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories)
+    return Policy(
+        rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories, loader_variables
+    )
 
 
 def load(target_id: str | None) -> Policy:
@@ -763,7 +771,17 @@ def classify(
     nested: bool = False,
 ) -> Verdict:
     script = _literal_stdin(invocation)
-    state = _Assessment(*policy, proposal, budget, assess_text, script, nested)
+    state = _Assessment(
+        policy.rows,
+        policy.dynamic,
+        policy.forbidden_names,
+        policy.system_dirs,
+        proposal,
+        budget,
+        assess_text,
+        script,
+        nested,
+    )
     stdin = _stdin(invocation)
     launcher = (
         assess_text is not None
