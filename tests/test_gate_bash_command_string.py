@@ -153,6 +153,132 @@ def test_elevated_opaque_payload_rejects_proposal():
     assert OPAQUE in result.reasons
 
 
+NA = "not allowlisted"
+SESSION = "session builtin"
+LAUNCH_FORMS = [f"{LAUNCHER} -c 'true'", f"{LAUNCHER} <<< 'true'"]
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("launch", LAUNCH_FORMS)
+@pytest.mark.parametrize(
+    ("before", "reasons"),
+    [
+        # Published as assignments.
+        ("export LD_LIBRARY_PATH=/x", {"assignment to LD_LIBRARY_PATH", SESSION, NA}),
+        ("LD_PRELOAD=/x", {"assignment to LD_PRELOAD", NA}),
+        ("typeset -x LD_AUDIT=/x", {"assignment to LD_AUDIT", "variable assignment", NA}),
+        ("export GLIBC_TUNABLES=x", {SESSION, NA}),
+        ("for LD_PRELOAD in /x; do :; done", {"assignment to LD_PRELOAD", NA}),
+        (": ${LD_PRELOAD:=/x}", {"assignment to LD_PRELOAD", NA}),
+        # Named by an operand only: no assignment record.
+        ("export LD_PRELOAD", {SESSION, NA}),
+        ("export -p LD_PRELOAD", {SESSION, NA}),
+        ("declare -x LD_PRELOAD", {NA}),
+        ("typeset -x LD_PRELOAD", {NA}),
+        ("read LD_PRELOAD", {NA}),
+        ("read -r a LD_PRELOAD", {NA}),
+        ("read -rp prompt LD_PRELOAD", {NA}),
+        ("read -d '' -- LD_PRELOAD", {NA}),
+        ('read -p "$p" LD_PRELOAD', {NA}),
+        # Bash drops an empty $p, so `-p` is the prompt and LD_PRELOAD the destination.
+        ("read -p $p -p LD_PRELOAD answer", {NA}),
+        ("printf -v LD_PRELOAD x", {NA}),
+        ("printf -vLD_PRELOAD x", {NA}),
+        # Bash writes the last `-v` name, and the count to the argument each `%n` takes.
+        ("printf -v a -v LD_PRELOAD x", {NA}),
+        ("printf 'a%n' LD_LIBRARY_PATH", {NA}),
+        ("printf -v a -- '%s%%%-5hhn' x LD_LIBRARY_PATH", {NA}),
+        ("printf '%*.*f%n' 1 2 3 LD_PRELOAD", {NA}),
+        ("printf '%(%s)T%n' 1 LD_PRELOAD", {NA}),
+        ("printf '%s%n' a b c LD_PRELOAD", {NA}),  # the format is used twice
+        ("printf '%(x)X%n' LD_PRELOAD a", {NA}),  # a bad time format takes no argument
+        ("getopts a LD_PRELOAD", {NA}),
+        ("getopts -- a LD_PRELOAD", {NA}),
+        ("builtin read LD_PRELOAD", {SESSION, NA}),
+        ("command -p printf -v LD_PRELOAD x", {SESSION, NA}),
+        ("command builtin export LD_PRELOAD", {SESSION, NA}),
+    ],
+)
+def test_loader_variable_leaves_launch_unestablished(origin, launch, before, reasons):
+    # /usr/bin/env starts under the calling shell's environment: `-i` clears Bash's only.
+    result = classify(f"{before}; {launch}", origin)
+    assert (result.cls, result.rejected) == ("destructive", False)
+    assert reasons | {OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("launch", LAUNCH_FORMS)
+@pytest.mark.parametrize("before", ["printf \"$f\" LD_PRELOAD", "printf '%n' \"$x\""])
+def test_unread_printf_destination_keeps_floor(origin, launch, before):
+    # Preservation: the walker already refuses a format or `%n` argument it cannot read.
+    result = classify(f"{before}; {launch}", origin)
+    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
+    assert OPAQUE in result.reasons
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_nested_loader_variable_leaves_launch_unestablished(origin):
+    text = f"export LD_PRELOAD=/x; {command_string('true')}"
+    result = classify(command_string(text), origin)
+    assert (result.cls, result.rejected) == ("destructive", False)
+    assert {"assignment to LD_PRELOAD", SESSION, NA, OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("form", ["-c", "<<<"])
+def test_loader_floor_keeps_nested_results(origin, form):
+    launch = f"{LAUNCHER} {form} 'export SUDO_PROMPT=x'"
+    result = classify(f"export LD_LIBRARY_PATH=/x; {launch}", origin)
+    assert (result.cls, result.rejected) == ("destructive", True)
+    assert {"assignment to SUDO_PROMPT is rejected", OPAQUE} <= set(result.reasons)
+
+    # Red for `-c` only: a syntax error already keeps the floor on the stdin form.
+    parse_reason = next(r for r in classify("true &&", origin).reasons if "unparseable" in r)
+    result = classify(f"export LD_PRELOAD=/x; {LAUNCHER} {form} 'true &&'", origin)
+    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
+    assert {parse_reason, OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("launch", LAUNCH_FORMS)
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ("export FOO=x", ("session-altering", False, (SESSION, NA))),
+        ("export PATH=/tmp", ("session-altering", False, ("assignment to PATH", SESSION, NA))),
+        ("cd /tmp", ("mutating", False, (NA,))),
+        (
+            "sudo -S true",
+            ("privileged", True, ("requests elevation", "forbidden stdin option", NA)),
+        ),
+        # The name is data here: nothing writes the variable.
+        ("read -p LD_PRELOAD answer", ("mutating", False, (NA,))),
+        ("read -rpLD_PRELOAD answer", ("mutating", False, (NA,))),
+        ("read -p 'LD_PRELOAD? ' -n 1 answer", ("mutating", False, (NA,))),
+        ("read -e -i LD_PRELOAD answer", ("mutating", False, (NA,))),
+        ("declare -p LD_PRELOAD", ("mutating", False, (NA,))),
+        ("typeset -xf LD_PRELOAD", ("mutating", False, (NA,))),
+        ("export -n LD_PRELOAD", ("session-altering", False, (SESSION, NA))),
+        ("printf LD_PRELOAD", ("mutating", False, (NA,))),
+        ("printf '%s\\n%%n' LD_PRELOAD", ("mutating", False, (NA,))),
+        ("printf '%s=%s\\n' LD_PRELOAD \"$LD_PRELOAD\"", ("mutating", False, (NA,))),
+        ("printf -v a LD_PRELOAD", ("mutating", False, (NA,))),
+        # Only the last `-v` name, a `%n` argument or a `read -a` array is written.
+        ("printf -v LD_PRELOAD -v a x", ("mutating", False, (NA,))),
+        ("printf -vLD_PRELOAD -va x", ("mutating", False, (NA,))),
+        ("printf '%s%n' LD_PRELOAD count", ("mutating", False, (NA,))),
+        ("printf '%*s%n' 9 LD_PRELOAD count", ("mutating", False, (NA,))),
+        ("read -a words LD_PRELOAD", ("mutating", False, (NA,))),
+        ("getopts LD_PRELOAD a", ("mutating", False, (NA,))),
+        ("echo LD_PRELOAD=/x", ("mutating", False, (NA,))),
+        ("export LDFLAGS=x", ("session-altering", False, (SESSION, NA))),
+    ],
+)
+def test_other_input_keeps_established_launch(origin, launch, before, expected):
+    result = classify(f"{before}; {launch}", origin)
+    assert (result.cls, result.rejected, result.reasons) == expected
+
+
 def assert_exhausted(command, reason):
     result = classify(command)
     assert (result.cls, result.rejected) == ("privileged", True)
