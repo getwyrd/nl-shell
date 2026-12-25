@@ -430,6 +430,9 @@ def test_unreadable_operand_keeps_child():
         "bad-schema",
         "relative-system-dir",
         "unnormalized-system-dir",
+        "missing-loader-variables",
+        "empty-loader-variables",
+        "invalid-loader-variable",
         "escape-file",
         "escape-folder",
         "traversal",
@@ -456,6 +459,15 @@ def test_decision_c(bad, monkeypatch, tmp_path):
     if bad in {"relative-system-dir", "unnormalized-system-dir"}:
         spelling = "usr/bin" if bad == "relative-system-dir" else "/usr/../bin"
         policy.write_text(POLICY.read_text().replace('"/bin",', f'"{spelling}",', 1))
+    if bad.endswith(("loader-variables", "loader-variable")):
+        reviewed = 'loader_variables = ["GLIBC_TUNABLES", "LD_*"]\n'
+        assert reviewed in POLICY.read_text()
+        spelling = {
+            "missing-loader-variables": "",
+            "empty-loader-variables": "loader_variables = []\n",
+            "invalid-loader-variable": 'loader_variables = ["*"]\n',
+        }[bad]
+        policy.write_text(POLICY.read_text().replace(reviewed, spelling, 1))
     if bad == "escape-file":
         policy.symlink_to(outside / "commands.toml")
     if bad == "escape-folder":

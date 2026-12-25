@@ -241,6 +241,16 @@ Trusted:
   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
   class and rejections. An unproven execution context, unresolved stored code or a
   walker finding that makes execution uncertain retains the unreadable-code floor.
+  `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
+  variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
+  before Bash starts. An input that writes or exports one, by assignment or as a literal
+  destination of `export`, `declare`/`typeset`, `read`, `printf` (`-v`, `%n`) or `getopts`,
+  retains the floor beside the nested verdict. Residual gap: only those forms are looked
+  for, and the gate has no session state. A loader variable exported by an earlier command
+  line or inherited at session start is not seen, and the launcher then loses the floor
+  although its environment is not verified. Closing that needs the live snapshot (#192)
+  applied to the launch decision itself. It is latent while the shipped CLI has no execution
+  authority.
   For the same launcher without `-c`, the gate assesses a proven final literal here-string
   or fully quoted here-document using the shared budgets. Bash reads this script from
   fd 0. A command that reads from it, aliases it or changes the locale can invalidate

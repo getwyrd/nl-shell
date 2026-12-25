@@ -190,7 +190,14 @@ def _assess(
         # assess the supplied text for independent raises and hard rejections.
         tally.raise_to("destructive", rules.OPAQUE)
 
+    # The launcher's first executable starts under this shell's environment: `env -i`
+    # clears it only for Bash. A loader variable written here may put unread code into it.
+    loader_written = parse.writes_variable(layer, policy.loader_variables)
+
     def assess_text(text: str, stdin_policy: dict | None) -> None:
+        if loader_written:
+            # Still assess the text: its own raises and rejections stand beside the floor.
+            tally.raise_to("destructive", rules.OPAQUE)
         # The launched Bash inherits this shell's cwd: an unplaced move here still
         # leaves the nested operand's relative redirect targets unplaced (Rule 4).
         _assess(
