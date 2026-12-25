@@ -71,6 +71,14 @@ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-
 into sudo, redirections to fd 3). The model's label can raise a class, never lower it.
 Unparseable means at least mutating.
 
+Code the gate cannot read makes a command at least destructive. The gate reads the script
+given to a reviewed clean Bash launcher (`/usr/bin/env -i … /usr/bin/bash …`) instead, but
+only while the launch itself is established: when the same input writes or exports a variable
+the target's dynamic loader reads (`LD_*`, `GLIBC_TUNABLES` on `ubuntu-26.04`), other code can
+load into `env` first, and the command stays at least destructive. Loader variables left by an
+earlier command or inherited by the session are not visible to this check; that needs the live
+session snapshot (#192).
+
 ### Confirm levels
 
 What the user does to confirm depends on the class, so that confirming a destructive or
