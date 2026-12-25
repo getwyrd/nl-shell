@@ -79,6 +79,13 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+A script that only runs its own arguments (`sh -c '"$@"' -- true`, `sh -c '$0' true`) is
+classed by the command it runs, for `sh`, `dash` and the clean launcher, also when `find` or
+`xargs` starts them. The gate must be able to prove which argument is that command. A file name
+from `find` or an input word from `xargs` never counts as a known command. Nor is anything
+proven when the parser may have hidden an argument: an escaped blank it skipped, or a word it
+took into the text of a redirect or of another word.
+
 ### Confirm levels
 
 What the user does to confirm depends on the class, so that confirming a destructive or

@@ -245,6 +245,80 @@ def shell_layer(
     return layer
 
 
+# The characters that end a bash word.
+_METACHARACTERS = " \t\n;&|()<>"
+# What may stand between two simple commands of a plain list. A `#` inside a word is no comment.
+_BETWEEN = re.compile(r"(?:[ \t\n;&|]|(?<![^ \t\n;&|])#[^\n]*)*")
+# A redirect that is provably one operator and one bash word. The target is made of plain
+# characters, '...' and "..." in which bash expands and escapes nothing. After `<&` and `>&`
+# bash takes a leading `-` alone: `<&-x` closes fd 0 and passes the argument `x`.
+_PLAIN_TARGET = r"(?:[A-Za-z0-9_@%+=:,./-]|'[^']*'|\"[^\"$`\\]*\")+"
+_PLAIN_REDIRECT = re.compile(
+    rf"(?:&>>?|[0-9]*(?:<<<|<<|<>|<|>>|>\||>))[ \t]*{_PLAIN_TARGET}"
+    rf"|[0-9]*[<>]&[ \t]*(?:-|(?!-){_PLAIN_TARGET})"
+)
+
+
+def _one_argument_text(word: Word) -> bool:
+    """Whether bash ends this published word only where the walk does: nothing outside quotes
+    in it is a blank or an operator. That leaves out an unquoted ``$(...)`` too."""
+    return word.literal or bool(word.parts) and not any(
+        part.quoting == "unquoted" and not part.literal and c in _METACHARACTERS
+        for part in word.parts
+        for c in part.source
+    )
+
+
+def text_end(source: str, start: int, invocation: Invocation) -> int | None:
+    """Where the text of ``invocation`` ends, trailing blanks included, if it is at ``start``
+    and is only the published words and redirects with spaces and tabs between them.
+
+    The grammar skips more than that. In ``a \\  b`` bash passes the argument " ", and the
+    walk publishes ``a b`` in a tree it trusts. It also takes text in: after a ``$`` or an
+    escaped blank, the next argument can be published as part of a redirect (``<<<$ b``) or
+    of a word (``$\\  b``). So each of them must itself be proven to be one bash word."""
+    words = [w.source for w in invocation.words]
+    redirects = [r.display for r in invocation.redirects]
+    if not all(map(_one_argument_text, invocation.words)):
+        return None
+    if not all(map(_PLAIN_REDIRECT.fullmatch, redirects)):
+        return None
+    end = start
+    while True:
+        while source[end : end + 1] in (" ", "\t"):
+            end += 1
+        if not words and not redirects:
+            return end
+        for pieces in (redirects, words):
+            if pieces and pieces[0] and source.startswith(pieces[0], end):
+                end += len(pieces.pop(0))
+                break
+        else:
+            return None
+        if source[end : end + 1] not in _METACHARACTERS:  # "" at the end of the input is in it
+            return None
+
+
+def published_in_full(source: str, layer: ShellLayer) -> list[bool]:
+    """For each invocation, whether bash passes exactly its published words (``text_end``).
+
+    Read from the start of ``source``, so a comment, a string or a here-doc body that repeats
+    a command never vouches for it. That places only a plain list of simple commands: False
+    for a command in a substitution or a compound command, and for every command after the
+    first text that is not a published command (a lone assignment, a here-doc body)."""
+    found = []
+    at = _BETWEEN.match(source).end()
+    for invocation in layer.invocations:
+        end = text_end(source, at, invocation)
+        # The commands of a substitution come before the one that holds it: try the next.
+        found.append(end is not None and source[end : end + 1] in ("", ";", "&", "|", "\n", "#"))
+        if found[-1]:
+            at = _BETWEEN.match(source, end).end()
+            if any(r.kind == "heredoc_redirect" for r in invocation.redirects):
+                at = len(source)
+    return found
+
+
 # Assignments that move where a relative or `~` redirect target lands.
 _PLACE_NAMES = ("HOME", "PWD", "OLDPWD")
 _CWD_CHANGERS = ("cd", "pushd")
@@ -276,8 +350,11 @@ def _cd_placed(invocation: Invocation, head: Word) -> bool:
 
 # Builtins that write or export a variable an operand names, with no `=` for the walker to
 # publish as an assignment, and their option letters that take a value. The value is data
-# (`read -p LD_x`), except for `-a` and `-v`, which name the destination.
-_NAME_WRITERS = {"export": "", "declare": "", "typeset": "", "read": "adinNptu", "printf": "v"}
+# (`read -p LD_x`), except for the letters that name the destination.
+_NAME_WRITERS = {
+    "export": "", "declare": "", "typeset": "", "read": "adinNptu", "printf": "v", "wait": "p",
+}
+_DESTINATION_OPTIONS = {"read": "a", "printf": "v", "wait": "p"}
 # Options with which these only display, act on functions or take the export mark away.
 # `export -p NAME` is not among them: bash still exports NAME.
 _NOT_A_WRITE = {"export": "fn", "declare": "fFp", "typeset": "fFp"}
@@ -338,26 +415,47 @@ def _written_names(invocation: Invocation) -> list[str]:
                     # `read -p $p -p NAME x`: an empty $p makes NAME a destination.
                     return names + [w.text for w in operands if w.literal]
                 value = operands.pop(0).text
-            if letter in "av":
+            if letter in _DESTINATION_OPTIONS[head.text]:
                 names = [value]  # bash writes only the last one given
             break
     if head.text == "printf":
         operands = _counted(operands)
-    elif names:
-        operands = []  # `read -a ARRAY` ignores further names
+    elif names or head.text == "wait":
+        operands = []  # `read -a ARRAY` ignores further names; `wait` takes job ids
     return names + [w.text for w in operands if w.literal]
 
 
-def writes_variable(layer: ShellLayer, patterns: frozenset[str]) -> bool:
-    """Whether the input itself writes or exports a variable one of ``patterns`` names (a
-    trailing ``*`` matches any suffix), anywhere in source order. Values, scope and export
-    status are not tracked."""
+def any_named(names: list[str], patterns: frozenset[str]) -> bool:
+    """Whether one of ``patterns`` names one of these variables (a trailing ``*`` matches
+    any suffix)."""
     exact = {p for p in patterns if not p.endswith("*")}
     prefixes = tuple(p[:-1] for p in patterns if p.endswith("*"))
+    return any(name in exact or name.startswith(prefixes) for name in names)
+
+
+def writes_variable(layer: ShellLayer, patterns: frozenset[str]) -> bool:
+    """Whether the input itself writes or exports a variable one of ``patterns`` names,
+    anywhere in source order. Values, scope and export status are not tracked."""
     names = [a.name for a in layer.assignments]
     for invocation in layer.invocations:
         names += _written_names(invocation)
-    return any(name in exact or name.startswith(prefixes) for name in names)
+    return any_named(names, patterns)
+
+
+# The variables that decide which file bash runs for a bare command name.
+_LOOKUP_NAMES = ("PATH", "EXECIGNORE")
+
+
+def may_change_path(layer: ShellLayer) -> bool:
+    """Whether the input could change which program a bare command name finds. Bash has many
+    ways to write a variable (``read``, ``mapfile``, ``wait -p``, ``compgen -V``, ``unset``,
+    ``{PATH}>f``), so any mention of the name counts, also as data. A write whose target the
+    walker cannot read, a nameref, an alias, ``hash -p``, ``eval``, ``source`` and
+    ``enable`` already make the tree untrusted."""
+    texts = [w.text for w in layer.words]
+    texts += [a.name for a in layer.assignments]
+    texts += [r.descriptor or "" for r in layer.redirects]
+    return any(name in text for text in texts for name in _LOOKUP_NAMES)
 
 
 def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:
