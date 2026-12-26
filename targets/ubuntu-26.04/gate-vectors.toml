@@ -224,3 +224,89 @@ origin = "typed"
 rejected = false
 class = "destructive"
 reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' -- true"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "find . -exec sh -c '\"$@\"' {} +"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "find . -execdir sh -c '\"$@\"' {} +"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' \\  sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' <<<$ _ sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "env -S 'true'"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "env -S '-i\\_rm' -r x"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+command = "env -S 'SUDO_ASKPASS=/x sudo true'"
+origin = "typed"
+rejected = true
+reason = "assignment to SUDO_ASKPASS is rejected"
+
+[[vector]]
+command = "env -S 'sudo ls' <<< x"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "env -S '${X} true'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "env -S '-S true' rm"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "/usr/bin/env -S '-u' X -u $Y printf x"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "env -S sudo true"
+origin = "proposal"
+rejected = true
+reason = "requests elevation"

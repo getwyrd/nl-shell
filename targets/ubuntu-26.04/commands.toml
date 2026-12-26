@@ -241,6 +241,11 @@ terminal = "floor"
 effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
 assignments = true
 grammar = "env split-string"
+# uutils 0.10.0 splits. Beside a split string these options are not proven: --file sets
+# variables from a file, --argv0 can select another program in a multi-call binary, and the
+# signal options with their optional value are not reviewed.
+split_grammar = "uutils"
+split_unproven = ["--argv0", "--block-signal", "--default-signal", "--file", "--ignore-signal", "-a", "-f"]
 clean_environment = ["/usr/bin/env", "-i", "LC_MESSAGES=C"]
 
 [[command]]
@@ -251,7 +256,7 @@ required = ["--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-lin
 optional = ["--eof", "--replace", "-e", "-i", "-l"]
 no_command = "floor"
 terminal = "floor"
-effects = { "--help" = "query", "--version" = "query", "-a" = "stdin-file", "--arg-file" = "stdin-file", "-o" = "stdin-tty", "--open-tty" = "stdin-tty", "-i" = "replace", "-I" = "replace", "--replace" = "replace" }
+effects = { "--help" = "query", "--version" = "query", "-a" = "stdin-file", "--arg-file" = "stdin-file", "-o" = "stdin-tty", "--open-tty" = "stdin-tty", "--process-slot-var" = "child-variable", "-i" = "replace", "-I" = "replace", "--replace" = "replace" }
 
 [[command]]
 names = ["find"]
@@ -410,6 +415,8 @@ literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
 
 [command.literal_stdin]
 argv = ["/usr/bin/bash", "--noprofile", "--norc"]
+# With these words after argv, the leaf below may be the command a `"$@"` script runs.
+positional = ["-s", "--"]
 builtins = [":", "false", "true"]
 # Plain assignments to these variables cannot change the parser or consume input.
 declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
@@ -418,8 +425,21 @@ declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
 wrapper = ["/usr/bin/env", "-i"]
 leaf = "/usr/bin/true"
 
+# Both names are dash here. Its -c text may forward a command from its arguments: no
+# startup file is read, and dash sets IFS itself.
 [[command]]
-names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
+names = ["sh", "dash"]
+mode = "shell"
+flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
+required = ["-c", "-o"]
+no_command = "code"
+terminal = "shell"
+effects = { "-c" = "text" }
+grammar = "shell"
+forwards = true
+
+[[command]]
+names = ["zsh", "ksh", "fish", "static-sh"]
 mode = "shell"
 flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
 required = ["-c", "-o"]
