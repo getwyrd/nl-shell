@@ -273,9 +273,43 @@ Trusted:
   exactly its published words and redirects with plain blanks between them, each redirect is one
   operator with a plain or simply quoted target, and each word is literal or shows no blank or
   operator outside quotes.
-  Residual gaps: only the forwarding forms are checked for such an argument, not other
-  commands (`env -u \  sudo true`, `<<<$  sudo true`). An alias, function or `PATH` set by an
-  earlier command line is not seen, as for any other command (#192).
+  For `env -S`/`--split-string` the gate decodes the string with the target's reviewed grammar
+  (uutils 0.10.0 on Ubuntu 26.04) and classes the argv that results. A wrong decoding would
+  lower the class of attacker-chosen text, so the floor stays for a variable, an unproven
+  escape or quote, a split option that the string itself produced, grouped flags, `--file`,
+  `--argv0` and the signal options. It also stays unless the `env` program and its whole argv
+  are proven as above, and when a loader variable can load code into the `env` that splits: one
+  the calling shell writes or exports, or one an outer `env` hands to a nested `env`.
+  Whoever controls a shell variable can turn one unquoted expansion into several arguments and
+  so replace the command (`env -S '-u' X -u $Y printf x` with `Y='X rm f'` runs `rm`). The
+  floor therefore stays for every argument that is not literal, up to and including the command
+  word, also as an option value or in an assignment. This covers the `env` itself and a wrapper
+  that the string starts, if the target declares it: a `commands.toml` row with mode `argv` or
+  `replace-argv`. A `~` word counts as not literal, because `HOME` may hold an option or an
+  assignment.
+  The raise and the proposal refusal that whole words of the unsplit text give are kept. Only a
+  top-level `/usr/bin/env` whose decoded argv is exactly the clean launcher reaches the launcher
+  rules, for a literal `-c` operand and for the reviewed literal script on fd 0. A forwarding
+  script is not followed there.
+  Residual gaps: the grammar is that of the shipped version, and the gate does not check the
+  installed one. A loader variable that `env` sets for its command, inside the string or beside
+  it, can load code into that command. It does not raise the class, as in the direct form
+  (`env LD_PRELOAD=/x true` is `mutating`).
+  A wrapper without such a row (for example `ionice`, `stdbuf`, `setsid`, `flock` or `unshare`)
+  is classed as an ordinary unknown command, as in the direct form. Whoever controls a variable
+  in its arguments can replace the command it runs: `env -S 'ionice -c' 3 -c $Y printf x` with
+  `Y='2 rm f'` runs `rm` and is `mutating`. The same holds for a `~` word or a leading `-` in its
+  arguments. Only a word that `env` reaches in its own split pass keeps the floor there. An
+  `env -S` behind such a wrapper is not read and does not raise the class.
+  When the string decodes but the `env` is not established, the floor stays and the decoded argv
+  is not assessed. A refusal that only this argv gives is then lost: `A=1 env -S 'sudo -S true'`
+  is `destructive` and not rejected, while `A=1 env sudo -S true` is rejected.
+  Without a visible split option the rules for split strings do not apply. The direct form
+  `env -u X -u $Y printf x` is `mutating`, and so is `HOME=-Srm; env ~ -r x`, where the `~` word
+  is itself the split option.
+  Residual gaps: apart from split strings, only the forwarding forms are checked for such an
+  argument, not other commands (`env -u \  sudo true`, `<<<$  sudo true`). An alias, function or
+  `PATH` set by an earlier command line is not seen, as for any other command (#192).
   An unelevated interpreter behind
   an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.

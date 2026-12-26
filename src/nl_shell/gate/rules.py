@@ -13,6 +13,7 @@ from typing import NamedTuple
 from bashwalker.core import DECLARATION_BUILTINS
 
 from nl_shell import targets
+from nl_shell.gate import uutils_env
 from nl_shell.gate.parse import (
     RANK,
     GateFailure,
@@ -62,6 +63,8 @@ EFFECTS = {
     "child-variable",
     "names",
 } | CODE_EFFECTS
+# Reviewed split-string implementations a target row can select.
+SPLIT_GRAMMARS = {"uutils": uutils_env.expand}
 ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
 
 
@@ -131,6 +134,8 @@ def _rule(data, system_dirs, parent_options=None):
         "feed",
         "assignments",
         "clean_environment",
+        "split_grammar",
+        "split_unproven",
         "literal_command",
         "literal_stdin",
         "forwards",
@@ -193,6 +198,14 @@ def _rule(data, system_dirs, parent_options=None):
         data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
     ):
         raise ValueError("invalid command forwarding")
+    if "split_grammar" in data or "split_unproven" in data:
+        if (
+            mode != "argv"
+            or data.get("split_grammar") not in SPLIT_GRAMMARS
+            or "split" not in effects.values()
+            or not set(_strings(data.get("split_unproven", []))) <= options.keys()
+        ):
+            raise ValueError("invalid split-string policy")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
     if "literal_stdin" in data:
@@ -493,6 +506,8 @@ class _Assessment:
     # nothing below follows a forwarding script or takes a bare `{} +` for the end of an action.
     in_full: bool
     forwarded: bool = False
+    # The argv comes from a split string, which holds only while its command words are proven.
+    decoded: bool = False
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
@@ -566,10 +581,19 @@ class _Assessment:
         return not any_named(names, {"PATH"} | self.loader_variables | self.forbidden_names)
 
     def command(
-        self, words, stdin, elevated=False, *, reserved=False, reviewed=False, direct=False
+        self,
+        words,
+        stdin,
+        elevated=False,
+        *,
+        reserved=False,
+        reviewed=False,
+        direct=False,
+        splits=False,
     ):
         """``reviewed``: this argv is known to start as written, so a shell in it may be
-        followed to the command it forwards. ``direct``: it also has the launcher's stdin."""
+        followed to the command it forwards. ``direct``: it also has the launcher's stdin.
+        ``splits``: a split string in it may be read, though no shell may be followed."""
         if not words or not words[0].source:
             return
         word, *args = words
@@ -598,8 +622,16 @@ class _Assessment:
             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
                 rule = rule.reserved
             name = _literal(word)
-            launcher = name if reviewed and name and self.established(name) else None
-            self.evaluate(rule, args, stdin, elevated, launcher=launcher, direct=direct)
+            established = (reviewed or splits) and bool(name) and self.established(name)
+            self.evaluate(
+                rule,
+                args,
+                stdin,
+                elevated,
+                launcher=name if reviewed and established else None,
+                direct=direct,
+                splits=established,
+            )
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
@@ -624,10 +656,16 @@ class _Assessment:
         dynamic=False,
         launcher=None,
         direct=False,
+        splits=False,
+        expanded=False,
     ):
+        """``expanded``: ``words`` is the argv a reviewed split string gave."""
         self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
         elevated |= elevates
+        if row.attrs.get("split_grammar") and not expanded:
+            if self.split_string(row, words, stdin, elevated, launcher, direct, splits):
+                return
         if row.mode != "find":
             opts, args, unknown = self.scan(row, words, stdin, elevated)
             if not unknown and any(row.effects.get(o) == "query-names" for o, _ in opts):
@@ -711,8 +749,7 @@ class _Assessment:
                     self.add("privileged", "indeterminate subcommand", self.proposal)
                 elif child.floor == "destructive":
                     self.add("destructive", "indeterminate subcommand")
-        if "query" in active and not unknown and not args:
-            return
+        assigned = []
         if row.attrs.get("assignments"):
             while args:
                 key, sep, _ = _prefix(args[0]).partition("=")
@@ -720,7 +757,22 @@ class _Assessment:
                     break
                 if key in self.forbidden_names:
                     self.add("mutating", f"assignment to {key} is rejected", True)
+                assigned.append(key)
                 args = args[1:]
+        # The shell can make none or several arguments of a word that is not literal, so up to
+        # the command word one can move or replace the command, also as an option value. A
+        # command word that looks like an option or an assignment may still be read as one.
+        command = len(words) - len(args) + row.attrs.get("skip", 0)
+        proven = all(w.literal for w in words[: command + 1]) and not any(
+            w.text.startswith("-") or row.attrs.get("assignments") and "=" in w.text
+            for w in words[command : command + 1]
+        )
+        if self.decoded and row.mode in {"argv", "replace-argv"} and not proven:
+            self.add("destructive", OPAQUE)
+        if expanded and any(o in row.attrs.get("split_unproven", []) for o, _ in opts):
+            self.add("destructive", OPAQUE)
+        if "query" in active and not unknown and not args:
+            return
         if dynamic:
             self.conservative(args, stdin, True)
             return
@@ -740,8 +792,9 @@ class _Assessment:
                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
                     and (
                         direct
-                        and self.literal_command(args, stdin)
-                        or self.clean_forwarding(args, stdin, direct)
+                        and self.literal_command(args, stdin, forwarding=not expanded)
+                        or not expanded
+                        and self.clean_forwarding(args, stdin, direct)
                     )
                 ):
                     return
@@ -775,7 +828,17 @@ class _Assessment:
                         if replacement
                         else [*args, Word("", False, "<input argument>")]
                     )
-                self.command(args, stdin, elevated, reviewed=reviewed)
+                # A child started with a changed environment may be another program, or
+                # hold other code, so only an unchanged one keeps its split string readable.
+                splits = (
+                    splits
+                    and proven
+                    and "split_grammar" in row.attrs
+                    and not opts
+                    and not unknown
+                    and not any_named(assigned, {"PATH"} | self.loader_variables)
+                )
+                self.command(args, stdin, elevated, reviewed=reviewed, splits=splits)
             elif "query" not in active:
                 self.default(
                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
@@ -815,6 +878,40 @@ class _Assessment:
             self.conservative(args, stdin, elevated)
         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
             self.add("destructive", "indeterminate removal operand")
+
+    def split_string(self, row, words, stdin, elevated, launcher, direct, splits):
+        """Whether a split string in this argv was read and the argv it gives assessed. When
+        it was not, the floor for unreadable code is set and the caller goes on."""
+        found = SPLIT_GRAMMARS[row.attrs["split_grammar"]](words)
+        if found is None:
+            return False
+        readable = (
+            found.argv is not None
+            and splits
+            and not elevated
+            and self.in_full
+            and self.launch is not None
+        )
+        if not readable or self.launch.loader_written:
+            self.add("destructive", OPAQUE, elevated and self.proposal)
+        if not readable:
+            return False
+        # The raise and the refusal that whole words of the unread string give still stand.
+        self.conservative(found.unsplit, stdin, elevated)
+        outer, self.decoded = self.decoded, True
+        self.evaluate(
+            row,
+            found.argv,
+            stdin,
+            elevated,
+            # Only the top-level program itself can be the reviewed launcher.
+            launcher=launcher if direct and not self.forwarded else None,
+            direct=direct,
+            splits=splits,
+            expanded=True,
+        )
+        self.decoded = outer
+        return True
 
     def forwarded_string(self, operands, stdin, direct, clean=False):
         """``-c TEXT NAME ARG…`` in a reviewed shell, where TEXT only runs its arguments."""
@@ -867,14 +964,16 @@ class _Assessment:
         self.add(row.floor, row.reason)
         return True
 
-    def literal_command(self, words, stdin):
+    def literal_command(self, words, stdin, forwarding=True):
         row = self.lookup(words[0].text)
         if row is None:
             return False
         if self.stdin_script is not None:
             spec = row.attrs.get("literal_stdin")
             argv = list(map(_literal, words))
-            if spec and argv == [*spec["argv"], *spec["positional"], spec["leaf"]]:
+            if (
+                forwarding and spec and argv == [*spec["argv"], *spec["positional"], spec["leaf"]]
+            ):
                 # The feed holds the script, so only the reviewed leaf may share it. In this
                 # form $0 is Bash itself; the slots start at the first operand.
                 name = Word("", True, "")
