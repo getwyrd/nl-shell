@@ -79,6 +79,27 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+Such code can still show something. When `bash -c '…'` holds one simple command that ends in a
+variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
+proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the
+command also stays marked as code the gate cannot read.
+
+A script that only runs its own arguments (`sh -c '"$@"' -- true`, `sh -c '$0' true`) is
+classed by the command it runs, for `sh`, `dash` and the clean launcher, also when `find` or
+`xargs` starts them. The gate must be able to prove which argument is that command. A file name
+from `find` or an input word from `xargs` never counts as a known command. Nor is anything
+proven when the parser may have hidden an argument: an escaped blank it skipped, or a word it
+took into the text of a redirect or of another word.
+
+`env -S 'rm -r x'` is classed as `env rm -r x`: the gate splits the string with the grammar the
+target names (uutils on `ubuntu-26.04`). A string that reads a variable, a form that is not
+reviewed or an `env` that is not proven stays at least destructive. So does a runtime value
+before or as the command name, both for `env` and for a wrapper in the string that
+`commands.toml` declares (mode `argv` or `replace-argv`). A wrapper it does not declare, such as
+`ionice`, is an unknown command, as it is without `-S`. An `env` that may itself start with a
+loader variable stays at least destructive too. A loader variable that is set only for the
+command counts as it does without `-S`.
+
 ### Confirm levels
 
 What the user does to confirm depends on the class, so that confirming a destructive or

@@ -237,22 +237,53 @@ def _assess(
         if word_verdict is not None:
             tally.verdict(word_verdict)
 
-    trusted_launcher = assess_text if not layer.untrusted and not layer.functions else None
-    for invocation in layer.invocations:
+    def read_text(text: str) -> parse.ShellLayer:
+        return parse.shell_layer(text, walk_budget)
+
+    launch = None
+    if not layer.untrusted and not layer.functions:
+        launch = rules.Launch(
+            assess_text,
+            read_text,
+            loader_written,
+            parse.may_change_path(layer),
+        )
+    in_full = parse.published_in_full(command, layer)
+    for invocation, all_words in zip(layer.invocations, in_full, strict=True):
         _shell_rules(tally, invocation, policy.system_dirs)
         verdict = rules.classify(
             invocation,
             policy,
             proposal,
             budget=command_budget,
-            assess_text=trusted_launcher,
+            launch=launch,
             nested=nested,
+            in_full=all_words,
         )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
         extra = sensitive.check(invocation)
         if extra is not None:
             tally.verdict(extra)
+    if not nested and not layer.untrusted:
+        # Decision B′ only raises, so it needs no proof of the launch, just of the words.
+        found = [
+            n
+            for n, invocation in enumerate(layer.invocations)
+            if rules.partial_text(invocation, policy) is not None
+        ]
+        proven = [n for n in found if in_full[n]]
+        if len(proven) < len(found):
+            unproven = [n for n in found if not in_full[n]]
+            proven += parse.placed_in_source(
+                command, layer, unproven, walk_budget, command_budget.spend
+            )
+        for invocation in (layer.invocations[n] for n in proven):
+            tally.verdict(
+                rules.partial_evidence(
+                    invocation, policy, proposal, budget=command_budget, read_text=read_text
+                )
+            )
     if not layer.invocations:
         # Nothing was proven read-only.
         tally.raise_to("mutating", "no simple command to class")
@@ -302,12 +333,7 @@ def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[s
         return  # no command word (`PATH=x >/dev/null`): nothing to judge here
     if not word.literal:
         tally.raise_to("mutating", f"command word is not a literal: {word.source}")
-    elif "/" in word.text:
-        if rules.system_command_path(word.text, system_dirs) is None:
-            tally.raise_to(
-                "mutating", f"command word is a path outside the system directories: {word.text}"
-            )
-        elif word.text.endswith("/") or {".", ".."}.intersection(word.text.split("/")):
-            tally.raise_to(
-                "mutating", f"command path has a trailing slash or dot component: {word.text}"
-            )
+    else:
+        reason = rules.command_path_reason(word.text, system_dirs)
+        if reason:
+            tally.raise_to("mutating", reason)

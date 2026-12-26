@@ -6,12 +6,25 @@ import posixpath
 import re
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from itertools import pairwise
 from typing import NamedTuple
 
+from bashwalker.core import DECLARATION_BUILTINS
+
 from nl_shell import targets
-from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
+from nl_shell.gate import uutils_env
+from nl_shell.gate.parse import (
+    RANK,
+    GateFailure,
+    Invocation,
+    ShellLayer,
+    Word,
+    any_named,
+    lex_word,
+    text_end,
+)
 
 NOT_ALLOWLISTED = "not allowlisted"
 OPAQUE = "runs code the gate cannot read"
@@ -49,8 +62,11 @@ EFFECTS = {
     "kill",
     "target-all",
     "assignment",
+    "child-variable",
     "names",
 } | CODE_EFFECTS
+# Reviewed split-string implementations a target row can select.
+SPLIT_GRAMMARS = {"uutils": uutils_env.expand}
 ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
 
 
@@ -90,6 +106,17 @@ def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
     return None
 
 
+def command_path_reason(name: str, system_dirs: frozenset[str]) -> str | None:
+    """§2: why a literal command word written as a path is at least ``mutating``."""
+    if "/" not in name:
+        return None
+    if system_command_path(name, system_dirs) is None:
+        return f"command word is a path outside the system directories: {name}"
+    if name.endswith("/") or {".", ".."}.intersection(name.split("/")):
+        return f"command path has a trailing slash or dot component: {name}"
+    return None
+
+
 def _strings(xs):
     if not isinstance(xs, list) or not all(isinstance(s, str) and s for s in xs):
         raise ValueError("expected an array of names")
@@ -109,8 +136,12 @@ def _rule(data, system_dirs, parent_options=None):
         "feed",
         "assignments",
         "clean_environment",
+        "split_grammar",
+        "split_unproven",
         "literal_command",
         "literal_stdin",
+        "forwards",
+        "partial_evidence",
         "skip",
         "permute",
         "operand_role",
@@ -166,15 +197,34 @@ def _rule(data, system_dirs, parent_options=None):
             prefix = _strings(data[key])
             if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
                 raise ValueError(f"invalid {key} prefix")
+    if "forwards" in data and (
+        data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
+    ):
+        raise ValueError("invalid command forwarding")
+    if "partial_evidence" in data and (
+        data["partial_evidence"] is not True
+        or mode != "shell"
+        or grammar != "bash"
+        or effects.get("-c") != "text"
+    ):
+        raise ValueError("invalid partial evidence policy")
+    if "split_grammar" in data or "split_unproven" in data:
+        if (
+            mode != "argv"
+            or data.get("split_grammar") not in SPLIT_GRAMMARS
+            or "split" not in effects.values()
+            or not set(_strings(data.get("split_unproven", []))) <= options.keys()
+        ):
+            raise ValueError("invalid split-string policy")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
     if "literal_stdin" in data:
         spec = data["literal_stdin"]
         if mode != "shell" or grammar != "bash" or not isinstance(spec, dict):
             raise ValueError("invalid literal stdin policy")
-        if set(spec) != {"argv", "builtins", "declarations", "wrapper", "leaf"}:
+        if set(spec) != {"argv", "positional", "builtins", "declarations", "wrapper", "leaf"}:
             raise ValueError("invalid literal stdin fields")
-        for key in ("argv", "builtins", "wrapper"):
+        for key in ("argv", "positional", "builtins", "wrapper"):
             if not _strings(spec[key]):
                 raise ValueError("empty literal stdin rule")
         if not isinstance(spec["declarations"], dict):
@@ -265,6 +315,19 @@ def _literal(word):
     return word.text if word.literal else None
 
 
+def _verbatim(word):
+    """The one argument bash passes for a literal word, or for a bare `{}`, which the walker
+    leaves unresolved as a brace expression but bash never expands."""
+    return "{}" if word.source == "{}" else _literal(word)
+
+
+def _unchanged(word):
+    """Whether bash passes this word on as one argument, quotes removed. That includes braces it
+    does not expand (`{}`, `-I{}`): an expansion needs a `,` or `..` in them."""
+    _, causes = lex_word(word.source)
+    return not causes or causes == {"brace"} and not re.search(r",|\.\.", word.source)
+
+
 def _prefix(word):
     if word.literal:
         return word.text
@@ -287,8 +350,94 @@ def _signal(text):
     return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
 
 
-def _replaced(words, marker):
-    return [Word("", False, w.source) if marker in w.text else w for w in words]
+class _Filled(Word):
+    """An argument whose value ``find`` or ``xargs`` supplies: unknown, but exactly one."""
+
+
+def _replaced(words, marker, filled=Word):
+    # `{}$v` or `{}{a,b}` is several arguments before the program ever fills it.
+    return [
+        (Word if _verbatim(w) is None else filled)("", False, w.source) if marker in w.text else w
+        for w in words
+    ]
+
+
+# Expansions that give one field in double quotes in any session. A named variable is not
+# among them: bash expands `"$v"` to several fields, or none, when v is a nameref to `a[@]`.
+_SCALAR = re.compile(r'"?\$[0-9#?$!*-]"?')
+# An expansion result that neither field splitting nor globbing changes.
+_ONE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+# One ordinary scalar expansion, and command text that ends in one as its own word.
+_NAME = "[A-Za-z_][A-Za-z0-9_]*"
+_ORDINARY_SCALAR = rf"\$(?:{_NAME}|[0-9#?$!-]|\{{(?:{_NAME}|[0-9]+|[#?$!-])\}})"
+_SCALAR_WORD = re.compile(rf'("?){_ORDINARY_SCALAR}\1')
+_ENDS_IN_SCALAR = re.compile(rf'[ \t]("?){_ORDINARY_SCALAR}\1[ \t]*\Z')
+# Rows whose operands are themselves code: decision B′ adds nothing from them.
+_CODE_MODES = {"text", "interpreter", "shell", "stored"}
+_FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
+
+
+def _literal_prefix(word):
+    """The words before the expansion in command text ``"WORDS… $x"``, when each of them is one
+    to the Bash that reads the text too. None for any other word."""
+    parts = word.parts or ()
+    if (
+        len(parts) != 2
+        or any(p.quoting != "double" for p in parts)
+        or not parts[0].literal
+        or parts[1].literal
+        or not _SCALAR_WORD.fullmatch(parts[1].source.removesuffix('"'))
+        or parts[0].text[-1:] not in (" ", "\t")
+    ):
+        return None
+    prefix = re.split("[ \t]+", parts[0].text.strip(" \t"))
+    return prefix if all(map(_ONE_WORD.fullmatch, prefix)) else None
+
+
+def _one_field(word):
+    """Whether the shell passes exactly one argument for this word."""
+    return (
+        word.literal
+        or isinstance(word, _Filled)
+        or bool(word.parts)
+        and all(
+            p.literal or p.quoting == "double" and _SCALAR.fullmatch(p.source) for p in word.parts
+        )
+    )
+
+
+def _forwarded_argv(text, layer, slots):
+    """The argv a reviewed forwarding script runs, given its walk and the words that become
+    ``$0``, ``$1`` and so on. None when the script, or a slot up to the one that names the
+    command, is not proven."""
+    if (
+        layer.untrusted
+        or len(layer.invocations) != 1
+        or layer.assignments
+        or layer.functions
+        or layer.redirects
+        or layer.process_substitutions
+    ):
+        return None
+    head, *rest = layer.invocations[0].words
+    if (
+        head.source not in _FORWARDING_WORDS
+        or text_end(text, 0, layer.invocations[0]) != len(text)
+    ):
+        return None
+    if head.source == '"$@"':
+        if rest or not slots or not _one_field(slots[0]):
+            return None
+        argv = slots[1:]
+    else:
+        if not all(w.literal for w in rest):
+            return None
+        argv = [*slots[:1], *rest]
+    if not slots or not argv or not argv[0].literal or not argv[0].text:
+        return None
+    if head.source == "$0" and not _ONE_WORD.fullmatch(argv[0].text):
+        return None
+    return argv
 
 
 def _stdin(inv):
@@ -366,6 +515,28 @@ class CommandBudget:
             raise GateFailure("command work budget exhausted")
 
 
+@dataclass(frozen=True)
+class Launch:
+    """What the input establishes about a shell it starts. Absent when the input is
+    untrusted or defines a function."""
+
+    # Assess a proven script, with the stdin policy when it came from fd 0.
+    assess_text: Callable[[str, dict | None], None]
+    # Walk a script under the shared walker allowance.
+    read_text: Callable[[str], ShellLayer]
+    # The input may change what the loader puts into the shell, or which file a bare name
+    # finds, in this shell and in every program that inherits its `PATH`.
+    loader_written: bool
+    path_changed: bool
+
+
+def _lookup(rows, name):
+    base = posixpath.basename(name)
+    return rows.get(base) or next(
+        (r for n, r in rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
+    )
+
+
 @dataclass
 class _Assessment:
     rows: dict
@@ -374,14 +545,34 @@ class _Assessment:
     system_dirs: frozenset[str]
     proposal: bool
     budget: CommandBudget
-    assess_text: Callable[[str, dict | None], None] | None
+    loader_variables: frozenset[str]
+    launch: Launch | None
     stdin_script: str | None
     nested: bool
+    path_changed: bool
+    # The published words are all bash passes. If not, no position in the argv is known, so
+    # nothing below follows a forwarding script or takes a bare `{} +` for the end of an action.
+    in_full: bool
+    forwarded: bool = False
+    # The argv comes from a split string, which holds only while its command words are proven.
+    decoded: bool = False
+    # Decision B′ is assessing text behind the unreadable-code floor. Code inside that text
+    # stays opaque: its words contribute nothing.
+    partial: bool = False
+    # Only what a completed option or assignment establishes by itself counts.
+    settled_only: bool = False
+    # The `--` words (by ``id``) that need not end the options: a row's grammar reads, or may
+    # read, them as an option's value, or `xargs` replaces them by input.
+    not_markers: set[int] = field(default_factory=set)
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
 
     def add(self, cls, reason, reject=False):
+        if not self.settled_only:
+            self.settle(cls, reason, reject)
+
+    def settle(self, cls, reason, reject=False):
         if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
             self.cls = cls
         if reason not in self.reasons:
@@ -389,10 +580,7 @@ class _Assessment:
         self.rejected |= reject
 
     def lookup(self, name):
-        base = posixpath.basename(name)
-        return self.rows.get(base) or next(
-            (r for n, r in self.rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
-        )
+        return _lookup(self.rows, name)
 
     def conservative(self, words, stdin, elevated):
         """Only whole, identifiable system names can contribute an independent raise."""
@@ -424,21 +612,62 @@ class _Assessment:
                 # A possible find action can raise the floor without claiming the remaining argv.
                 if row.mode in {"argv", "replace-argv", "text", "interpreter", "shell"}:
                     return
+            elif self.partial and row.mode in _CODE_MODES:
+                return
 
     def unknown(self, words, stdin):
         self.add("privileged", "unreadable command word", self.proposal)
         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
 
-    def command(self, words, stdin, elevated=False, *, reserved=False, launcher=False):
+    def established(self, name):
+        """Whether the input leaves a literal name on its reviewed program: a system path as
+        written, or a bare name whose lookup the input does not change (§7 checks the rest)."""
+        if "/" in name:
+            return system_command_path(name, self.system_dirs) == name
+        return not self.path_changed
+
+    def follows(self, word):
+        """Whether this is the proven name of a program that can run a forwarding script."""
+        if not word.literal or not self.established(word.text):
+            return False
+        row = self.lookup(word.text)
+        return row is not None and bool({"forwards", "clean_environment"} & row.attrs.keys())
+
+    def keeps_launch(self, row, opts):
+        """Whether the variables these options set in the child leave alone which program a
+        name finds, what the loader puts into it and what sudo shows."""
+        names = [v.text for o, v in opts if v and row.effects.get(o) == "child-variable"]
+        return not any_named(names, {"PATH"} | self.loader_variables | self.forbidden_names)
+
+    def command(
+        self,
+        words,
+        stdin,
+        elevated=False,
+        *,
+        reserved=False,
+        reviewed=False,
+        direct=False,
+        splits=False,
+    ):
+        """``reviewed``: this argv is known to start as written, so a shell in it may be
+        followed to the command it forwards. ``direct``: it also has the launcher's stdin.
+        ``splits``: a split string in it may be read, though no shell may be followed."""
         if not words or not words[0].source:
             return
         word, *args = words
+        if self.forwarded and _literal(word) in DECLARATION_BUILTINS:
+            self.forwarded_declaration(args)
         if elevated and self.proposal and any(not arg.literal for arg in args):
             self.add("privileged", "unreadable elevated argv", True)
         if not word.literal and not _tilde(word):
             self.unknown(args, stdin)
             return
         rule = self.lookup(word.text)
+        if self.forwarded and self.path_changed and word.literal and "/" not in word.text:
+            # The shell looks this name up in the `PATH` it inherits.
+            elevates = elevated or rule is not None and rule.floor == "privileged"
+            self.add("destructive", OPAQUE, elevates and self.proposal)
         if rule is None:
             self.add("mutating", NOT_ALLOWLISTED)
             if (
@@ -451,11 +680,104 @@ class _Assessment:
         else:
             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
                 rule = rule.reserved
-            self.evaluate(rule, args, stdin, elevated, launcher=_literal(word) if launcher else None)
+            name = _literal(word)
+            established = (reviewed or splits) and bool(name) and self.established(name)
+            self.evaluate(
+                rule,
+                args,
+                stdin,
+                elevated,
+                launcher=name if reviewed and established else None,
+                direct=direct,
+                splits=established,
+            )
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
-        self.conservative(words, stdin, elevated)
+        if not self.partial:
+            self.conservative(words, stdin, elevated)
+
+    def option_raise(self, effect, value):
+        """The raise or refusal an option makes by itself, whatever else the argv holds."""
+        if effect in {"recursive", "recursive-removal"}:
+            self.settle(
+                "destructive",
+                "recursive removal" if effect == "recursive-removal" else "recursive change",
+            )
+        elif effect == "destructive":
+            self.settle("destructive", "destructive option")
+        elif effect and effect.startswith("forbid-"):
+            self.settle("privileged", f"forbidden {effect[7:]} option", True)
+        elif effect == "shell":
+            self.settle("privileged", "opens a shell", self.proposal)
+        elif effect == "assignment" and value:
+            key, sep, _ = _prefix(value).partition("=")
+            if sep and key in self.forbidden_names:
+                self.settle("mutating", f"assignment to {key} is rejected", True)
+
+    def complete_text(self, text, stdin, read_text):
+        """The gate has every byte of the text: one simple command, literal up to a trailing
+        scalar. Its argv is assessed as the direct command is."""
+        layer = read_text(text)
+        if (
+            layer.untrusted
+            or len(layer.invocations) != 1
+            or layer.assignments
+            or layer.functions
+            or layer.redirects
+            or layer.process_substitutions
+            or text_end(text, 0, layer.invocations[0]) != len(text)
+        ):
+            return
+        words = layer.invocations[0].words
+        self.budget.spend(len(words))
+        *fixed, last = words
+        if not fixed or not fixed[0].literal or not all(map(_unchanged, fixed)):
+            return
+        if not _SCALAR_WORD.fullmatch(last.source):
+            return
+        head = self.lookup(fixed[0].text)
+        if head is not None and head.mode in _CODE_MODES:
+            return
+        # The text's stdin is the terminal or not known: an outer feed is not carried in.
+        stdin = stdin if stdin == "terminal" else "unknown"
+        reserved = layer.invocations[0].time_reserved
+        dashes = [
+            i
+            for i, (word, after) in enumerate(pairwise(fixed))
+            if word.text == "--" and after.text.startswith("-")
+        ]
+        if dashes:
+            # The rows say which `--` is an option's value: assess the whole argv once for that.
+            trial = replace(self, reasons=[], not_markers=set())
+            trial.command(words, stdin, reserved=reserved)
+            marker = next((i for i in dashes if id(fixed[i]) not in trial.not_markers), None)
+            if marker is not None:
+                # An option spelled after the end-of-options marker is an operand, or a command
+                # name. What stands before the marker keeps only what it settled by then.
+                words, self.settled_only = fixed[: marker + 1], True
+        reason = command_path_reason(fixed[0].text, self.system_dirs)
+        if reason:
+            self.add("mutating", reason)
+        self.command(words, stdin, reserved=reserved)
+
+    def not_marker(self, word):
+        """Record that ``word`` is, or may be, an option's value or replaced by input."""
+        if _literal(word) == "--":
+            self.not_markers.add(id(word))
+
+    def completed_options(self, prefix):
+        """``"COMMAND OPTION… $x"``: the shell puts unknown code after these literal words. Only
+        an option they complete adds its own effect."""
+        self.budget.spend(len(prefix))
+        row = self.lookup(prefix[0])
+        if "=" in prefix[0] or row is None or row.mode in _CODE_MODES | {"find", "keywords"}:
+            return
+        # What the prefix leaves open does not undo an option it completed before that.
+        options = [Word(t, True, t) for t in prefix[1:]]
+        opts, _, _ = self.scan(row, options, "unknown", False, completed=True)
+        for opt, value in opts:
+            self.option_raise(row.effects.get(opt), value)
 
     def default(self, action, elevated):
         if action == "code":
@@ -466,23 +788,52 @@ class _Assessment:
             self.add("privileged", "unreadable command word", self.proposal)
 
     def evaluate(
-        self, row, words, stdin, elevated, *, uncertain=False, dynamic=False, launcher=None
+        self,
+        row,
+        words,
+        stdin,
+        elevated,
+        *,
+        uncertain=False,
+        dynamic=False,
+        launcher=None,
+        direct=False,
+        splits=False,
+        expanded=False,
     ):
+        """``expanded``: ``words`` is the argv a reviewed split string gave."""
         self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
         elevated |= elevates
+        if self.partial and row.mode in _CODE_MODES:
+            self.scan(row, words, stdin, elevated)  # only for the `--` words it takes as values
+            self.add(row.floor, row.reason)
+            self.code(words, stdin, elevated)
+            return
+        if row.attrs.get("split_grammar") and not expanded:
+            if self.split_string(row, words, stdin, elevated, launcher, direct, splits):
+                return
         if row.mode != "find":
             opts, args, unknown = self.scan(row, words, stdin, elevated)
             if not unknown and any(row.effects.get(o) == "query-names" for o, _ in opts):
                 self.add("mutating", NOT_ALLOWLISTED)
                 return
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
-        if self.nested and row.attrs.get("operand_role") == "stored-code":
+        if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
             self.add("destructive", OPAQUE)
         if row.attrs.get("feed") and stdin == "feed":
             self.add("privileged", "forbidden stdin feed", True)
         if row.mode == "find":
-            self.find_actions(row, words, stdin, elevated)
+            self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
+            return
+        if (
+            row.attrs.get("forwards")
+            and launcher is not None
+            and not elevated
+            and words
+            and _literal(words[0]) == "-c"
+            and self.forwarded_string(words[1:], stdin, direct)
+        ):
             return
         active = []
         values = []
@@ -492,27 +843,13 @@ class _Assessment:
             effect = row.effects.get(opt)
             if effect:
                 active.append(effect)
-            if effect in {"recursive", "recursive-removal"}:
-                self.add(
-                    "destructive",
-                    "recursive removal" if effect == "recursive-removal" else "recursive change",
-                )
-            elif effect == "destructive":
-                self.add("destructive", "destructive option")
-            elif effect and effect.startswith("forbid-"):
-                self.add("privileged", f"forbidden {effect[7:]} option", True)
-            elif effect == "shell":
-                self.add("privileged", "opens a shell", self.proposal)
-            elif effect in CODE_EFFECTS:
+            self.option_raise(effect, value)
+            if effect in CODE_EFFECTS:
                 if value:
                     values.append(value)
                 self.code(([value] if value else []) + args, stdin, elevated)
             elif effect == "stdin-tty":
                 stdin = "terminal"
-            elif effect == "assignment" and value:
-                key, sep, _ = _prefix(value).partition("=")
-                if sep and key in self.forbidden_names:
-                    self.add("mutating", f"assignment to {key} is rejected", True)
             elif effect == "replace":
                 replacement = value.text if value and value.literal else "{}"
             elif (
@@ -545,20 +882,36 @@ class _Assessment:
                     self.add("privileged", "indeterminate subcommand", self.proposal)
                 elif child.floor == "destructive":
                     self.add("destructive", "indeterminate subcommand")
-        if "query" in active and not unknown and not args:
-            return
+        assigned = []
         if row.attrs.get("assignments"):
             while args:
                 key, sep, _ = _prefix(args[0]).partition("=")
                 if not sep or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key):
                     break
                 if key in self.forbidden_names:
-                    self.add("mutating", f"assignment to {key} is rejected", True)
+                    self.settle("mutating", f"assignment to {key} is rejected", True)
+                assigned.append(key)
                 args = args[1:]
+        # The shell can make none or several arguments of a word that is not literal, so up to
+        # the command word one can move or replace the command, also as an option value. A
+        # command word that looks like an option or an assignment may still be read as one.
+        command = len(words) - len(args) + row.attrs.get("skip", 0)
+        proven = all(w.literal for w in words[: command + 1]) and not any(
+            w.text.startswith("-") or row.attrs.get("assignments") and "=" in w.text
+            for w in words[command : command + 1]
+        )
+        if self.decoded and row.mode in {"argv", "replace-argv"} and not proven:
+            self.add("destructive", OPAQUE)
+        if expanded and any(o in row.attrs.get("split_unproven", []) for o, _ in opts):
+            self.add("destructive", OPAQUE)
+        if "query" in active and not unknown and not args:
+            return
         if dynamic:
             self.conservative(args, stdin, True)
             return
         if values:
+            if self.partial:
+                return  # what follows belongs to code the gate did not read
             self.conservative(args, stdin, elevated)
         if row.mode in {"argv", "replace-argv"}:
             args = args[row.attrs.get("skip", 0) :]
@@ -572,18 +925,58 @@ class _Assessment:
                     and not elevated
                     and not unknown
                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
-                    and self.literal_command(args)
+                    and (
+                        direct
+                        and self.literal_command(args, stdin, forwarding=not expanded)
+                        or not expanded
+                        and self.clean_forwarding(args, stdin, direct)
+                    )
                 ):
                     return
+                reviewed = False
                 if row.mode == "replace-argv":
                     if "stdin-file" not in active and "stdin-tty" not in active:
                         stdin = "unknown"
+                    # An expansion in an option value can add or end words. Beside a
+                    # replacement string, another option that takes a value can switch
+                    # replacement off and append the input instead.
+                    reviewed = (
+                        self.in_full
+                        and launcher is not None
+                        and not elevated
+                        and not unknown
+                        and all(v is None or _verbatim(v) is not None for _, v in opts)
+                        and self.keeps_launch(row, opts)
+                        and (
+                            "replace" not in active
+                            or bool(replacement)
+                            and all(
+                                row.options[o] == "flags" or row.effects.get(o) == "replace"
+                                for o, _ in opts
+                            )
+                        )
+                    )
+                    for word in args:
+                        if replacement and replacement in word.text:
+                            self.not_marker(word)  # xargs puts input in its place
+                    # xargs fills its arguments, never the command name: `-I sh sh -c …`.
+                    fixed = args[:1] if reviewed and self.follows(args[0]) else []
                     args = (
-                        _replaced(args, replacement)
+                        fixed + _replaced(args[len(fixed) :], replacement, _Filled)
                         if replacement
                         else [*args, Word("", False, "<input argument>")]
                     )
-                self.command(args, stdin, elevated)
+                # A child started with a changed environment may be another program, or
+                # hold other code, so only an unchanged one keeps its split string readable.
+                splits = (
+                    splits
+                    and proven
+                    and "split_grammar" in row.attrs
+                    and not opts
+                    and not unknown
+                    and not any_named(assigned, {"PATH"} | self.loader_variables)
+                )
+                self.command(args, stdin, elevated, reviewed=reviewed, splits=splits)
             elif "query" not in active:
                 self.default(
                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
@@ -624,13 +1017,114 @@ class _Assessment:
         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
             self.add("destructive", "indeterminate removal operand")
 
-    def literal_command(self, words):
+    def split_string(self, row, words, stdin, elevated, launcher, direct, splits):
+        """Whether a split string in this argv was read and the argv it gives assessed. When
+        it was not, the floor for unreadable code is set and the caller goes on."""
+        found = SPLIT_GRAMMARS[row.attrs["split_grammar"]](words)
+        if found is None:
+            return False
+        readable = (
+            found.argv is not None
+            and splits
+            and not elevated
+            and self.in_full
+            and self.launch is not None
+        )
+        if not readable or self.launch.loader_written:
+            self.add("destructive", OPAQUE, elevated and self.proposal)
+        if not readable:
+            return False
+        # The raise and the refusal that whole words of the unread string give still stand.
+        self.conservative(found.unsplit, stdin, elevated)
+        outer, self.decoded = self.decoded, True
+        self.evaluate(
+            row,
+            found.argv,
+            stdin,
+            elevated,
+            # Only the top-level program itself can be the reviewed launcher.
+            launcher=launcher if direct and not self.forwarded else None,
+            direct=direct,
+            splits=splits,
+            expanded=True,
+        )
+        self.decoded = outer
+        return True
+
+    def forwarded_string(self, operands, stdin, direct, clean=False):
+        """``-c TEXT NAME ARG…`` in a reviewed shell, where TEXT only runs its arguments."""
+        if not operands or not operands[0].literal:
+            return False
+        argv = self.read_forwarding(operands[0].text, operands[1:])
+        if argv is None:
+            return False
+        if self.launch.loader_written:
+            # The shell itself may run unread code. Still assess what it is told to run.
+            self.code(operands, stdin, False)
+        self.run_forwarded(argv, stdin, direct, clean)
+        return True
+
+    def read_forwarding(self, text, slots):
+        # Only a text that can match is walked: other code keeps its verdict and allowance.
+        if not self.in_full or not text.lstrip(" \t").startswith(_FORWARDING_WORDS):
+            return None
+        self.budget.spend(1 + len(slots))
+        return _forwarded_argv(text, self.launch.read_text(text), slots)
+
+    def run_forwarded(self, argv, stdin, direct, clean):
+        """§2 and §4 for the established runtime argv, as for a command of its own.
+        ``clean``: the shell started with an empty environment, so with its own ``PATH``."""
+        reason = command_path_reason(argv[0].text, self.system_dirs)
+        if reason:
+            self.add("mutating", reason)
+        outer = self.forwarded, self.path_changed
+        self.forwarded, self.path_changed = True, self.path_changed and not clean
+        self.command(argv, stdin, reviewed=True, direct=direct)
+        self.forwarded, self.path_changed = outer
+
+    def forwarded_declaration(self, words):
+        """§5 for a declaration the shell layer saw only as data."""
+        for word in words:
+            key = _prefix(word).partition("=")[0].removesuffix("+")
+            if key in self.forbidden_names and "=" in _prefix(word):
+                self.add("mutating", f"assignment to {key} is rejected", True)
+            elif not word.literal and "=" not in _prefix(word):
+                self.add("mutating", "declaration with an operand the gate cannot name", True)
+
+    def clean_forwarding(self, words, stdin, direct):
+        """The clean launcher's Bash argv, ``-c`` form, when its text forwards a command."""
         row = self.lookup(words[0].text)
-        if row is None or self.assess_text is None:
+        prefix = row and row.attrs.get("literal_command")
+        if not prefix or list(map(_literal, words[: len(prefix)])) != prefix:
+            return False
+        if not self.forwarded_string(words[len(prefix) :], stdin, direct, clean=True):
+            return False
+        self.add(row.floor, row.reason)
+        return True
+
+    def literal_command(self, words, stdin, forwarding=True):
+        row = self.lookup(words[0].text)
+        if row is None:
             return False
         if self.stdin_script is not None:
             spec = row.attrs.get("literal_stdin")
-            if not spec or list(map(_literal, words)) != spec["argv"]:
+            argv = list(map(_literal, words))
+            if (
+                forwarding and spec and argv == [*spec["argv"], *spec["positional"], spec["leaf"]]
+            ):
+                # The feed holds the script, so only the reviewed leaf may share it. In this
+                # form $0 is Bash itself; the slots start at the first operand.
+                name = Word("", True, "")
+                text = self.stdin_script.removesuffix("\n")
+                forwarded = self.read_forwarding(text, [name, words[-1]])
+                if forwarded is None:
+                    return False
+                if self.launch.loader_written:
+                    self.add("destructive", OPAQUE)
+                self.add(row.floor, row.reason)
+                self.run_forwarded(forwarded, stdin, False, True)
+                return True
+            if not spec or argv != spec["argv"]:
                 return False
             text = self.stdin_script
         else:
@@ -646,10 +1140,12 @@ class _Assessment:
             text = words[-1].text
         self.budget.spend(len(words))
         self.add(row.floor, row.reason)
-        self.assess_text(text, spec)
+        self.launch.assess_text(text, spec)
         return True
 
-    def find_actions(self, row, args, stdin, elevated):
+    def find_actions(self, row, args, stdin, elevated, reviewed=False):
+        # An expansion can add or end an action, so beside one no argv is known.
+        reviewed = reviewed and all(_verbatim(w) is not None for w in args)
         i = 0
         while i < len(args):
             name = _literal(args[i])
@@ -667,24 +1163,39 @@ class _Assessment:
                         token == "+"
                         and name in row.attrs["plus_actions"]
                         and i > start
-                        and _literal(args[i - 1]) == "{}"
+                        and (_verbatim if self.in_full else _literal)(args[i - 1]) == "{}"
                     ):
                         break
                     i += 1
                 self.add("destructive", "find executes a command")
-                self.command(_replaced(args[start:i], "{}"), stdin, elevated)
+                # The terminator is never part of the argv. `;` fills each `{}` with one file
+                # name; `+` passes a number of them that is not known.
+                end = _literal(args[i]) if i < len(args) else None
+                self.command(
+                    _replaced(args[start:i], "{}", _Filled if end == ";" else Word),
+                    stdin,
+                    elevated,
+                    reviewed=reviewed and end is not None,
+                )
             elif name in row.options:
-                i += {"required": 1, "two": 2}.get(row.options[name], 0)
+                for value in args[i + 1 :][: {"required": 1, "two": 2}.get(row.options[name], 0)]:
+                    self.not_marker(value)
+                    i += 1
             i += 1
 
-    def scan(self, row, words, stdin, elevated):
+    def scan(self, row, words, stdin, elevated, completed=False):
+        """``completed``: unknown text follows ``words``. End before the first option they leave
+        open: undeclared, without its value, or before a word that may be its value or the
+        command."""
         opts, operands = [], []
         unknown = False
         i = 0
-        while i < len(words):
+        while i < len(words) and not (completed and unknown):
             word = words[i]
             name = _literal(word)
             if name == "--":
+                if unknown:
+                    self.not_marker(word)  # an option before it is open: this may be its value
                 operands.extend(words[i + 1 :])
                 break
             if row.mode == "keywords" and name in row.options:
@@ -693,6 +1204,7 @@ class _Assessment:
                     if i >= len(words):
                         unknown = True
                     else:
+                        self.not_marker(words[i])
                         opts.append((name, words[i]))
                         i += 1
                 continue
@@ -725,8 +1237,15 @@ class _Assessment:
                 if arity == "flags":
                     if long and attached is not None:
                         unknown = True
+                        if completed:
+                            break
                     opts.append((opt, None))
                     continue
+                if completed and arity == "union" and attached is None:
+                    if i >= len(words) or not words[i].text.startswith("-"):
+                        # The next word is the value or the command: the row reads it as both.
+                        unknown = True
+                        break
                 value = None
                 if attached is not None:
                     # This slice is inside one proven literal option, never re-lexed.
@@ -743,6 +1262,7 @@ class _Assessment:
                             # One implementation starts its child here. Check that reading
                             # as well as the implementation consuming the separate value.
                             self.command(words[i:], stdin, elevated)
+                        self.not_marker(next_word)
                         value = next_word
                         i += 1
                     elif arity == "required":
@@ -753,7 +1273,10 @@ class _Assessment:
                     if i >= len(words):
                         unknown = True
                     else:
+                        self.not_marker(words[i])
                         i += 1
+                if completed and unknown:
+                    break
                 opts.append((opt, value))
                 if row.effects.get(opt) == "split":
                     return opts, operands + list(words[i:]), unknown
@@ -767,8 +1290,9 @@ def classify(
     proposal: bool,
     *,
     budget: CommandBudget,
-    assess_text: Callable[[str, dict | None], None] | None = None,
+    launch: Launch | None = None,
     nested: bool = False,
+    in_full: bool = False,
 ) -> Verdict:
     script = _literal_stdin(invocation)
     state = _Assessment(
@@ -778,16 +1302,73 @@ def classify(
         policy.system_dirs,
         proposal,
         budget,
-        assess_text,
+        policy.loader_variables,
+        launch,
         script,
         nested,
+        launch is not None and launch.path_changed,
+        in_full,
     )
     stdin = _stdin(invocation)
-    launcher = (
-        assess_text is not None
-        and (script is not None or (stdin == "terminal" and not invocation.redirects))
-        and not invocation.assignments
-        and not invocation.in_function
+    reviewed = launch is not None and not invocation.assignments and not invocation.in_function
+    direct = reviewed and (
+        script is not None or (stdin == "terminal" and not invocation.redirects)
     )
-    state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
+    state.command(
+        invocation.words,
+        stdin,
+        reserved=invocation.time_reserved,
+        reviewed=reviewed,
+        direct=direct,
+    )
     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+
+
+def partial_text(invocation: Invocation, policy: Policy) -> Word | None:
+    """The command text of ``bash -c TEXT`` if it can match one of the two forms decision B′
+    (§4.1) reads. Any other code keeps its verdict and allowance."""
+    words = invocation.words
+    if len(words) != 3 or not words[0].literal or _literal(words[1]) != "-c":
+        return None
+    row = _lookup(policy.rows, words[0].text)
+    if row is None or not row.attrs.get("partial_evidence"):
+        return None
+    text = words[2]
+    if text.literal:
+        return text if _ENDS_IN_SCALAR.search(text.text) else None
+    return text if _literal_prefix(text) is not None else None
+
+
+def partial_evidence(
+    invocation: Invocation,
+    policy: Policy,
+    proposal: bool,
+    *,
+    budget: CommandBudget,
+    read_text: Callable[[str], ShellLayer],
+) -> Verdict:
+    """Decision B′ (§4.1): what the command text of ``bash -c TEXT`` establishes although the
+    shell it starts stays opaque. It serves only to add to the verdict of ``classify``. The
+    caller proves that ``invocation`` holds every argument bash passes. ``read_text`` walks the
+    text under the shared walker allowance."""
+    state = _Assessment(
+        policy.rows,
+        policy.dynamic,
+        policy.forbidden_names,
+        policy.system_dirs,
+        proposal,
+        budget,
+        policy.loader_variables,
+        launch=None,
+        stdin_script=None,
+        nested=False,
+        path_changed=False,
+        in_full=True,
+        partial=True,
+    )
+    text = partial_text(invocation, policy)
+    if text is not None and text.literal:
+        state.complete_text(text.text, _stdin(invocation), read_text)
+    elif text is not None:
+        state.completed_options(_literal_prefix(text))
+    return Verdict(state.cls, tuple(state.reasons), state.rejected)

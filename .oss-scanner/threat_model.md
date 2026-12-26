@@ -241,11 +241,33 @@ Trusted:
   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
   class and rejections. An unproven execution context, unresolved stored code or a
   walker finding that makes execution uncertain retains the unreadable-code floor.
+  Unresolved text stays opaque, but it may add established facts to that floor (decision B′).
+  For an immediate `bash -c TEXT` or `rbash -c TEXT`, a literal text that is one simple command
+  with a trailing scalar adds its direct verdict, apart from code or a split string it takes
+  itself. A double-quoted text with a plain literal prefix and a final scalar adds the effects of
+  the options the prefix completes, also when it leaves a later option open. The gate must know
+  every argument of the command: the input must hold its published words with nothing but blanks
+  and redirects between them, and a second walk ties that text to this command, so no other text
+  vouches for it. This only raises or rejects, so a hostile launch environment gains nothing
+  from it.
+  Text in another command can still cost the evidence in two cases. The first is text the walk
+  does not trust, even if it is valid Bash: typed `bash -c 'sudo -S $x'; alias ll=ls`, or the same
+  with `cat <<\EOF`, is confirmed as destructive, not rejected. A proposal is rejected as
+  unparseable. The second is size: the search for the command and the second walk can exhaust the
+  shared allowances, which rejects the input (decision C). That also bounds the work a hostile
+  input can cause. Every other form or place keeps the plain floor, which the user may
+  still confirm. A steered proposal can choose one. These are shown as destructive, without the
+  direct command's elevation or refusal: `bash -c "sudo $x"`, `bash -c 'env -S sudo true $x'`,
+  `bash -c 'export SUDO_PROMPT=a $x'`, `bash -c 'sudo -S mv {a,b} $x'` (a brace expansion; braces
+  that bash does not expand, like `{}` and `-I{}`, do count), `bash -c 'sudo rm -- -f $x'` (an
+  option after the end-of-options marker, where only an option completed before the marker
+  counts), `A=$(id) bash -c 'sudo -S $x'` (an unquoted substitution in an assignment or a redirect
+  of the command), and `f() { bash -c 'sudo -S $x'; }` or a `case` branch on one line.
   `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
   variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
   before Bash starts. An input that writes or exports one, by assignment or as a literal
-  destination of `export`, `declare`/`typeset`, `read`, `printf` (`-v`, `%n`) or `getopts`,
-  retains the floor beside the nested verdict. Residual gap: only those forms are looked
+  destination of `export`, `declare`/`typeset`, `read`, `printf` (`-v`, `%n`), `getopts` or
+  `wait -p`, retains the floor beside the nested verdict. Residual gap: only those forms are looked
   for, and the gate has no session state. A loader variable exported by an earlier command
   line or inherited at session start is not seen, and the launcher then loses the floor
   although its environment is not verified. Closing that needs the live snapshot (#192)
@@ -257,7 +279,60 @@ Trusted:
   the remaining script. The gate retains the unreadable-code floor unless the entire
   script matches the target's reviewed stream-preserving forms. External executables in
   those forms require exact absolute paths at every step because a default PATH can
-  resolve a bare name outside the reviewed directories. An unelevated interpreter behind
+  resolve a bare name outside the reviewed directories.
+  For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
+  arguments, is classed by the argv it runs. The gate must first prove which argument is the
+  command. A discarded word that may be several arguments or none, a loader variable or a
+  shell outside the system directories retains the floor. So does a bare name, of the shell or
+  of the command it runs, when the input mentions `PATH`, and `xargs --process-slot-var` with
+  a loader variable, `PATH` or a sudo prompt variable. File names from `find` and input words
+  from `xargs` remain unresolved: they can be arguments, but as the command they retain the
+  floor. A `find` terminator (`;`, `+`) supplies no forwarded word.
+  The parser can hide an argument. It skips an escaped blank between words, which bash passes
+  (`sh -c '"$@"' \  sudo ls` runs `sudo`), and it can take the next argument into the text of a
+  redirect or a word (`sh -c '"$@"' <<<$ _ sudo ls` runs `sudo` too). Published text is
+  therefore not proof by itself. The floor and every refusal stay unless the command's text is
+  exactly its published words and redirects with plain blanks between them, each redirect is one
+  operator with a plain or simply quoted target, and each word is literal or shows no blank or
+  operator outside quotes.
+  For `env -S`/`--split-string` the gate decodes the string with the target's reviewed grammar
+  (uutils 0.10.0 on Ubuntu 26.04) and classes the argv that results. A wrong decoding would
+  lower the class of attacker-chosen text, so the floor stays for a variable, an unproven
+  escape or quote, a split option that the string itself produced, grouped flags, `--file`,
+  `--argv0` and the signal options. It also stays unless the `env` program and its whole argv
+  are proven as above, and when a loader variable can load code into the `env` that splits: one
+  the calling shell writes or exports, or one an outer `env` hands to a nested `env`.
+  Whoever controls a shell variable can turn one unquoted expansion into several arguments and
+  so replace the command (`env -S '-u' X -u $Y printf x` with `Y='X rm f'` runs `rm`). The
+  floor therefore stays for every argument that is not literal, up to and including the command
+  word, also as an option value or in an assignment. This covers the `env` itself and a wrapper
+  that the string starts, if the target declares it: a `commands.toml` row with mode `argv` or
+  `replace-argv`. A `~` word counts as not literal, because `HOME` may hold an option or an
+  assignment.
+  The raise and the proposal refusal that whole words of the unsplit text give are kept. Only a
+  top-level `/usr/bin/env` whose decoded argv is exactly the clean launcher reaches the launcher
+  rules, for a literal `-c` operand and for the reviewed literal script on fd 0. A forwarding
+  script is not followed there.
+  Residual gaps: the grammar is that of the shipped version, and the gate does not check the
+  installed one. A loader variable that `env` sets for its command, inside the string or beside
+  it, can load code into that command. It does not raise the class, as in the direct form
+  (`env LD_PRELOAD=/x true` is `mutating`).
+  A wrapper without such a row (for example `ionice`, `stdbuf`, `setsid`, `flock` or `unshare`)
+  is classed as an ordinary unknown command, as in the direct form. Whoever controls a variable
+  in its arguments can replace the command it runs: `env -S 'ionice -c' 3 -c $Y printf x` with
+  `Y='2 rm f'` runs `rm` and is `mutating`. The same holds for a `~` word or a leading `-` in its
+  arguments. Only a word that `env` reaches in its own split pass keeps the floor there. An
+  `env -S` behind such a wrapper is not read and does not raise the class.
+  When the string decodes but the `env` is not established, the floor stays and the decoded argv
+  is not assessed. A refusal that only this argv gives is then lost: `A=1 env -S 'sudo -S true'`
+  is `destructive` and not rejected, while `A=1 env sudo -S true` is rejected.
+  Without a visible split option the rules for split strings do not apply. The direct form
+  `env -u X -u $Y printf x` is `mutating`, and so is `HOME=-Srm; env ~ -r x`, where the `~` word
+  is itself the split option.
+  Residual gaps: apart from split strings, only the forwarding forms are checked for such an
+  argument, not other commands (`env -u \  sudo true`, `<<<$  sudo true`). An alias, function or
+  `PATH` set by an earlier command line is not seen, as for any other command (#192).
+  An unelevated interpreter behind
   an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
