@@ -6,8 +6,9 @@ import posixpath
 import re
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from itertools import pairwise
 from typing import NamedTuple
 
 from bashwalker.core import DECLARATION_BUILTINS
@@ -21,6 +22,7 @@ from nl_shell.gate.parse import (
     ShellLayer,
     Word,
     any_named,
+    lex_word,
     text_end,
 )
 
@@ -139,6 +141,7 @@ def _rule(data, system_dirs, parent_options=None):
         "literal_command",
         "literal_stdin",
         "forwards",
+        "partial_evidence",
         "skip",
         "permute",
         "operand_role",
@@ -198,6 +201,13 @@ def _rule(data, system_dirs, parent_options=None):
         data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
     ):
         raise ValueError("invalid command forwarding")
+    if "partial_evidence" in data and (
+        data["partial_evidence"] is not True
+        or mode != "shell"
+        or grammar != "bash"
+        or effects.get("-c") != "text"
+    ):
+        raise ValueError("invalid partial evidence policy")
     if "split_grammar" in data or "split_unproven" in data:
         if (
             mode != "argv"
@@ -311,6 +321,13 @@ def _verbatim(word):
     return "{}" if word.source == "{}" else _literal(word)
 
 
+def _unchanged(word):
+    """Whether bash passes this word on as one argument, quotes removed. That includes braces it
+    does not expand (`{}`, `-I{}`): an expansion needs a `,` or `..` in them."""
+    _, causes = lex_word(word.source)
+    return not causes or causes == {"brace"} and not re.search(r",|\.\.", word.source)
+
+
 def _prefix(word):
     if word.literal:
         return word.text
@@ -350,7 +367,31 @@ def _replaced(words, marker, filled=Word):
 _SCALAR = re.compile(r'"?\$[0-9#?$!*-]"?')
 # An expansion result that neither field splitting nor globbing changes.
 _ONE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+# One ordinary scalar expansion, and command text that ends in one as its own word.
+_NAME = "[A-Za-z_][A-Za-z0-9_]*"
+_ORDINARY_SCALAR = rf"\$(?:{_NAME}|[0-9#?$!-]|\{{(?:{_NAME}|[0-9]+|[#?$!-])\}})"
+_SCALAR_WORD = re.compile(rf'("?){_ORDINARY_SCALAR}\1')
+_ENDS_IN_SCALAR = re.compile(rf'[ \t]("?){_ORDINARY_SCALAR}\1[ \t]*\Z')
+# Rows whose operands are themselves code: decision B′ adds nothing from them.
+_CODE_MODES = {"text", "interpreter", "shell", "stored"}
 _FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
+
+
+def _literal_prefix(word):
+    """The words before the expansion in command text ``"WORDS… $x"``, when each of them is one
+    to the Bash that reads the text too. None for any other word."""
+    parts = word.parts or ()
+    if (
+        len(parts) != 2
+        or any(p.quoting != "double" for p in parts)
+        or not parts[0].literal
+        or parts[1].literal
+        or not _SCALAR_WORD.fullmatch(parts[1].source.removesuffix('"'))
+        or parts[0].text[-1:] not in (" ", "\t")
+    ):
+        return None
+    prefix = re.split("[ \t]+", parts[0].text.strip(" \t"))
+    return prefix if all(map(_ONE_WORD.fullmatch, prefix)) else None
 
 
 def _one_field(word):
@@ -489,6 +530,13 @@ class Launch:
     path_changed: bool
 
 
+def _lookup(rows, name):
+    base = posixpath.basename(name)
+    return rows.get(base) or next(
+        (r for n, r in rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
+    )
+
+
 @dataclass
 class _Assessment:
     rows: dict
@@ -508,11 +556,23 @@ class _Assessment:
     forwarded: bool = False
     # The argv comes from a split string, which holds only while its command words are proven.
     decoded: bool = False
+    # Decision B′ is assessing text behind the unreadable-code floor. Code inside that text
+    # stays opaque: its words contribute nothing.
+    partial: bool = False
+    # Only what a completed option or assignment establishes by itself counts.
+    settled_only: bool = False
+    # The `--` words (by ``id``) that need not end the options: a row's grammar reads, or may
+    # read, them as an option's value, or `xargs` replaces them by input.
+    not_markers: set[int] = field(default_factory=set)
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
 
     def add(self, cls, reason, reject=False):
+        if not self.settled_only:
+            self.settle(cls, reason, reject)
+
+    def settle(self, cls, reason, reject=False):
         if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
             self.cls = cls
         if reason not in self.reasons:
@@ -520,10 +580,7 @@ class _Assessment:
         self.rejected |= reject
 
     def lookup(self, name):
-        base = posixpath.basename(name)
-        return self.rows.get(base) or next(
-            (r for n, r in self.rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
-        )
+        return _lookup(self.rows, name)
 
     def conservative(self, words, stdin, elevated):
         """Only whole, identifiable system names can contribute an independent raise."""
@@ -555,6 +612,8 @@ class _Assessment:
                 # A possible find action can raise the floor without claiming the remaining argv.
                 if row.mode in {"argv", "replace-argv", "text", "interpreter", "shell"}:
                     return
+            elif self.partial and row.mode in _CODE_MODES:
+                return
 
     def unknown(self, words, stdin):
         self.add("privileged", "unreadable command word", self.proposal)
@@ -635,7 +694,90 @@ class _Assessment:
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
-        self.conservative(words, stdin, elevated)
+        if not self.partial:
+            self.conservative(words, stdin, elevated)
+
+    def option_raise(self, effect, value):
+        """The raise or refusal an option makes by itself, whatever else the argv holds."""
+        if effect in {"recursive", "recursive-removal"}:
+            self.settle(
+                "destructive",
+                "recursive removal" if effect == "recursive-removal" else "recursive change",
+            )
+        elif effect == "destructive":
+            self.settle("destructive", "destructive option")
+        elif effect and effect.startswith("forbid-"):
+            self.settle("privileged", f"forbidden {effect[7:]} option", True)
+        elif effect == "shell":
+            self.settle("privileged", "opens a shell", self.proposal)
+        elif effect == "assignment" and value:
+            key, sep, _ = _prefix(value).partition("=")
+            if sep and key in self.forbidden_names:
+                self.settle("mutating", f"assignment to {key} is rejected", True)
+
+    def complete_text(self, text, stdin, read_text):
+        """The gate has every byte of the text: one simple command, literal up to a trailing
+        scalar. Its argv is assessed as the direct command is."""
+        layer = read_text(text)
+        if (
+            layer.untrusted
+            or len(layer.invocations) != 1
+            or layer.assignments
+            or layer.functions
+            or layer.redirects
+            or layer.process_substitutions
+            or text_end(text, 0, layer.invocations[0]) != len(text)
+        ):
+            return
+        words = layer.invocations[0].words
+        self.budget.spend(len(words))
+        *fixed, last = words
+        if not fixed or not fixed[0].literal or not all(map(_unchanged, fixed)):
+            return
+        if not _SCALAR_WORD.fullmatch(last.source):
+            return
+        head = self.lookup(fixed[0].text)
+        if head is not None and head.mode in _CODE_MODES:
+            return
+        # The text's stdin is the terminal or not known: an outer feed is not carried in.
+        stdin = stdin if stdin == "terminal" else "unknown"
+        reserved = layer.invocations[0].time_reserved
+        dashes = [
+            i
+            for i, (word, after) in enumerate(pairwise(fixed))
+            if word.text == "--" and after.text.startswith("-")
+        ]
+        if dashes:
+            # The rows say which `--` is an option's value: assess the whole argv once for that.
+            trial = replace(self, reasons=[], not_markers=set())
+            trial.command(words, stdin, reserved=reserved)
+            marker = next((i for i in dashes if id(fixed[i]) not in trial.not_markers), None)
+            if marker is not None:
+                # An option spelled after the end-of-options marker is an operand, or a command
+                # name. What stands before the marker keeps only what it settled by then.
+                words, self.settled_only = fixed[: marker + 1], True
+        reason = command_path_reason(fixed[0].text, self.system_dirs)
+        if reason:
+            self.add("mutating", reason)
+        self.command(words, stdin, reserved=reserved)
+
+    def not_marker(self, word):
+        """Record that ``word`` is, or may be, an option's value or replaced by input."""
+        if _literal(word) == "--":
+            self.not_markers.add(id(word))
+
+    def completed_options(self, prefix):
+        """``"COMMAND OPTION… $x"``: the shell puts unknown code after these literal words. Only
+        an option they complete adds its own effect."""
+        self.budget.spend(len(prefix))
+        row = self.lookup(prefix[0])
+        if "=" in prefix[0] or row is None or row.mode in _CODE_MODES | {"find", "keywords"}:
+            return
+        # What the prefix leaves open does not undo an option it completed before that.
+        options = [Word(t, True, t) for t in prefix[1:]]
+        opts, _, _ = self.scan(row, options, "unknown", False, completed=True)
+        for opt, value in opts:
+            self.option_raise(row.effects.get(opt), value)
 
     def default(self, action, elevated):
         if action == "code":
@@ -663,6 +805,11 @@ class _Assessment:
         self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
         elevated |= elevates
+        if self.partial and row.mode in _CODE_MODES:
+            self.scan(row, words, stdin, elevated)  # only for the `--` words it takes as values
+            self.add(row.floor, row.reason)
+            self.code(words, stdin, elevated)
+            return
         if row.attrs.get("split_grammar") and not expanded:
             if self.split_string(row, words, stdin, elevated, launcher, direct, splits):
                 return
@@ -696,27 +843,13 @@ class _Assessment:
             effect = row.effects.get(opt)
             if effect:
                 active.append(effect)
-            if effect in {"recursive", "recursive-removal"}:
-                self.add(
-                    "destructive",
-                    "recursive removal" if effect == "recursive-removal" else "recursive change",
-                )
-            elif effect == "destructive":
-                self.add("destructive", "destructive option")
-            elif effect and effect.startswith("forbid-"):
-                self.add("privileged", f"forbidden {effect[7:]} option", True)
-            elif effect == "shell":
-                self.add("privileged", "opens a shell", self.proposal)
-            elif effect in CODE_EFFECTS:
+            self.option_raise(effect, value)
+            if effect in CODE_EFFECTS:
                 if value:
                     values.append(value)
                 self.code(([value] if value else []) + args, stdin, elevated)
             elif effect == "stdin-tty":
                 stdin = "terminal"
-            elif effect == "assignment" and value:
-                key, sep, _ = _prefix(value).partition("=")
-                if sep and key in self.forbidden_names:
-                    self.add("mutating", f"assignment to {key} is rejected", True)
             elif effect == "replace":
                 replacement = value.text if value and value.literal else "{}"
             elif (
@@ -756,7 +889,7 @@ class _Assessment:
                 if not sep or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key):
                     break
                 if key in self.forbidden_names:
-                    self.add("mutating", f"assignment to {key} is rejected", True)
+                    self.settle("mutating", f"assignment to {key} is rejected", True)
                 assigned.append(key)
                 args = args[1:]
         # The shell can make none or several arguments of a word that is not literal, so up to
@@ -777,6 +910,8 @@ class _Assessment:
             self.conservative(args, stdin, True)
             return
         if values:
+            if self.partial:
+                return  # what follows belongs to code the gate did not read
             self.conservative(args, stdin, elevated)
         if row.mode in {"argv", "replace-argv"}:
             args = args[row.attrs.get("skip", 0) :]
@@ -821,6 +956,9 @@ class _Assessment:
                             )
                         )
                     )
+                    for word in args:
+                        if replacement and replacement in word.text:
+                            self.not_marker(word)  # xargs puts input in its place
                     # xargs fills its arguments, never the command name: `-I sh sh -c …`.
                     fixed = args[:1] if reviewed and self.follows(args[0]) else []
                     args = (
@@ -1040,17 +1178,24 @@ class _Assessment:
                     reviewed=reviewed and end is not None,
                 )
             elif name in row.options:
-                i += {"required": 1, "two": 2}.get(row.options[name], 0)
+                for value in args[i + 1 :][: {"required": 1, "two": 2}.get(row.options[name], 0)]:
+                    self.not_marker(value)
+                    i += 1
             i += 1
 
-    def scan(self, row, words, stdin, elevated):
+    def scan(self, row, words, stdin, elevated, completed=False):
+        """``completed``: unknown text follows ``words``. End before the first option they leave
+        open: undeclared, without its value, or before a word that may be its value or the
+        command."""
         opts, operands = [], []
         unknown = False
         i = 0
-        while i < len(words):
+        while i < len(words) and not (completed and unknown):
             word = words[i]
             name = _literal(word)
             if name == "--":
+                if unknown:
+                    self.not_marker(word)  # an option before it is open: this may be its value
                 operands.extend(words[i + 1 :])
                 break
             if row.mode == "keywords" and name in row.options:
@@ -1059,6 +1204,7 @@ class _Assessment:
                     if i >= len(words):
                         unknown = True
                     else:
+                        self.not_marker(words[i])
                         opts.append((name, words[i]))
                         i += 1
                 continue
@@ -1091,8 +1237,15 @@ class _Assessment:
                 if arity == "flags":
                     if long and attached is not None:
                         unknown = True
+                        if completed:
+                            break
                     opts.append((opt, None))
                     continue
+                if completed and arity == "union" and attached is None:
+                    if i >= len(words) or not words[i].text.startswith("-"):
+                        # The next word is the value or the command: the row reads it as both.
+                        unknown = True
+                        break
                 value = None
                 if attached is not None:
                     # This slice is inside one proven literal option, never re-lexed.
@@ -1109,6 +1262,7 @@ class _Assessment:
                             # One implementation starts its child here. Check that reading
                             # as well as the implementation consuming the separate value.
                             self.command(words[i:], stdin, elevated)
+                        self.not_marker(next_word)
                         value = next_word
                         i += 1
                     elif arity == "required":
@@ -1119,7 +1273,10 @@ class _Assessment:
                     if i >= len(words):
                         unknown = True
                     else:
+                        self.not_marker(words[i])
                         i += 1
+                if completed and unknown:
+                    break
                 opts.append((opt, value))
                 if row.effects.get(opt) == "split":
                     return opts, operands + list(words[i:]), unknown
@@ -1165,3 +1322,53 @@ def classify(
         direct=direct,
     )
     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+
+
+def partial_text(invocation: Invocation, policy: Policy) -> Word | None:
+    """The command text of ``bash -c TEXT`` if it can match one of the two forms decision B′
+    (§4.1) reads. Any other code keeps its verdict and allowance."""
+    words = invocation.words
+    if len(words) != 3 or not words[0].literal or _literal(words[1]) != "-c":
+        return None
+    row = _lookup(policy.rows, words[0].text)
+    if row is None or not row.attrs.get("partial_evidence"):
+        return None
+    text = words[2]
+    if text.literal:
+        return text if _ENDS_IN_SCALAR.search(text.text) else None
+    return text if _literal_prefix(text) is not None else None
+
+
+def partial_evidence(
+    invocation: Invocation,
+    policy: Policy,
+    proposal: bool,
+    *,
+    budget: CommandBudget,
+    read_text: Callable[[str], ShellLayer],
+) -> Verdict:
+    """Decision B′ (§4.1): what the command text of ``bash -c TEXT`` establishes although the
+    shell it starts stays opaque. It serves only to add to the verdict of ``classify``. The
+    caller proves that ``invocation`` holds every argument bash passes. ``read_text`` walks the
+    text under the shared walker allowance."""
+    state = _Assessment(
+        policy.rows,
+        policy.dynamic,
+        policy.forbidden_names,
+        policy.system_dirs,
+        proposal,
+        budget,
+        policy.loader_variables,
+        launch=None,
+        stdin_script=None,
+        nested=False,
+        path_changed=False,
+        in_full=True,
+        partial=True,
+    )
+    text = partial_text(invocation, policy)
+    if text is not None and text.literal:
+        state.complete_text(text.text, _stdin(invocation), read_text)
+    elif text is not None:
+        state.completed_options(_literal_prefix(text))
+    return Verdict(state.cls, tuple(state.reasons), state.rejected)

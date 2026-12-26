@@ -412,6 +412,8 @@ terminal = "shell"
 effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
 grammar = "bash"
 literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
+# `-c TEXT` may add what TEXT establishes to the unreadable-code floor (decision B′).
+partial_evidence = true
 
 [command.literal_stdin]
 argv = ["/usr/bin/bash", "--noprofile", "--norc"]

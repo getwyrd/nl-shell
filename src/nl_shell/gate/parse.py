@@ -14,6 +14,7 @@ command layer (``nl_shell.gate.rules``). This module adds the gate's own policy 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from itertools import cycle
 
@@ -220,14 +221,20 @@ class WalkBudget:
 
 
 def shell_layer(
-    source: str, budget: WalkBudget | None = None, *, cwd_unplaced: bool = False
+    source: str,
+    budget: WalkBudget | None = None,
+    *,
+    cwd_unplaced: bool = False,
+    max_input_bytes: int = MAX_INPUT_BYTES,
 ) -> ShellLayer:
     """Parse and walk ``source``. Raises ``GateFailure`` for decision C. ``cwd_unplaced``
     says the shell running ``source`` starts in a cwd the gate cannot place."""
     if budget is None:
         budget = WalkBudget()
     try:
-        walked = walk(source, limits=Limits(max_work=budget.remaining))
+        walked = walk(
+            source, limits=Limits(max_input_bytes=max_input_bytes, max_work=budget.remaining)
+        )
     except ParseRefused as exc:
         raise GateFailure(str(exc)) from None
     budget.remaining -= walked.work
@@ -249,6 +256,7 @@ def shell_layer(
 _METACHARACTERS = " \t\n;&|()<>"
 # What may stand between two simple commands of a plain list. A `#` inside a word is no comment.
 _BETWEEN = re.compile(r"(?:[ \t\n;&|]|(?<![^ \t\n;&|])#[^\n]*)*")
+_LIST_END = re.compile(r"\Z|[;|\n#]|&(?!>)")  # `&>` is a redirect
 # A redirect that is provably one operator and one bash word. The target is made of plain
 # characters, '...' and "..." in which bash expands and escapes nothing. After `<&` and `>&`
 # bash takes a leading `-` alone: `<&-x` closes fd 0 and passes the argument `x`.
@@ -311,12 +319,169 @@ def published_in_full(source: str, layer: ShellLayer) -> list[bool]:
     for invocation in layer.invocations:
         end = text_end(source, at, invocation)
         # The commands of a substitution come before the one that holds it: try the next.
-        found.append(end is not None and source[end : end + 1] in ("", ";", "&", "|", "\n", "#"))
+        found.append(end is not None and _LIST_END.match(source, end) is not None)
         if found[-1]:
             at = _BETWEEN.match(source, end).end()
             if any(r.kind == "heredoc_redirect" for r in invocation.redirects):
                 at = len(source)
     return found
+
+
+# Where bash starts to read a simple command: at the start of the input or after an unescaped
+# separator, with only reserved words before it.
+_COMMAND_START = re.compile(
+    r"(?:\A|(?<!\\)(?:\\\\)*[;&|(\n])[ \t]*+"
+    r"(?:(?:if|then|elif|else|while|until|do|!|\{)(?=[ \t<>&])[ \t]*+)*+"
+)
+_COMMAND_END = re.compile(r"\Z|[;|)\n#]|&(?!>)")
+
+
+def _one_word(word: Word) -> bool:
+    """Whether the source of ``word`` is one bash word: any blank or operator in it is quoted
+    or escaped. That leaves out an unquoted ``$(...)`` too."""
+    return bool(word.parts) and not any(
+        c in _METACHARACTERS
+        for part in word.parts
+        if part.quoting == "unquoted"
+        for c in re.sub(r"(?s)\\.", "", part.source)
+    )
+
+
+def _one_redirect(redirect: JudgedRedirect) -> str | None:
+    """The redirect as written. None if it is not one operator and one bash word: then it may
+    hold an argument of its command."""
+    descriptor = redirect.descriptor or ""
+    # The walk shows a here-string without its descriptor.
+    written = descriptor + redirect.display.removeprefix(descriptor)
+    target = written.removeprefix(descriptor + redirect.operator).lstrip(" \t")
+    if redirect.operator in _CLOSE_OPERATORS:
+        return written
+    if redirect.operator in (">&", "<&") and target.startswith("-"):
+        return written if target == "-" else None  # `<& -x` is a close and the argument `x`
+    return written if _one_word(make_word(target)) else None
+
+
+def _own_words(invocation: Invocation) -> tuple[str, ...] | None:
+    """The assignments and words of a command as written. None if one is not one bash word."""
+    values = [a.value for a in invocation.assignments if a.value]
+    if not all(map(_one_word, [*values, *invocation.words])):
+        return None
+    assigned = (f"{a.name}={a.value.source if a.value else ''}" for a in invocation.assignments)
+    return *assigned, *(w.source for w in invocation.words)
+
+
+_AT_METACHARACTERS = re.compile(f"([{re.escape(_METACHARACTERS)}])")
+_RUN = re.compile(f"[^{re.escape(_METACHARACTERS)}]*")
+_BLANKS = re.compile(r"[ \t]*")
+
+
+def _plant(tree: dict, text: str) -> dict:
+    """Add ``text`` to ``tree``, which branches by the run of characters up to the next
+    metacharacter, then by that metacharacter, and so on. Where a text ends, the key None holds
+    the tree of what may follow it. Returns that tree."""
+    for piece in _AT_METACHARACTERS.split(text):
+        tree = tree.setdefault(piece, {})
+    return tree.setdefault(None, {})
+
+
+def _find(
+    source: str, at: int, tree: dict, spend: Callable[[int], None]
+) -> tuple[int, dict] | None:
+    """The text of ``tree`` that ``source`` holds at ``at``, up to a metacharacter or the end of
+    the input: where it ends, and the tree of what may follow it. This spends one step for each
+    run it reads, however many texts ``tree`` holds. Each text is one bash word or redirect, so
+    none goes on after another ends."""
+    while tree:
+        spend(1)
+        run = _RUN.match(source, at)[0]
+        at += len(run)
+        tree = tree.get(run, {})
+        if None in tree:
+            return at, tree[None]
+        tree = tree.get(source[at : at + 1])
+        at += 1
+    return None
+
+
+def _places(
+    source: str,
+    layer: ShellLayer,
+    commands: list[tuple[str, ...]],
+    spend: Callable[[int], None],
+) -> dict[int, tuple[str, ...]]:
+    """Each place where ``source`` holds one of ``commands`` whole, by where its last word
+    starts: from where bash starts to read a command to where it ends, with nothing but blanks
+    and redirects around its words. Which command the walk gives a redirect to does not matter."""
+    redirects, first_words = {}, {}
+    for redirect in filter(None, map(_one_redirect, layer.redirects)):
+        _plant(redirects, redirect)
+    for words in commands:
+        tree = first_words
+        for word in words:
+            tree = _plant(tree, word)
+        tree[None] = words  # nothing follows the last word
+
+    def after_gap(at: int) -> int:
+        at = _BLANKS.match(source, at).end()
+        while redirect := _find(source, at, redirects, spend):
+            at = _BLANKS.match(source, redirect[0]).end()
+        return at
+
+    places = {}
+    for match in _COMMAND_START.finditer(source):
+        tree, last, at = first_words, None, after_gap(match.end())
+        while word := _find(source, at, tree, spend):
+            last, (end, tree) = at, word
+            at = after_gap(end)
+        if None in tree and _COMMAND_END.match(source, at):
+            places[last] = tree[None]
+    return places
+
+
+def placed_in_source(
+    source: str,
+    layer: ShellLayer,
+    wanted: list[int],
+    budget: WalkBudget,
+    spend: Callable[[int], None],
+) -> list[int]:
+    """Which of the ``wanted`` invocations (by index) bash passes exactly their published words,
+    wherever they stand (``x=1; cmd``, ``( cmd )``). Weaker than ``published_in_full``, which
+    also reads all text before a command: it serves only to add to a verdict.
+
+    The walk can drop an argument, and it publishes no positions. So a command counts only where
+    ``source`` holds it whole (``_places``). The same text can also be data (a string, a comment,
+    a here-doc body) or belong to another command. So the source is walked once more, which
+    spends ``budget``, with a mark on the last word at each such place: the command that carries
+    the mark is the one that stands there. The search for the places calls ``spend``."""
+    texts = {n: words for n in wanted if (words := _own_words(layer.invocations[n]))}
+    places = _places(source, layer, list(dict.fromkeys(texts.values())), spend)
+    # A mark in the line that ends a here-doc would change where it ends, so a place whose text
+    # a delimiter holds gets a walk of its own.
+    delimiters = "\n".join(r.display for r in layer.redirects if r.kind == "heredoc_redirect")
+    together, alone = [], []
+    for at, words in places.items():
+        (alone if words[-1] in delimiters else together).append(at)
+    placed = []
+    for walked in filter(None, [together, *([at] for at in alone)]):
+        pieces, done, carries = [], 0, {}
+        for at in sorted(walked):
+            *before, last = places[at]
+            carries[(*before, f"M{at}_{last}")] = places[at]
+            pieces += source[done:at], f"M{at}_"
+            done = at
+        marked = "".join([*pieces, source[done:]])
+        # The marks add to the length. ``source`` itself met the size cap.
+        size = len(marked.encode("utf-8", "surrogatepass"))
+        shown = shell_layer(marked, budget, max_input_bytes=size)
+        if shown.untrusted or len(shown.invocations) != len(layer.invocations):
+            continue
+        placed += [
+            n
+            for n, words in texts.items()
+            if carries.get(_own_words(shown.invocations[n])) == words
+        ]
+    return placed
 
 
 # Assignments that move where a relative or `~` redirect target lands.
