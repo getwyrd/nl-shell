@@ -86,6 +86,15 @@ from `find` or an input word from `xargs` never counts as a known command. Nor i
 proven when the parser may have hidden an argument: an escaped blank it skipped, or a word it
 took into the text of a redirect or of another word.
 
+`env -S 'rm -r x'` is classed as `env rm -r x`: the gate splits the string with the grammar the
+target names (uutils on `ubuntu-26.04`). A string that reads a variable, a form that is not
+reviewed or an `env` that is not proven stays at least destructive. So does a runtime value
+before or as the command name, both for `env` and for a wrapper in the string that
+`commands.toml` declares (mode `argv` or `replace-argv`). A wrapper it does not declare, such as
+`ionice`, is an unknown command, as it is without `-S`. An `env` that may itself start with a
+loader variable stays at least destructive too. A loader variable that is set only for the
+command counts as it does without `-S`.
+
 ### Confirm levels
 
 What the user does to confirm depends on the class, so that confirming a destructive or

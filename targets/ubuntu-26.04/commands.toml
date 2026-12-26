@@ -241,6 +241,11 @@ terminal = "floor"
 effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
 assignments = true
 grammar = "env split-string"
+# uutils 0.10.0 splits. Beside a split string these options are not proven: --file sets
+# variables from a file, --argv0 can select another program in a multi-call binary, and the
+# signal options with their optional value are not reviewed.
+split_grammar = "uutils"
+split_unproven = ["--argv0", "--block-signal", "--default-signal", "--file", "--ignore-signal", "-a", "-f"]
 clean_environment = ["/usr/bin/env", "-i", "LC_MESSAGES=C"]
 
 [[command]]
