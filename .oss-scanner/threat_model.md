@@ -234,8 +234,8 @@ Trusted:
   target's reviewed argv grammar.
   Missing or invalid policy rejects the assessment. An unknown command starts at
   `mutating`. A dynamic command may elevate and rejects a proposal. Typed
-  `git log | $PAGER` is privileged. The walker reports unknown stdin, so the pipe
-  alone cannot establish a §5 rejection. On Ubuntu 26.04, the gate assesses a single
+  `git log | $PAGER` is privileged. The walker reports unknown stdin, so in the root input the
+  pipe alone cannot establish a §5 rejection. On Ubuntu 26.04, the gate assesses a single
   literal `-c` operand through the same policy stages when the reviewed absolute Bash
   launcher establishes default noninteractive execution with an environment cleared by
   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
@@ -280,6 +280,63 @@ Trusted:
   script matches the target's reviewed stream-preserving forms. External executables in
   those forms require exact absolute paths at every step because a default PATH can
   resolve a bare name outside the reviewed directories.
+  That feed is also the stdin of the commands in the script, so whoever steers the script could
+  answer an elevating command there from text (ADR-0015). In text that a shell with an established
+  feed runs, the gate therefore rejects an elevating or unreadable command, for either origin and
+  at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as the feed.
+  The same holds for a pipe, here-document or here-string to `bash -c TEXT` when decision B′ reads
+  the complete text, also past an end-of-options marker. Four things count as proof (policy-gate/v1
+  §4.1): the command's own redirect to a literal path or a close; a wrapper whose target row gives
+  its command another stdin; such a wrapper directly after `setsid`; and, only in a script of the
+  clean launcher, a command from a short reviewed list to which the name is only data (`which
+  sudo`). `dpkg` is on that list only without long options, because `dpkg --pre-invoke su` runs `su`
+  with the feed. A word that may be data never switches the rejection off: `flock bash sudo ls` is
+  rejected. The last three trust a program by its name. They end when the script defines a function,
+  mentions `PATH`, writes a loader variable or runs code the walker does not see, when an outer
+  shell wrote a loader variable, and when the walk may have hidden an argument. They also end behind
+  a wrapper that starts its command in another environment. A service manager is one: a proposal
+  could otherwise put code into `which` with `systemd-run --pipe -p Environment=LD_PRELOAD=…`. And
+  they reach no further than the command itself: `find` ends an action at `{} +`, so the next
+  `-exec sudo` is judged on its own. The gate judges a brace list by the words that bash makes of it,
+  so `find . -name {x,-exec} sudo ls \;` and `timeout {5,sudo} ls` are rejected. So is a word that an
+  expansion can make an action (`{x,-exec$z}`) or can split so that an action it shows stands alone
+  (`{.,-true$z-exec}`), and a name behind the backslash that a range makes (`{a..Z..5}sudo`). But of
+  a range with more than eight numbers the gate reads only the first four and the last four, so an
+  inner number can hide a name (residual gaps below). The gate follows at most 1,024 such words and
+  range numbers of at most 18 digits, and rejects beyond that. Reading the lists and these extra
+  readings spend the shared command allowance. So crafted lists cannot stall the gate, but a harmless
+  command can be rejected for its length or nesting alone, a short one too (eight nested
+  `find $x -exec`).
+  This also rejects some commands that do not get the feed (`sudo ls &`, `{ sudo ls; } </dev/null`,
+  or `which sudo` in a script that wraps a line with a backslash-newline).
+  Residual gaps. In these cases bash may hand the feed to an elevating command without this
+  rejection, and the user can still confirm it. The examples are not a complete list:
+  - a bare data name (`which`) or wrapper name (`xargs`) that the default `PATH` finds as a replaced
+    program, or one that was replaced in a system directory;
+  - a function that the shell of a B′ text inherits under the name of a wrapper;
+  - a literal path that is a symlink to the feed;
+  - text that the gate does not read (`sh -c 'sudo ls'`, `bash -c 'sudo ls' <<< y`, a name inside a
+    longer word as in `dpkg --pre-invoke=su`) or that the walker cannot parse (`[ x =; sudo ls`,
+    which bash runs). It shows no elevation and keeps the `destructive` floor;
+  - a variable that only the program or bash fills in: among the arguments of an unclassified command
+    (`flock f $x ls`), as an option value of a wrapper (`xargs -a $x -I $y ls`), with a whole `find`
+    action in it (`find . -name $x sudo ls \;`), or one that a service manager expands
+    (`-E X=sudo env '${X}' ls`);
+  - a variable in a brace list whose word also holds other text: with a `find` action wholly or partly
+    in its value, before an unreadable command word (`find . -name {.,-true$z} $y ls \;` with
+    `z=" -exec"`), or with the whole command in its value beside the action (`{.,-exec$z} ls` with
+    `z=" sudo"`);
+  - a `find` action that only an expansion completes or splits off, outside a brace list, before an
+    unreadable command word (`find . -exec$z $y ls \;`), or in the value of an option before any command
+    (`find . -name .$z-exec sudo ls \;`);
+  - an unreadable command word behind a forwarding script (`y=sudo; sh -c '"$@"' _ "$y" ls`,
+    `sh -c '$0 ls' "$y"`), where the gate needs a literal command word;
+  - a variable behind a brace list that holds only options or their values
+    (`y=sudo; xargs -a {f,-E} x $y ls`);
+  - a name that only an inner number of a long range completes, before an unreadable command word:
+    `run0` in `y=sudo; flock run{-10..10} $y ls` or in `flock run{-10..10}{,$y} ls`;
+  - the expanding-text form of B′ (`bash -c "sudo ls $x" <<< y`), where only completed options count.
+
   For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
   arguments, is classed by the argv it runs. The gate must first prove which argument is the
   command. A discarded word that may be several arguments or none, a loader variable or a

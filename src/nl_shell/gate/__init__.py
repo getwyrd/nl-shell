@@ -175,7 +175,11 @@ def _assess(
     nested: bool = False,
     cwd_unplaced: bool = False,
     stdin_policy: dict | None = None,
+    fed: bool = False,
+    launched: bool = True,
 ) -> None:
+    """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
+    loader variable of the shell before it can have put other code into it."""
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
         if proposal:
@@ -194,7 +198,13 @@ def _assess(
     # clears it only for Bash. A loader variable written here may put unread code into it.
     loader_written = parse.writes_variable(layer, policy.loader_variables)
 
-    def assess_text(text: str, stdin_policy: dict | None) -> None:
+    path_changed = parse.may_change_path(layer)
+    # Whether a bare name finds the program the target reviewed, as far as the input shows.
+    names_kept = launched and not (
+        layer.untrusted or layer.functions or loader_written or path_changed
+    )
+
+    def assess_text(text: str, stdin_policy: dict | None, fed: bool) -> None:
         if loader_written:
             # Still assess the text: its own raises and rejections stand beside the floor.
             tally.raise_to("destructive", rules.OPAQUE)
@@ -210,6 +220,8 @@ def _assess(
             nested=True,
             cwd_unplaced=layer.moves_cwd,
             stdin_policy=stdin_policy,
+            fed=fed,
+            launched=launched and not loader_written,
         )
 
     # §1.2, Rule 1.
@@ -246,7 +258,7 @@ def _assess(
             assess_text,
             read_text,
             loader_written,
-            parse.may_change_path(layer),
+            path_changed,
         )
     in_full = parse.published_in_full(command, layer)
     for invocation, all_words in zip(layer.invocations, in_full, strict=True):
@@ -259,6 +271,9 @@ def _assess(
             launch=launch,
             nested=nested,
             in_full=all_words,
+            shown=all_words or fed and parse.shows_every_argument(command, invocation),
+            fed=fed,
+            names_kept=names_kept,
         )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
@@ -281,7 +296,12 @@ def _assess(
         for invocation in (layer.invocations[n] for n in proven):
             tally.verdict(
                 rules.partial_evidence(
-                    invocation, policy, proposal, budget=command_budget, read_text=read_text
+                    invocation,
+                    policy,
+                    proposal,
+                    budget=command_budget,
+                    read_text=read_text,
+                    names_kept=names_kept,
                 )
             )
     if not layer.invocations:
