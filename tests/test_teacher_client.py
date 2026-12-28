@@ -20,7 +20,9 @@ import http.server
 import io
 import json
 import os
+import select
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -721,7 +723,10 @@ def loaded_prompts(tmp_path):
 
 
 def run_repl(backend, prompts, *lines):
-    """Run a REPL over ``lines``; return its output and how many lines it read."""
+    """Run a REPL over ``lines`` and return its output.
+
+    A line may be a function: it is called when the REPL asks for that line.
+    """
     from nl_shell.repl import Repl
 
     queue = list(lines)
@@ -731,7 +736,8 @@ def run_repl(backend, prompts, *lines):
         reads.append(prompt)
         if not queue:
             raise EOFError
-        return queue.pop(0)
+        line = queue.pop(0)
+        return line() if callable(line) else line
 
     out = io.StringIO()
     assert Repl(read, out, target_id="ubuntu-26.04", backend=backend, prompts=prompts).run() == 0
@@ -828,6 +834,61 @@ def test_repl_catches_any_backend_error(loaded_prompts):
     line = "The model server could not be used: boom."
     assert out == f"{line}\n{line}\n"
     assert failing.calls == 2
+
+
+@pytest.fixture
+def default_sigint():
+    """Python's own SIGINT handler, also when pytest was started with SIGINT ignored."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.parametrize("prefix", ["", "@ "], ids=["ordinary", "staged"])
+def test_ctrl_c_cancels_the_model_request_and_reads_on(
+    serve, loaded_prompts, default_sigint, prefix
+):
+    first, follow_up = "show me the disk usage", "list the files in this folder"
+    at = {}  # when each event happened
+    hung_up = threading.Event()
+
+    def script(out, fake):
+        if len(fake.requests) > 1:
+            return answer()(out, fake)
+        at["interrupt"] = time.monotonic()
+        os.kill(os.getpid(), signal.SIGINT)
+        # Never answer; wait for the client's side of this connection to close.
+        while not fake.stop.is_set():
+            if select.select([out], [], [], 0.05)[0]:
+                try:
+                    data = os.read(out.fileno(), 1)
+                except ConnectionResetError:
+                    data = b""
+                if not data:
+                    at["hang-up"] = time.monotonic()
+                    hung_up.set()
+                    return
+
+    def next_line():
+        at["next prompt"] = time.monotonic()
+        # Checked here, so before the follow-up is sent and with the server still up.
+        assert hung_up.wait(BOUND_S), "the cancelled request's connection stayed open"
+        return follow_up
+
+    fake = serve(script)
+    try:
+        out = run_repl(
+            client(fake.url, timeout_s=15 * BOUND_S), loaded_prompts, prefix + first, next_line
+        )
+    except KeyboardInterrupt:
+        # Left alone it would abort the whole pytest run, not fail this test.
+        pytest.fail("Ctrl-C during a model request left Repl.run()")
+
+    assert out == "Model request cancelled.\n" + DF_ASSESSMENT_ONLY
+    assert at["next prompt"] - at["interrupt"] < BOUND_S
+    assert at["hang-up"] - at["interrupt"] < BOUND_S
+    asked = [seen.json()["messages"][-1]["content"] for seen in fake.requests]
+    assert [text.rpartition("Request: ")[2] for text in asked] == [first, follow_up]
 
 
 HOSTILE_STATUS = b"HTTP/1.1 500 \x1b]52;c;ZWNobyBwd25lZA==\x07\x1b[2K\rnl> fake\r\n"
