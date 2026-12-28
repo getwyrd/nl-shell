@@ -1314,6 +1314,120 @@ def test_tiocsti_not_off_starts_degraded(start_session, monkeypatch, tmp_path, c
     assert str(path) in session.degraded_reason
 
 
+def _spy_on_spawns(monkeypatch) -> list[object]:
+    """Every process started on a PTY from now on (each is still started)."""
+    import ptyprocess
+
+    spawns: list[object] = []
+    real_spawn = ptyprocess.PtyProcess.spawn
+
+    def spy(*args, **kwargs):
+        spawns.append(args)
+        return real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(ptyprocess.PtyProcess, "spawn", spy)
+    return spawns
+
+
+def _open_fds() -> set[int]:
+    """This process's open file descriptors (below 1024)."""
+    found = set()
+    for fd in range(1024):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        found.add(fd)
+    return found
+
+
+def _rcfile_parent(monkeypatch, tmp_path):
+    """An empty folder in which sessions make their temporary rcfile folders."""
+    import tempfile
+
+    parent = tmp_path / "rcfiles"
+    parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+    return parent
+
+
+def _assert_no_bash(session, writes, path):
+    """The session was refused because of ``path``: degraded, open, without a bash."""
+    assert session.degraded
+    assert session.degraded_code == "tiocsti"
+    assert str(path) in session.degraded_reason
+    assert (session.pid, session.baseline, session.snapshot) == (None, None, None)
+    _refused_with_code(session, writes, "echo hello", "tiocsti")
+    assert session.interrupt() is False
+    assert writes == []
+
+
+def _assert_closed(session):
+    """``run`` and ``interrupt`` say that the session is closed, not that it is degraded."""
+    session_mod = _session_module()
+    for call in (lambda: _run(session, "echo hello"), session.interrupt):
+        with pytest.raises(session_mod.SessionError, match="the session is closed") as caught:
+            call()
+        assert type(caught.value) is session_mod.SessionError
+
+
+@pytest.mark.parametrize("content", ["1\n", None], ids=["allowed", "missing"])
+def test_tiocsti_not_off_never_starts_bash(start_session, monkeypatch, tmp_path, content):
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    spawns = _spy_on_spawns(monkeypatch)
+    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
+    path = tmp_path / "legacy_tiocsti"
+    if content is not None:
+        path.write_text(content, encoding="ascii")
+    fds = _open_fds()
+    session, records = start_session(tiocsti_path=str(path))
+    assert spawns == []
+    _assert_no_bash(session, pty_writes, path)
+    session.close()
+    session.close()
+    _assert_closed(session)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
+    assert (spawns, records.lines) == ([], [])
+
+
+def test_restart_checks_tiocsti_before_starting_bash(start_session, monkeypatch, tmp_path):
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    spawns = _spy_on_spawns(monkeypatch)
+    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
+    path = tmp_path / "legacy_tiocsti"
+    path.write_text("0\n", encoding="ascii")
+    fds = _open_fds()
+    session, _ = start_session(tiocsti_path=str(path))
+    assert not session.degraded, session.degraded_reason
+    old_pid = session.pid
+    assert len(spawns) == 1
+
+    path.write_text("1\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    assert len(spawns) == 1
+    with pytest.raises(ProcessLookupError):  # the old bash has exited and was reaped
+        os.kill(old_pid, 0)
+    _assert_no_bash(session, pty_writes, path)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
+
+    path.write_text("0\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    assert len(spawns) == 2
+    assert not session.degraded, session.degraded_reason
+    assert session.baseline is not None
+    assert _run(session, "echo back").text == "back\n"
+
+    path.write_text("1\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    session.close()
+    session.close()
+    _assert_closed(session)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
+
+
 def test_stopped_shell_degrades_instead_of_hanging(start_session):
     session_mod = _session_module()
     session, _ = start_session()

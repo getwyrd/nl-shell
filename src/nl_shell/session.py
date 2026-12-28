@@ -6,10 +6,12 @@ ADR-0021 §2) with a pipe as fd 3, the control channel (spec
 confirmed command (§5) and returns its status, ``PIPESTATUS``, output and snapshot. Status
 and completion come only from control-channel records, never from text on the PTY.
 
-A protocol violation puts the session in degraded mode (§4.2) until ``restart()``; while
-degraded nothing more is written to the PTY (§4.3). ``run(…, terminal=…)`` hands the
-real terminal to the command (§6, ``nl_shell.session_terminal``); the REPL is later work
-(#78). The prompt rule reads Linux ``/proc``.
+If the kernel allows TIOCSTI, no bash is started: the session is degraded, without a
+process. A protocol violation puts the session in degraded mode (§4.2) until
+``restart()``; while degraded nothing more is written to the PTY (§4.3).
+``run(…, terminal=…)`` hands the real terminal to the command (§6,
+``nl_shell.session_terminal``); the REPL is later work (#78). The prompt rule reads Linux
+``/proc``.
 
 Between commands a thread of the session keeps reading the PTY (§6.6). What a background
 job writes once bash waits for its next line is held in a bounded buffer
@@ -631,8 +633,8 @@ class Session:
         ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd`` and ``fdinfo``
         are read (the prompt rule, the stopped check and the outside checks, §3-§4.2); if
         one cannot be read the session degrades with a reason naming the file.
-        ``tiocsti_path`` is read once at start: unless it holds ``0`` the session starts
-        degraded.
+        ``tiocsti_path`` is read before bash is started, at the start and at every
+        restart: unless it holds ``0`` no bash is started and the session is degraded.
         """
         if max_output < 1:
             raise ValueError("max_output must be at least 1")
@@ -647,6 +649,9 @@ class Session:
         self._dimensions = dimensions
         self._on_record = on_record
         self._proc: ptyprocess.PtyProcess | None = None
+        # Open, but bash was not started because of a system setting (§4.2). Tells this
+        # session without a process from a closed one.
+        self._refused = False
         self._ctl: int | None = None
         self._ctl_open = False
         self._rcdir: str | None = None
@@ -667,8 +672,11 @@ class Session:
 
     @classmethod
     def start(cls, *, timeout: float = 10.0, **kwargs) -> "Session":
-        """Start bash and wait for the baseline snapshot (§1, §3). Raises if that fails; a
-        session that cannot apply the prompt rule is returned degraded."""
+        """Check that the kernel does not allow TIOCSTI (§4.2), then start bash and wait
+        for the baseline snapshot (§1, §3). Raises if starting bash fails. If the check
+        fails, the session is returned degraded with no bash: ``pid``, ``baseline`` and
+        ``snapshot`` are None. A session that cannot apply the prompt rule is returned
+        degraded too, with its bash."""
         session = cls(**kwargs)
         try:
             session._spawn(timeout)
@@ -678,8 +686,9 @@ class Session:
         return session
 
     def restart(self, timeout: float = 10.0) -> None:
-        """Fresh bash, fresh baseline, not degraded. Restoring the cwd and logging the
-        restart (spec §4.4-§4.5) land with #121."""
+        """End the old bash, then start again as :meth:`start` does: fresh bash, fresh
+        baseline, not degraded, or degraded with no bash if the kernel allows TIOCSTI now.
+        Restoring the cwd and logging the restart (spec §4.4-§4.5) land with #121."""
         self.close()
         self._tracker = ProtocolTracker(self._on_record)
         try:
@@ -693,6 +702,7 @@ class Session:
         output still waiting stays takeable."""
         self._stop_background()  # before the PTY fd is closed and its number reused
         self._background.take_control()  # this bash's records; a restart starts afresh
+        self._refused = False
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -713,6 +723,12 @@ class Session:
         self.close()
 
     def _spawn(self, timeout: float) -> None:
+        # Before bash exists: a waiting bash could already read input pushed into its
+        # terminal (§4.2).
+        self._check_tiocsti()
+        if self._tracker.degraded:
+            self._refused = True
+            return
         self._rcdir = tempfile.mkdtemp(prefix="nl-shell-session-")
         rcfile = os.path.join(self._rcdir, "rc.bash")
         token = secrets.token_hex(16)
@@ -760,7 +776,6 @@ class Session:
         # Fail closed at start if the prompt rule cannot be applied (§4.2 third trigger).
         if self._wait_for_prompt() and not self._check_stopped():
             self._prompt_baseline()
-        self._check_tiocsti()
         self._start_background()
 
     def _start_checks(self) -> None:
@@ -911,8 +926,7 @@ class Session:
         ``S``, before its ``D``); else return ``False``. At a prompt it would make bash
         send an unrequested ``D``. One that races the command's end degrades the session.
         """
-        if self._proc is None:
-            raise SessionError("the session is closed")
+        self._raise_if_closed()
         if self._tracker.phase is not Phase.RUNNING:
             return False
         _write_all(self._proc.fd, b"\x03")
@@ -932,8 +946,7 @@ class Session:
         the command's own run degraded the session), or :class:`SessionTimeout`.
         """
         data = check_command(command)
-        if self._proc is None:
-            raise SessionError("the session is closed")
+        self._raise_if_closed()
         self._raise_if_degraded()
 
         # The PTY is this thread's again until the command ends (§6.6).
@@ -979,6 +992,10 @@ class Session:
             # command still prints, and the prompt, come before bash is seen waiting for a
             # line and are dropped, as the next run's drain always dropped them.
             self._start_background()
+
+    def _raise_if_closed(self) -> None:
+        if self._proc is None and not self._refused:
+            raise SessionError("the session is closed")
 
     def _raise_if_degraded(self) -> None:
         if self._tracker.degraded:
@@ -1388,10 +1405,8 @@ class Session:
         return False
 
     def _check_tiocsti(self) -> None:
-        """Start degraded unless ``tiocsti_path`` holds ``0``: otherwise another process
-        could push bytes into the session's terminal input (TIOCSTI)."""
-        if self._tracker.degraded:
-            return
+        """Degrade unless ``tiocsti_path`` holds ``0``: otherwise another process could
+        push bytes into the session's terminal input (TIOCSTI). Needs no bash."""
         path = self.tiocsti_path
         try:
             with open(path, encoding="ascii") as fh:
