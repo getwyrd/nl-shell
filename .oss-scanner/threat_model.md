@@ -32,6 +32,10 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   on a separate control channel (fd 3) that printed text can't reach; commands are sent
   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
   while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
+  At the first start and at every restart, nl-shell checks before it starts bash that the
+  kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
+  typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
+  session is degraded, has no process and refuses every command.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
@@ -166,6 +170,12 @@ Trusted:
   marks. Rejecting quoted text too is stricter than the policy-gate spec's "outside
   quotes" (policy-gate v1 §1, step 1); it is a superset of that MUST-reject rule, so the
   spec is unchanged, and #12, which has the bash parser, may relax it.
+- **No bash is started while the kernel allows TIOCSTI** (spec `pty-protocol/v1` §4.2).
+  Otherwise an unprivileged process on the session's terminal could push a command into the
+  waiting shell, and it would run with no confirm. `/proc/sys/dev/tty/legacy_tiocsti` must
+  hold `0`; a missing or unreadable file counts as allowed. The file is read once per start
+  or restart, so a setting that root changes while bash runs is not seen until the next
+  restart.
 - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
