@@ -244,8 +244,8 @@ Trusted:
   `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
   variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
   before Bash starts. An input that writes or exports one, by assignment or as a literal
-  destination of `export`, `declare`/`typeset`, `read`, `printf` (`-v`, `%n`) or `getopts`,
-  retains the floor beside the nested verdict. Residual gap: only those forms are looked
+  destination of `export`, `declare`/`typeset`, `read`, `printf` (`-v`, `%n`), `getopts` or
+  `wait -p`, retains the floor beside the nested verdict. Residual gap: only those forms are looked
   for, and the gate has no session state. A loader variable exported by an earlier command
   line or inherited at session start is not seen, and the launcher then loses the floor
   although its environment is not verified. Closing that needs the live snapshot (#192)
@@ -257,7 +257,26 @@ Trusted:
   the remaining script. The gate retains the unreadable-code floor unless the entire
   script matches the target's reviewed stream-preserving forms. External executables in
   those forms require exact absolute paths at every step because a default PATH can
-  resolve a bare name outside the reviewed directories. An unelevated interpreter behind
+  resolve a bare name outside the reviewed directories.
+  For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
+  arguments, is classed by the argv it runs. The gate must first prove which argument is the
+  command. A discarded word that may be several arguments or none, a loader variable or a
+  shell outside the system directories retains the floor. So does a bare name, of the shell or
+  of the command it runs, when the input mentions `PATH`, and `xargs --process-slot-var` with
+  a loader variable, `PATH` or a sudo prompt variable. File names from `find` and input words
+  from `xargs` remain unresolved: they can be arguments, but as the command they retain the
+  floor. A `find` terminator (`;`, `+`) supplies no forwarded word.
+  The parser can hide an argument. It skips an escaped blank between words, which bash passes
+  (`sh -c '"$@"' \  sudo ls` runs `sudo`), and it can take the next argument into the text of a
+  redirect or a word (`sh -c '"$@"' <<<$ _ sudo ls` runs `sudo` too). Published text is
+  therefore not proof by itself. The floor and every refusal stay unless the command's text is
+  exactly its published words and redirects with plain blanks between them, each redirect is one
+  operator with a plain or simply quoted target, and each word is literal or shows no blank or
+  operator outside quotes.
+  Residual gaps: only the forwarding forms are checked for such an argument, not other
+  commands (`env -u \  sudo true`, `<<<$  sudo true`). An alias, function or `PATH` set by an
+  earlier command line is not seen, as for any other command (#192).
+  An unelevated interpreter behind
   an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file

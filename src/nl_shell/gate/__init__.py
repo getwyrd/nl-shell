@@ -237,16 +237,25 @@ def _assess(
         if word_verdict is not None:
             tally.verdict(word_verdict)
 
-    trusted_launcher = assess_text if not layer.untrusted and not layer.functions else None
-    for invocation in layer.invocations:
+    launch = None
+    if not layer.untrusted and not layer.functions:
+        launch = rules.Launch(
+            assess_text,
+            lambda text: parse.shell_layer(text, walk_budget),
+            loader_written,
+            parse.may_change_path(layer),
+        )
+    in_full = parse.published_in_full(command, layer)
+    for invocation, all_words in zip(layer.invocations, in_full, strict=True):
         _shell_rules(tally, invocation, policy.system_dirs)
         verdict = rules.classify(
             invocation,
             policy,
             proposal,
             budget=command_budget,
-            assess_text=trusted_launcher,
+            launch=launch,
             nested=nested,
+            in_full=all_words,
         )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
@@ -302,12 +311,7 @@ def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[s
         return  # no command word (`PATH=x >/dev/null`): nothing to judge here
     if not word.literal:
         tally.raise_to("mutating", f"command word is not a literal: {word.source}")
-    elif "/" in word.text:
-        if rules.system_command_path(word.text, system_dirs) is None:
-            tally.raise_to(
-                "mutating", f"command word is a path outside the system directories: {word.text}"
-            )
-        elif word.text.endswith("/") or {".", ".."}.intersection(word.text.split("/")):
-            tally.raise_to(
-                "mutating", f"command path has a trailing slash or dot component: {word.text}"
-            )
+    else:
+        reason = rules.command_path_reason(word.text, system_dirs)
+        if reason:
+            tally.raise_to("mutating", reason)

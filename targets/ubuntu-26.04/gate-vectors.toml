@@ -224,3 +224,36 @@ origin = "typed"
 rejected = false
 class = "destructive"
 reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' -- true"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "find . -exec sh -c '\"$@\"' {} +"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "find . -execdir sh -c '\"$@\"' {} +"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' \\  sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "sh -c '\"$@\"' <<<$ _ sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "runs code the gate cannot read"

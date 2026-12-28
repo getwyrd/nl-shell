@@ -10,8 +10,18 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import NamedTuple
 
+from bashwalker.core import DECLARATION_BUILTINS
+
 from nl_shell import targets
-from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
+from nl_shell.gate.parse import (
+    RANK,
+    GateFailure,
+    Invocation,
+    ShellLayer,
+    Word,
+    any_named,
+    text_end,
+)
 
 NOT_ALLOWLISTED = "not allowlisted"
 OPAQUE = "runs code the gate cannot read"
@@ -49,6 +59,7 @@ EFFECTS = {
     "kill",
     "target-all",
     "assignment",
+    "child-variable",
     "names",
 } | CODE_EFFECTS
 ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
@@ -90,6 +101,17 @@ def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
     return None
 
 
+def command_path_reason(name: str, system_dirs: frozenset[str]) -> str | None:
+    """§2: why a literal command word written as a path is at least ``mutating``."""
+    if "/" not in name:
+        return None
+    if system_command_path(name, system_dirs) is None:
+        return f"command word is a path outside the system directories: {name}"
+    if name.endswith("/") or {".", ".."}.intersection(name.split("/")):
+        return f"command path has a trailing slash or dot component: {name}"
+    return None
+
+
 def _strings(xs):
     if not isinstance(xs, list) or not all(isinstance(s, str) and s for s in xs):
         raise ValueError("expected an array of names")
@@ -111,6 +133,7 @@ def _rule(data, system_dirs, parent_options=None):
         "clean_environment",
         "literal_command",
         "literal_stdin",
+        "forwards",
         "skip",
         "permute",
         "operand_role",
@@ -166,15 +189,19 @@ def _rule(data, system_dirs, parent_options=None):
             prefix = _strings(data[key])
             if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
                 raise ValueError(f"invalid {key} prefix")
+    if "forwards" in data and (
+        data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
+    ):
+        raise ValueError("invalid command forwarding")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
     if "literal_stdin" in data:
         spec = data["literal_stdin"]
         if mode != "shell" or grammar != "bash" or not isinstance(spec, dict):
             raise ValueError("invalid literal stdin policy")
-        if set(spec) != {"argv", "builtins", "declarations", "wrapper", "leaf"}:
+        if set(spec) != {"argv", "positional", "builtins", "declarations", "wrapper", "leaf"}:
             raise ValueError("invalid literal stdin fields")
-        for key in ("argv", "builtins", "wrapper"):
+        for key in ("argv", "positional", "builtins", "wrapper"):
             if not _strings(spec[key]):
                 raise ValueError("empty literal stdin rule")
         if not isinstance(spec["declarations"], dict):
@@ -265,6 +292,12 @@ def _literal(word):
     return word.text if word.literal else None
 
 
+def _verbatim(word):
+    """The one argument bash passes for a literal word, or for a bare `{}`, which the walker
+    leaves unresolved as a brace expression but bash never expands."""
+    return "{}" if word.source == "{}" else _literal(word)
+
+
 def _prefix(word):
     if word.literal:
         return word.text
@@ -287,8 +320,70 @@ def _signal(text):
     return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
 
 
-def _replaced(words, marker):
-    return [Word("", False, w.source) if marker in w.text else w for w in words]
+class _Filled(Word):
+    """An argument whose value ``find`` or ``xargs`` supplies: unknown, but exactly one."""
+
+
+def _replaced(words, marker, filled=Word):
+    # `{}$v` or `{}{a,b}` is several arguments before the program ever fills it.
+    return [
+        (Word if _verbatim(w) is None else filled)("", False, w.source) if marker in w.text else w
+        for w in words
+    ]
+
+
+# Expansions that give one field in double quotes in any session. A named variable is not
+# among them: bash expands `"$v"` to several fields, or none, when v is a nameref to `a[@]`.
+_SCALAR = re.compile(r'"?\$[0-9#?$!*-]"?')
+# An expansion result that neither field splitting nor globbing changes.
+_ONE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
+
+
+def _one_field(word):
+    """Whether the shell passes exactly one argument for this word."""
+    return (
+        word.literal
+        or isinstance(word, _Filled)
+        or bool(word.parts)
+        and all(
+            p.literal or p.quoting == "double" and _SCALAR.fullmatch(p.source) for p in word.parts
+        )
+    )
+
+
+def _forwarded_argv(text, layer, slots):
+    """The argv a reviewed forwarding script runs, given its walk and the words that become
+    ``$0``, ``$1`` and so on. None when the script, or a slot up to the one that names the
+    command, is not proven."""
+    if (
+        layer.untrusted
+        or len(layer.invocations) != 1
+        or layer.assignments
+        or layer.functions
+        or layer.redirects
+        or layer.process_substitutions
+    ):
+        return None
+    head, *rest = layer.invocations[0].words
+    if (
+        head.source not in _FORWARDING_WORDS
+        or text_end(text, 0, layer.invocations[0]) != len(text)
+    ):
+        return None
+    if head.source == '"$@"':
+        if rest or not slots or not _one_field(slots[0]):
+            return None
+        argv = slots[1:]
+    else:
+        if not all(w.literal for w in rest):
+            return None
+        argv = [*slots[:1], *rest]
+    if not slots or not argv or not argv[0].literal or not argv[0].text:
+        return None
+    if head.source == "$0" and not _ONE_WORD.fullmatch(argv[0].text):
+        return None
+    return argv
 
 
 def _stdin(inv):
@@ -366,6 +461,21 @@ class CommandBudget:
             raise GateFailure("command work budget exhausted")
 
 
+@dataclass(frozen=True)
+class Launch:
+    """What the input establishes about a shell it starts. Absent when the input is
+    untrusted or defines a function."""
+
+    # Assess a proven script, with the stdin policy when it came from fd 0.
+    assess_text: Callable[[str, dict | None], None]
+    # Walk a script under the shared walker allowance.
+    read_text: Callable[[str], ShellLayer]
+    # The input may change what the loader puts into the shell, or which file a bare name
+    # finds, in this shell and in every program that inherits its `PATH`.
+    loader_written: bool
+    path_changed: bool
+
+
 @dataclass
 class _Assessment:
     rows: dict
@@ -374,9 +484,15 @@ class _Assessment:
     system_dirs: frozenset[str]
     proposal: bool
     budget: CommandBudget
-    assess_text: Callable[[str, dict | None], None] | None
+    loader_variables: frozenset[str]
+    launch: Launch | None
     stdin_script: str | None
     nested: bool
+    path_changed: bool
+    # The published words are all bash passes. If not, no position in the argv is known, so
+    # nothing below follows a forwarding script or takes a bare `{} +` for the end of an action.
+    in_full: bool
+    forwarded: bool = False
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
@@ -429,16 +545,46 @@ class _Assessment:
         self.add("privileged", "unreadable command word", self.proposal)
         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
 
-    def command(self, words, stdin, elevated=False, *, reserved=False, launcher=False):
+    def established(self, name):
+        """Whether the input leaves a literal name on its reviewed program: a system path as
+        written, or a bare name whose lookup the input does not change (§7 checks the rest)."""
+        if "/" in name:
+            return system_command_path(name, self.system_dirs) == name
+        return not self.path_changed
+
+    def follows(self, word):
+        """Whether this is the proven name of a program that can run a forwarding script."""
+        if not word.literal or not self.established(word.text):
+            return False
+        row = self.lookup(word.text)
+        return row is not None and bool({"forwards", "clean_environment"} & row.attrs.keys())
+
+    def keeps_launch(self, row, opts):
+        """Whether the variables these options set in the child leave alone which program a
+        name finds, what the loader puts into it and what sudo shows."""
+        names = [v.text for o, v in opts if v and row.effects.get(o) == "child-variable"]
+        return not any_named(names, {"PATH"} | self.loader_variables | self.forbidden_names)
+
+    def command(
+        self, words, stdin, elevated=False, *, reserved=False, reviewed=False, direct=False
+    ):
+        """``reviewed``: this argv is known to start as written, so a shell in it may be
+        followed to the command it forwards. ``direct``: it also has the launcher's stdin."""
         if not words or not words[0].source:
             return
         word, *args = words
+        if self.forwarded and _literal(word) in DECLARATION_BUILTINS:
+            self.forwarded_declaration(args)
         if elevated and self.proposal and any(not arg.literal for arg in args):
             self.add("privileged", "unreadable elevated argv", True)
         if not word.literal and not _tilde(word):
             self.unknown(args, stdin)
             return
         rule = self.lookup(word.text)
+        if self.forwarded and self.path_changed and word.literal and "/" not in word.text:
+            # The shell looks this name up in the `PATH` it inherits.
+            elevates = elevated or rule is not None and rule.floor == "privileged"
+            self.add("destructive", OPAQUE, elevates and self.proposal)
         if rule is None:
             self.add("mutating", NOT_ALLOWLISTED)
             if (
@@ -451,7 +597,9 @@ class _Assessment:
         else:
             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
                 rule = rule.reserved
-            self.evaluate(rule, args, stdin, elevated, launcher=_literal(word) if launcher else None)
+            name = _literal(word)
+            launcher = name if reviewed and name and self.established(name) else None
+            self.evaluate(rule, args, stdin, elevated, launcher=launcher, direct=direct)
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
@@ -466,7 +614,16 @@ class _Assessment:
             self.add("privileged", "unreadable command word", self.proposal)
 
     def evaluate(
-        self, row, words, stdin, elevated, *, uncertain=False, dynamic=False, launcher=None
+        self,
+        row,
+        words,
+        stdin,
+        elevated,
+        *,
+        uncertain=False,
+        dynamic=False,
+        launcher=None,
+        direct=False,
     ):
         self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
@@ -477,12 +634,21 @@ class _Assessment:
                 self.add("mutating", NOT_ALLOWLISTED)
                 return
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
-        if self.nested and row.attrs.get("operand_role") == "stored-code":
+        if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
             self.add("destructive", OPAQUE)
         if row.attrs.get("feed") and stdin == "feed":
             self.add("privileged", "forbidden stdin feed", True)
         if row.mode == "find":
-            self.find_actions(row, words, stdin, elevated)
+            self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
+            return
+        if (
+            row.attrs.get("forwards")
+            and launcher is not None
+            and not elevated
+            and words
+            and _literal(words[0]) == "-c"
+            and self.forwarded_string(words[1:], stdin, direct)
+        ):
             return
         active = []
         values = []
@@ -572,18 +738,44 @@ class _Assessment:
                     and not elevated
                     and not unknown
                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
-                    and self.literal_command(args)
+                    and (
+                        direct
+                        and self.literal_command(args, stdin)
+                        or self.clean_forwarding(args, stdin, direct)
+                    )
                 ):
                     return
+                reviewed = False
                 if row.mode == "replace-argv":
                     if "stdin-file" not in active and "stdin-tty" not in active:
                         stdin = "unknown"
+                    # An expansion in an option value can add or end words. Beside a
+                    # replacement string, another option that takes a value can switch
+                    # replacement off and append the input instead.
+                    reviewed = (
+                        self.in_full
+                        and launcher is not None
+                        and not elevated
+                        and not unknown
+                        and all(v is None or _verbatim(v) is not None for _, v in opts)
+                        and self.keeps_launch(row, opts)
+                        and (
+                            "replace" not in active
+                            or bool(replacement)
+                            and all(
+                                row.options[o] == "flags" or row.effects.get(o) == "replace"
+                                for o, _ in opts
+                            )
+                        )
+                    )
+                    # xargs fills its arguments, never the command name: `-I sh sh -c …`.
+                    fixed = args[:1] if reviewed and self.follows(args[0]) else []
                     args = (
-                        _replaced(args, replacement)
+                        fixed + _replaced(args[len(fixed) :], replacement, _Filled)
                         if replacement
                         else [*args, Word("", False, "<input argument>")]
                     )
-                self.command(args, stdin, elevated)
+                self.command(args, stdin, elevated, reviewed=reviewed)
             elif "query" not in active:
                 self.default(
                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
@@ -624,13 +816,78 @@ class _Assessment:
         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
             self.add("destructive", "indeterminate removal operand")
 
-    def literal_command(self, words):
+    def forwarded_string(self, operands, stdin, direct, clean=False):
+        """``-c TEXT NAME ARG…`` in a reviewed shell, where TEXT only runs its arguments."""
+        if not operands or not operands[0].literal:
+            return False
+        argv = self.read_forwarding(operands[0].text, operands[1:])
+        if argv is None:
+            return False
+        if self.launch.loader_written:
+            # The shell itself may run unread code. Still assess what it is told to run.
+            self.code(operands, stdin, False)
+        self.run_forwarded(argv, stdin, direct, clean)
+        return True
+
+    def read_forwarding(self, text, slots):
+        # Only a text that can match is walked: other code keeps its verdict and allowance.
+        if not self.in_full or not text.lstrip(" \t").startswith(_FORWARDING_WORDS):
+            return None
+        self.budget.spend(1 + len(slots))
+        return _forwarded_argv(text, self.launch.read_text(text), slots)
+
+    def run_forwarded(self, argv, stdin, direct, clean):
+        """§2 and §4 for the established runtime argv, as for a command of its own.
+        ``clean``: the shell started with an empty environment, so with its own ``PATH``."""
+        reason = command_path_reason(argv[0].text, self.system_dirs)
+        if reason:
+            self.add("mutating", reason)
+        outer = self.forwarded, self.path_changed
+        self.forwarded, self.path_changed = True, self.path_changed and not clean
+        self.command(argv, stdin, reviewed=True, direct=direct)
+        self.forwarded, self.path_changed = outer
+
+    def forwarded_declaration(self, words):
+        """§5 for a declaration the shell layer saw only as data."""
+        for word in words:
+            key = _prefix(word).partition("=")[0].removesuffix("+")
+            if key in self.forbidden_names and "=" in _prefix(word):
+                self.add("mutating", f"assignment to {key} is rejected", True)
+            elif not word.literal and "=" not in _prefix(word):
+                self.add("mutating", "declaration with an operand the gate cannot name", True)
+
+    def clean_forwarding(self, words, stdin, direct):
+        """The clean launcher's Bash argv, ``-c`` form, when its text forwards a command."""
         row = self.lookup(words[0].text)
-        if row is None or self.assess_text is None:
+        prefix = row and row.attrs.get("literal_command")
+        if not prefix or list(map(_literal, words[: len(prefix)])) != prefix:
+            return False
+        if not self.forwarded_string(words[len(prefix) :], stdin, direct, clean=True):
+            return False
+        self.add(row.floor, row.reason)
+        return True
+
+    def literal_command(self, words, stdin):
+        row = self.lookup(words[0].text)
+        if row is None:
             return False
         if self.stdin_script is not None:
             spec = row.attrs.get("literal_stdin")
-            if not spec or list(map(_literal, words)) != spec["argv"]:
+            argv = list(map(_literal, words))
+            if spec and argv == [*spec["argv"], *spec["positional"], spec["leaf"]]:
+                # The feed holds the script, so only the reviewed leaf may share it. In this
+                # form $0 is Bash itself; the slots start at the first operand.
+                name = Word("", True, "")
+                text = self.stdin_script.removesuffix("\n")
+                forwarded = self.read_forwarding(text, [name, words[-1]])
+                if forwarded is None:
+                    return False
+                if self.launch.loader_written:
+                    self.add("destructive", OPAQUE)
+                self.add(row.floor, row.reason)
+                self.run_forwarded(forwarded, stdin, False, True)
+                return True
+            if not spec or argv != spec["argv"]:
                 return False
             text = self.stdin_script
         else:
@@ -646,10 +903,12 @@ class _Assessment:
             text = words[-1].text
         self.budget.spend(len(words))
         self.add(row.floor, row.reason)
-        self.assess_text(text, spec)
+        self.launch.assess_text(text, spec)
         return True
 
-    def find_actions(self, row, args, stdin, elevated):
+    def find_actions(self, row, args, stdin, elevated, reviewed=False):
+        # An expansion can add or end an action, so beside one no argv is known.
+        reviewed = reviewed and all(_verbatim(w) is not None for w in args)
         i = 0
         while i < len(args):
             name = _literal(args[i])
@@ -667,12 +926,20 @@ class _Assessment:
                         token == "+"
                         and name in row.attrs["plus_actions"]
                         and i > start
-                        and _literal(args[i - 1]) == "{}"
+                        and (_verbatim if self.in_full else _literal)(args[i - 1]) == "{}"
                     ):
                         break
                     i += 1
                 self.add("destructive", "find executes a command")
-                self.command(_replaced(args[start:i], "{}"), stdin, elevated)
+                # The terminator is never part of the argv. `;` fills each `{}` with one file
+                # name; `+` passes a number of them that is not known.
+                end = _literal(args[i]) if i < len(args) else None
+                self.command(
+                    _replaced(args[start:i], "{}", _Filled if end == ";" else Word),
+                    stdin,
+                    elevated,
+                    reviewed=reviewed and end is not None,
+                )
             elif name in row.options:
                 i += {"required": 1, "two": 2}.get(row.options[name], 0)
             i += 1
@@ -767,8 +1034,9 @@ def classify(
     proposal: bool,
     *,
     budget: CommandBudget,
-    assess_text: Callable[[str, dict | None], None] | None = None,
+    launch: Launch | None = None,
     nested: bool = False,
+    in_full: bool = False,
 ) -> Verdict:
     script = _literal_stdin(invocation)
     state = _Assessment(
@@ -778,16 +1046,23 @@ def classify(
         policy.system_dirs,
         proposal,
         budget,
-        assess_text,
+        policy.loader_variables,
+        launch,
         script,
         nested,
+        launch is not None and launch.path_changed,
+        in_full,
     )
     stdin = _stdin(invocation)
-    launcher = (
-        assess_text is not None
-        and (script is not None or (stdin == "terminal" and not invocation.redirects))
-        and not invocation.assignments
-        and not invocation.in_function
+    reviewed = launch is not None and not invocation.assignments and not invocation.in_function
+    direct = reviewed and (
+        script is not None or (stdin == "terminal" and not invocation.redirects)
     )
-    state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
+    state.command(
+        invocation.words,
+        stdin,
+        reserved=invocation.time_reserved,
+        reviewed=reviewed,
+        direct=direct,
+    )
     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
