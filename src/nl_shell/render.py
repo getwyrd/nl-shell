@@ -37,6 +37,7 @@ This is not confusable or mixed-script detection: look-alike letters pass.
 ``\\UHHHHHHHH``, in lowercase hex; everything else is unchanged, LF and TAB included.
 With ``backslash=True`` (``:context``) a backslash is written as ``\\\\`` too, so a real
 ESC (``\\x1b``) and the typed text ``\\x1b`` (``\\\\x1b``) print differently.
+With ``one_line=True`` (a name quoted inside a one-line message) LF and TAB are escaped too.
 """
 
 from __future__ import annotations
@@ -168,21 +169,21 @@ def escape_char(char: str, *, braces: bool = False) -> str:
     return f"\\U{code:08x}"
 
 
-def escape(text: str, *, backslash: bool = False) -> str:
+def escape(text: str, *, backslash: bool = False, one_line: bool = False) -> str:
     """``text`` with every hidden character, every combining mark past ``MAX_MARKS`` in a
-    row, and (if asked) every backslash escaped."""
-    return "".join(_escape_pieces(text, backslash=backslash))
+    row, and (if asked) every backslash, or every LF and TAB, escaped."""
+    return "".join(_escape_pieces(text, backslash=backslash, one_line=one_line))
 
 
 def _escape_pieces(
-    text: str, *, backslash: bool, ascii_only: bool = False
+    text: str, *, backslash: bool, ascii_only: bool = False, one_line: bool = False
 ) -> Iterator[str]:
     for char, run in _mark_runs(text):
         if backslash and char == "\\":
             yield "\\\\"
         elif ascii_only and not " " <= char <= "~":
             yield escape_char(char, braces=True)
-        elif is_hidden(char) or run > MAX_MARKS:
+        elif is_hidden(char) or run > MAX_MARKS or (one_line and char in "\n\t"):
             yield escape_char(char, braces=ascii_only)
         else:
             yield char
