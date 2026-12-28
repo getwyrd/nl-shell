@@ -67,9 +67,17 @@ Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix 
 a redirection or a non-literal command word makes it at least mutating. Before anything
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
-make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, pipes
-into sudo, redirections to fd 3). The model's label can raise a class, never lower it.
-Unparseable means at least mutating.
+make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
+here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
+class, never lower it. Unparseable means at least mutating.
+
+A script that a shell reads from a here-string or here-document is also the stdin of the commands in
+it. Where the gate reads such a script, it rejects a `sudo` in it unless it can prove that `sudo` gets
+another stdin. A redirect on the command itself proves that (`sudo ls </dev/null`), and so does a
+wrapper like `xargs` or `find -ok`, whose row in `commands.toml` says so. In a script of the clean
+launcher below, a name that is only data, as in `which sudo`, is not rejected either. These proofs
+end where a name may find another program, for example behind `systemd-run`. In doubt the gate
+rejects, also for some harmless commands such as `sudo ls &`.
 
 Code the gate cannot read makes a command at least destructive. The gate reads the script
 given to a reviewed clean Bash launcher (`/usr/bin/env -i … /usr/bin/bash …`) instead, but

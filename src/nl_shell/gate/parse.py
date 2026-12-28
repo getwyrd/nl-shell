@@ -159,6 +159,46 @@ def _may_be_descriptor(path: str) -> bool:
     return len(parts) == 1 or parts[-2] == "fd"
 
 
+def _names_a_file(target: Word | None) -> bool:
+    """Whether a literal input target names something other than the stdin of the shell. The
+    system trees hold names for it: ``/dev/stdin``, ``/dev/fd/0``, and after ``2<&0`` also
+    ``/dev/stderr``. A relative target can be one of them too (``stderr`` with the cwd at
+    ``/dev``, ``dev/stdin``, ``fd/2``)."""
+    if target is None or not target.literal or not target.text:
+        return False
+    path, dotdot = _normal_path(target.text)
+    if dotdot:
+        return False
+    if not target.text.startswith("/"):
+        *folders, name = path.split("/")
+        folder = "fd" if name in _LOW_FD else "dev"
+        names = (*_LOW_FD, "stdin", "stdout", "stderr")
+        return name not in names or bool(folders) and folders[-1] != folder
+    return path == "/dev/null" or not any(
+        path == tree or path.startswith(tree + "/") for tree in _SYSTEM_TREES
+    )
+
+
+def may_keep_stdin(invocation: Invocation) -> bool:
+    """Whether a command may read the stdin its shell started with. False only when its own
+    redirects, read in order, leave descriptor 0 closed or on a literal file path. ``<&0`` keeps
+    what was there before it, and any other copy proves nothing."""
+    kept = True
+    for redirect in invocation.redirects:
+        operator, target = redirect.operator, redirect.target
+        if (redirect.descriptor or ("0" if operator.startswith("<") else "1")) != "0":
+            continue
+        if operator in _CLOSE_OPERATORS:
+            kept = target is not None
+        elif operator in ("<&", ">&"):
+            source = target.text if target is not None and target.literal else ""
+            if source != "0":
+                kept = source != "-"
+        else:
+            kept = redirect.kind != "file_redirect" or not _names_a_file(target)
+    return kept
+
+
 @dataclass(frozen=True)
 class JudgedRedirect:
     """One bashwalker ``Redirect`` with the gate's Rule 4 verdict. Every fact of the
@@ -359,6 +399,18 @@ def _one_redirect(redirect: JudgedRedirect) -> str | None:
     if redirect.operator in (">&", "<&") and target.startswith("-"):
         return written if target == "-" else None  # `<& -x` is a close and the argument `x`
     return written if _one_word(make_word(target)) else None
+
+
+# What the grammar skips between two words although bash does not: an escaped blank, which is an
+# argument, and any blank that is part of a word to bash.
+_SKIPPED = re.compile(r"\\\s|[^\S \t\n]")
+
+
+def shows_every_argument(source: str, invocation: Invocation) -> bool:
+    """Whether the published words of a command leave out no argument that bash passes, wherever
+    the command stands in ``source``: the grammar skipped nothing there, and no redirect holds
+    one. An argument taken into a word leaves that word not literal."""
+    return not _SKIPPED.search(source) and all(map(_one_redirect, invocation.redirects))
 
 
 def _own_words(invocation: Invocation) -> tuple[str, ...] | None:

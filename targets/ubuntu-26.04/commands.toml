@@ -31,6 +31,19 @@ system_dirs = [
     "/usr/sbin",
 ]
 
+# The feed that holds a script is also the stdin of the commands in it (policy-gate/v1 §4.1,
+# "Inherited feeds"). These facts prove that a program named after such a command does not get
+# it. They hold only for the names below: any other command counts as passing its stdin on.
+[inherited_feed]
+# The name is only data to these commands.
+data = ["[", "apt", "apt-get", "echo", "grep", "ls", "printf", "test", "type", "which"]
+# The same, when every word is literal and none starts with `-` (`man -P sudo` runs its operand).
+data_without_options = ["man"]
+# The same, when every word is literal and none starts with `--` (`dpkg --pre-invoke su` runs `su`).
+data_without_long_options = ["dpkg"]
+# These have no row, but start their first operand. A wrapper that directly follows is started.
+starts_next_word = ["setsid"]
+
 [[command]]
 names = ["sudo"]
 mode = "argv"
@@ -181,6 +194,9 @@ terminal = "shell"
 effects = { "-h" = "query", "--help" = "query", "--version" = "query", "--setenv" = "assignment" }
 floor = "privileged"
 reason = "requests elevation"
+# A service manager starts its command, with an environment, a root and settings of its own
+# (--property, --machine). So a name there may find or load another program.
+names_unproven = true
 
 [[command]]
 names = ["systemd-run"]
@@ -192,6 +208,11 @@ terminal = "floor"
 effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-S" = "shell", "--shell" = "shell", "-E" = "assignment", "--setenv" = "assignment" }
 floor = "privileged"
 reason = "requests elevation"
+# Its command gets /dev/null, unless one of these connects the caller's stdin (--shell is short
+# for --pty and more) or names another one. A trailing * matches any suffix.
+replaces_stdin = true
+passes_stdin = ["--pipe", "--property StandardInput*", "--pty", "--pty-late", "--scope", "--shell", "-P", "-S", "-T", "-p StandardInput*", "-t"]
+names_unproven = true  # as for run0
 
 [[command]]
 names = ["nice"]
@@ -238,7 +259,7 @@ required = ["--argv0", "--chdir", "--file", "--split-string", "--unset", "-C", "
 optional = ["--block-signal", "--default-signal", "--ignore-signal"]
 no_command = "floor"
 terminal = "floor"
-effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
+effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-f" = "environment-file", "--file" = "environment-file", "-u" = "names", "--unset" = "names" }
 assignments = true
 grammar = "env split-string"
 # uutils 0.10.0 splits. Beside a split string these options are not proven: --file sets
@@ -257,6 +278,8 @@ optional = ["--eof", "--replace", "-e", "-i", "-l"]
 no_command = "floor"
 terminal = "floor"
 effects = { "--help" = "query", "--version" = "query", "-a" = "stdin-file", "--arg-file" = "stdin-file", "-o" = "stdin-tty", "--open-tty" = "stdin-tty", "--process-slot-var" = "child-variable", "-i" = "replace", "-I" = "replace", "--replace" = "replace" }
+# Its command gets /dev/null, unless the last --arg-file names a file other than `-`.
+replaces_stdin = true
 
 [[command]]
 names = ["find"]
@@ -267,6 +290,8 @@ two = ["-fprintf"]
 actions = ["-delete"]
 exec_actions = ["-exec", "-execdir", "-ok", "-okdir"]
 plus_actions = ["-exec", "-execdir"]
+# The command of these actions gets /dev/null.
+null_stdin_actions = ["-ok", "-okdir"]
 
 [[command]]
 names = ["git"]
@@ -361,6 +386,7 @@ reason = "requests elevation"
 no_command = "shell"
 terminal = "shell"
 skip = 1
+names_unproven = true  # another session, or another machine
 
 [[command]]
 names = ["rm"]
@@ -537,6 +563,8 @@ optional = ["--install"]
 no_command = "floor"
 terminal = "floor"
 effects = { "--help" = "query", "--list" = "query", "--list-full" = "query" }
+# It runs its own applet of that name, which no row describes: its xargs passes stdin on.
+names_unproven = true
 
 [[command]]
 names = ["awk", "gawk", "mawk", "nawk"]
@@ -840,6 +868,7 @@ terminal = "floor"
 floor = "privileged"
 reason = "requests elevation"
 skip = 1
+names_unproven = true  # the root of a snap
 
 [[command]]
 names = ["gst-ptp-helper"]

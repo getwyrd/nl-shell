@@ -7,14 +7,16 @@ import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from functools import lru_cache
+from glob import escape
 from itertools import pairwise
 from typing import NamedTuple
 
 from bashwalker.core import DECLARATION_BUILTINS
 
 from nl_shell import targets
-from nl_shell.gate import uutils_env
+from nl_shell.gate import braces, uutils_env
 from nl_shell.gate.parse import (
     RANK,
     GateFailure,
@@ -23,11 +25,14 @@ from nl_shell.gate.parse import (
     Word,
     any_named,
     lex_word,
+    make_word,
+    may_keep_stdin,
     text_end,
 )
 
 NOT_ALLOWLISTED = "not allowlisted"
 OPAQUE = "runs code the gate cannot read"
+FEED = "forbidden stdin feed"
 MODES = {
     "operands",
     "argv",
@@ -63,6 +68,7 @@ EFFECTS = {
     "target-all",
     "assignment",
     "child-variable",
+    "environment-file",
     "names",
 } | CODE_EFFECTS
 # Reviewed split-string implementations a target row can select.
@@ -89,12 +95,22 @@ class Rule:
     attrs: dict
 
 
+class FeedFacts(NamedTuple):
+    """The target's commands that do not hand the feed of their shell to what they name."""
+
+    data: frozenset[str]
+    data_without_options: frozenset[str]
+    data_without_long_options: frozenset[str]
+    starts_next_word: frozenset[str]
+
+
 class Policy(NamedTuple):
     rows: dict[str, Rule]
     dynamic: Rule
     forbidden_names: frozenset[str]
     system_dirs: frozenset[str]
     loader_variables: frozenset[str]
+    feed_facts: FeedFacts
 
 
 def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
@@ -152,6 +168,10 @@ def _rule(data, system_dirs, parent_options=None):
         "actions",
         "exec_actions",
         "plus_actions",
+        "null_stdin_actions",
+        "replaces_stdin",
+        "passes_stdin",
+        "names_unproven",
         "postfix",
     }
     if data.keys() - fields - set(ARITIES):
@@ -216,6 +236,16 @@ def _rule(data, system_dirs, parent_options=None):
             or not set(_strings(data.get("split_unproven", []))) <= options.keys()
         ):
             raise ValueError("invalid split-string policy")
+    for key in ("replaces_stdin", "names_unproven"):
+        if key in data and (data[key] is not True or mode not in {"argv", "replace-argv"}):
+            raise ValueError(f"invalid {key}")
+    if "passes_stdin" in data and (
+        "replaces_stdin" not in data
+        or not {p.partition(" ")[0] for p in _strings(data["passes_stdin"])} <= options.keys()
+    ):
+        raise ValueError("invalid stdin options")
+    if "null_stdin_actions" in data and mode != "find":
+        raise ValueError("stdin actions need a find grammar")
     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
         _strings(data.get(key, []))
     if "literal_stdin" in data:
@@ -242,6 +272,8 @@ def _rule(data, system_dirs, parent_options=None):
                 raise ValueError("undeclared find action")
         if not set(data["plus_actions"]) <= set(data["exec_actions"]):
             raise ValueError("invalid find command terminator")
+        if not set(_strings(data.get("null_stdin_actions", []))) <= set(data["exec_actions"]):
+            raise ValueError("undeclared find stdin action")
     if mode == "refspec" and not _strings(data["postfix"]):
         raise ValueError("missing refspec grammar")
     if "signal" in effects.values() and not _strings(data["when"]):
@@ -266,7 +298,15 @@ def _rule(data, system_dirs, parent_options=None):
 @lru_cache(maxsize=8)
 def _decode(contents):
     doc = tomllib.loads(contents.decode())
-    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs", "loader_variables"}
+    fields = {
+        "version",
+        "command",
+        "dynamic",
+        "forbidden_names",
+        "system_dirs",
+        "loader_variables",
+        "inherited_feed",
+    }
     if set(doc) != fields or doc["version"] != 1:
         raise ValueError("invalid command-policy schema")
     directories = frozenset(_strings(doc["system_dirs"]))
@@ -291,8 +331,18 @@ def _decode(contents):
     dynamic = rows[doc["dynamic"]]
     if not dynamic.attrs.get("feed") or dynamic.floor != "privileged":
         raise ValueError("missing dynamic elevation semantics")
+    if set(doc["inherited_feed"]) != set(FeedFacts._fields):
+        raise ValueError("invalid inherited feed facts")
+    facts = FeedFacts(**{k: frozenset(_strings(v)) for k, v in doc["inherited_feed"].items()})
+    if rows.keys() & facts.starts_next_word:
+        raise ValueError("a row already says how this command starts another")
     return Policy(
-        rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories, loader_variables
+        rows,
+        dynamic,
+        frozenset(_strings(doc["forbidden_names"])),
+        directories,
+        loader_variables,
+        facts,
     )
 
 
@@ -326,6 +376,35 @@ def _unchanged(word):
     does not expand (`{}`, `-I{}`): an expansion needs a `,` or `..` in them."""
     _, causes = lex_word(word.source)
     return not causes or causes == {"brace"} and not re.search(r",|\.\.", word.source)
+
+
+def _fixed(word):
+    """Whether bash passes this word on as the one argument it shows."""
+    return word.literal or _unchanged(word)
+
+
+class _Listed(Word):
+    """A word that bash makes of a brace list, and then goes on to expand."""
+
+
+def _listed(source, filled):
+    """``filled``: `find` or `xargs` puts text of its own into this word."""
+    word = Word("", False, source) if filled else make_word(source)
+    return word if word.literal else _Listed(word.text, False, source, word.parts)
+
+
+def _text_known(word):
+    return word.literal or bool(word.parts) and all(
+        p.literal or p.quoting == "ansi-c" for p in word.parts
+    )
+
+
+def _may_be(word, names):
+    """Whether bash can make one of ``names`` of this word, when an expansion can give any text."""
+    if _text_known(word):
+        return word.text in names
+    shape = "".join(escape(p.text) if p.literal else "*" for p in word.parts or ())
+    return any(fnmatchcase(name, shape or "*") for name in names)
 
 
 def _prefix(word):
@@ -375,6 +454,25 @@ _ENDS_IN_SCALAR = re.compile(rf'[ \t]("?){_ORDINARY_SCALAR}\1[ \t]*\Z')
 # Rows whose operands are themselves code: decision B′ adds nothing from them.
 _CODE_MODES = {"text", "interpreter", "shell", "stored"}
 _FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
+# One expansion in the text of a word, or the plain form of it. More complicated ones do not match.
+_PARAMETER = rf"\$(?:{_NAME}|[0-9*@#?$!-])"
+_EXPANSION = re.compile(rf"{_PARAMETER}|\$(?:\{{[^{{}}]*\}}|\([^()]*\))|`[^`]*`")
+
+
+@lru_cache(maxsize=8)
+def _beside_expansion(names):
+    """Finds one of ``names`` that fills all of a word between its ends and its expansions."""
+    before = rf"(?:\A|[\s`)}}\]]|{_PARAMETER})"
+    return re.compile(rf"{before}({'|'.join(map(re.escape, names))})(?=\Z|[\s`$)}}])")
+
+
+def _shown_beside(word, names):
+    """Where ``word`` shows one of ``names`` in or beside an expansion. Bash can split the word
+    there (`-true$z-exec`), so that the name is a word of its own. The parts of the word do not
+    show this: the walker makes one part of `$z-exec$w`."""
+    if _text_known(word) or not re.search("[$`]", word.text):
+        return []
+    return [m.span(1) for m in _beside_expansion(tuple(names)).finditer(word.text)]
 
 
 def _literal_prefix(word):
@@ -438,6 +536,28 @@ def _forwarded_argv(text, layer, slots):
     if head.source == "$0" and not _ONE_WORD.fullmatch(argv[0].text):
         return None
     return argv
+
+
+class _Input(NamedTuple):
+    """The stdin of a program the gate assesses. ``kind`` is what the walk of its own text shows:
+    ``terminal``, ``unknown``, or ``feed`` for a pipe or here-feed of its own. The rest says
+    whether it may be the feed its shell started with (§4.1, inherited feeds). Only §5 asks for
+    that, so learning about this feed takes no other finding away."""
+
+    kind: str
+    # Nothing so far proves that it is not that feed.
+    inherited: bool = False
+    # What can still prove it for a program named further on: the row of a wrapper that gives
+    # its command another stdin, or a command to which such a name is only data. Both trust a
+    # program by its name, so they end where a name may be data or find another program.
+    by_wrapper: bool = False
+    by_data_name: bool = False
+
+    def replaced(self):
+        return self._replace(inherited=False)
+
+    def unproven(self):
+        return self._replace(by_wrapper=False, by_data_name=False)
 
 
 def _stdin(inv):
@@ -508,11 +628,46 @@ def preserves_script_stdin(source, layer, spec):
 @dataclass
 class CommandBudget:
     remaining: int = 32768
+    # What the brace lists read so far make, so that each is read and paid for once. None for a
+    # word without a list, False for a list that is not followed.
+    lists: dict[tuple[str, bool], tuple[Word, ...] | None | bool] = field(default_factory=dict)
 
     def spend(self, count):
         self.remaining -= count
         if self.remaining < 0:
             raise GateFailure("command work budget exhausted")
+
+    def list_words(self, word):
+        """The words bash makes of ``word`` by brace expansion, or None when it holds no list."""
+        if word.literal or isinstance(word, _Listed):
+            return None
+        filled = word.parts is None
+        key = word.source, filled
+        if key not in self.lists:
+            try:
+                made = braces.expand(word.source, self.spend)
+                self.lists[key] = made and tuple(_listed(source, filled) for source in made)
+            except braces.Unfollowed:
+                self.lists[key] = False
+        if self.lists[key] is False:
+            raise braces.Unfollowed
+        return self.lists[key]
+
+    def with_list_words(self, words):
+        """``words`` as bash passes them on after brace expansion. A list that is not followed, or
+        with which there would be too many words, stays one word."""
+        made, left = [], braces.MAX_WORDS
+        for word in words:
+            try:
+                new = self.list_words(word)
+            except braces.Unfollowed:
+                new = None
+            if new is None or len(new) > left:
+                made.append(word)
+            else:
+                made += new
+                left -= len(new)
+        return made
 
 
 @dataclass(frozen=True)
@@ -520,8 +675,9 @@ class Launch:
     """What the input establishes about a shell it starts. Absent when the input is
     untrusted or defines a function."""
 
-    # Assess a proven script, with the stdin policy when it came from fd 0.
-    assess_text: Callable[[str, dict | None], None]
+    # Assess a proven script, with the stdin policy when it came from fd 0, and whether the
+    # shell that runs it may have a feed as its stdin.
+    assess_text: Callable[[str, dict | None, bool], None]
     # Walk a script under the shared walker allowance.
     read_text: Callable[[str], ShellLayer]
     # The input may change what the loader puts into the shell, or which file a bare name
@@ -546,6 +702,7 @@ class _Assessment:
     proposal: bool
     budget: CommandBudget
     loader_variables: frozenset[str]
+    feed_facts: FeedFacts
     launch: Launch | None
     stdin_script: str | None
     nested: bool
@@ -553,6 +710,10 @@ class _Assessment:
     # The published words are all bash passes. If not, no position in the argv is known, so
     # nothing below follows a forwarding script or takes a bare `{} +` for the end of an action.
     in_full: bool
+    # The published words leave out no argument, wherever the command stands.
+    shown: bool = True
+    # Take a `{} +` for the end of a find action, however it is spelled and wherever it stands.
+    plus_ends: bool = False
     forwarded: bool = False
     # The argv comes from a split string, which holds only while its command words are proven.
     decoded: bool = False
@@ -582,20 +743,25 @@ class _Assessment:
     def lookup(self, name):
         return _lookup(self.rows, name)
 
+    def named(self, word):
+        """The row of the system command a whole word names, if it does."""
+        if not _text_known(word):
+            return None
+        name = word.text
+        if "/" in name:
+            name = system_command_path(name, self.system_dirs)
+        return name and self.lookup(name)
+
     def conservative(self, words, stdin, elevated):
-        """Only whole, identifiable system names can contribute an independent raise."""
+        """Only whole, identifiable system names can contribute an independent raise. Such a name
+        may be data, so it proves nothing about the stdin of what follows."""
         self.budget.spend(len(words))
-        for i, word in enumerate(words):
-            if not word.literal and not (
-                word.parts and all(p.literal or p.quoting == "ansi-c" for p in word.parts)
-            ):
-                continue
-            name = word.text
-            if "/" in name:
-                name = system_command_path(name, self.system_dirs)
-                if name is None:
-                    continue
-            row = self.lookup(name)
+        stdin = stdin.unproven()
+        rows = list(map(self.named, words))
+        if stdin.inherited and any(row and row.attrs.get("feed") for row in rows):
+            # Whatever the words before it are, this one may be the command that starts.
+            self.add("privileged", FEED, True)
+        for i, row in enumerate(rows):
             if not row:
                 continue
             if (
@@ -633,6 +799,97 @@ class _Assessment:
         row = self.lookup(word.text)
         return row is not None and bool({"forwards", "clean_environment"} & row.attrs.keys())
 
+    def feed_only(self, assess, plus_ends=False):
+        """Add only the §5 refusal that ``assess`` finds for the feed of the shell."""
+        if FEED in self.reasons:
+            return
+        trial = replace(
+            self,
+            cls="mutating",
+            reasons=[],
+            rejected=False,
+            partial=False,
+            settled_only=False,
+            not_markers=set(),
+            plus_ends=self.plus_ends or plus_ends,
+        )
+        assess(trial)
+        if FEED in trial.reasons:
+            self.settle("privileged", FEED, True)
+
+    def read_lists(self, words, own, read, shows=None):
+        """Bash makes the words of a brace list before it starts a program, so a list can hide an
+        action or a command from a reading that takes it for one word. When a list in the first
+        ``own`` words ``shows`` one, the feed is also judged by ``read``, a reading of the words
+        bash makes of all ``words``. Until then the later lists are not read."""
+        if FEED in self.reasons:
+            return
+        try:
+            listed = [new for word in words[:own] for new in self.budget.list_words(word) or ()]
+            if len(listed) > braces.MAX_WORDS:
+                raise braces.Unfollowed
+        except braces.Unfollowed:
+            self.settle("privileged", FEED, True)
+            return
+        self.budget.spend(len(listed))
+        if any(map(shows or self.may_start, listed)):
+            made = self.budget.with_list_words(words)
+            self.feed_only(lambda trial: read(trial, made))
+
+    def may_start(self, word):
+        """Whether this word names a command of the target, or one that the gate cannot read."""
+        return not word.literal or self.named(word) is not None
+
+    def input_after(self, word, args, stdin):
+        """The stdin of the programs that the arguments of this command name."""
+        if not stdin.inherited:
+            return stdin
+        if not word.literal or not self.established(word.text):
+            return stdin.unproven()
+        name = posixpath.basename(word.text)
+        facts = self.feed_facts
+        # Some of these commands run what an option names. For them the words must show that
+        # there is no such option.
+        option = "-" if name in facts.data_without_options else "--"
+        if stdin.by_data_name and (
+            name in facts.data
+            or name in facts.data_without_options | facts.data_without_long_options
+            and self.shown
+            and all(w.literal and not w.text.startswith(option) for w in args)
+        ):
+            return stdin.replaced()
+        if stdin.by_wrapper and name in facts.starts_next_word and args and args[0].literal:
+            row = self.lookup(args[0].text)
+            if row and {"replaces_stdin", "null_stdin_actions"} & row.attrs.keys():
+                # The row of that wrapper decides. All other findings are those of an
+                # unclassified command.
+                given = stdin._replace(by_data_name=False)
+                self.feed_only(lambda trial: trial.command(args, given))
+                return stdin.replaced()
+        return stdin
+
+    def input_of_command(self, row, opts, assigned, stdin):
+        """The stdin that a wrapper gives its command, when its words are known up to that."""
+        if not stdin.inherited:
+            return stdin
+        effects = [(row.effects.get(o), v) for o, v in opts]
+        if stdin.by_wrapper and row.attrs.get("replaces_stdin"):
+            files = [v.text for effect, v in effects if effect == "stdin-file"]
+            given = [f"{o} {v.text}" if v else o for o, v in opts]
+            passes = any_named(given, frozenset(row.attrs.get("passes_stdin", [])))
+            if not passes and files[-1:] in ([], ["-"]):
+                return stdin.replaced()
+        names = assigned + [v.text for effect, v in effects if effect == "child-variable"]
+        if (
+            row.attrs.get("names_unproven")
+            or any(effect == "environment-file" for effect, _ in effects)
+            or any_named(names, {"PATH"} | self.loader_variables)
+        ):
+            return stdin.unproven()
+        if row.attrs.get("assignments") and (opts or assigned):
+            return stdin._replace(by_data_name=False)
+        return stdin
+
     def keeps_launch(self, row, opts):
         """Whether the variables these options set in the child leave alone which program a
         name finds, what the loader puts into it and what sudo shows."""
@@ -664,6 +921,7 @@ class _Assessment:
             self.unknown(args, stdin)
             return
         rule = self.lookup(word.text)
+        stdin = self.input_after(word, args, stdin)
         if self.forwarded and self.path_changed and word.literal and "/" not in word.text:
             # The shell looks this name up in the `PATH` it inherits.
             elevates = elevated or rule is not None and rule.floor == "privileged"
@@ -677,6 +935,12 @@ class _Assessment:
             ):
                 self.add("privileged", "undeclared elevated option", True)
             self.conservative(args, stdin, elevated)
+            if stdin.inherited:
+                self.read_lists(
+                    args,
+                    len(args),
+                    lambda trial, made: trial.command([word, *made], stdin, elevated),
+                )
         else:
             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
                 rule = rule.reserved
@@ -715,9 +979,10 @@ class _Assessment:
             if sep and key in self.forbidden_names:
                 self.settle("mutating", f"assignment to {key} is rejected", True)
 
-    def complete_text(self, text, stdin, read_text):
+    def complete_text(self, text, stdin, read_text, names_kept):
         """The gate has every byte of the text: one simple command, literal up to a trailing
-        scalar. Its argv is assessed as the direct command is."""
+        scalar. Its argv is assessed as the direct command is. ``names_kept``: a bare name in
+        it finds the program the target reviewed, as far as the input shows."""
         layer = read_text(text)
         if (
             layer.untrusted
@@ -736,12 +1001,18 @@ class _Assessment:
             return
         if not _SCALAR_WORD.fullmatch(last.source):
             return
+        reserved = layer.invocations[0].time_reserved
+        if stdin == "feed":
+            # §5 needs only the stdin a command starts with. So it covers the whole argv, also
+            # where code or an end-of-options marker holds the other findings back. The shell
+            # may have inherited a function, so no name is taken for data.
+            fed = _Input("unknown", True, by_wrapper=names_kept)
+            self.feed_only(lambda trial: trial.command(words, fed, reserved=reserved))
         head = self.lookup(fixed[0].text)
         if head is not None and head.mode in _CODE_MODES:
             return
-        # The text's stdin is the terminal or not known: an outer feed is not carried in.
-        stdin = stdin if stdin == "terminal" else "unknown"
-        reserved = layer.invocations[0].time_reserved
+        # To every other rule the text's stdin is the terminal or not known.
+        stdin = _Input(stdin if stdin == "terminal" else "unknown")
         dashes = [
             i
             for i, (word, after) in enumerate(pairwise(fixed))
@@ -775,7 +1046,7 @@ class _Assessment:
             return
         # What the prefix leaves open does not undo an option it completed before that.
         options = [Word(t, True, t) for t in prefix[1:]]
-        opts, _, _ = self.scan(row, options, "unknown", False, completed=True)
+        opts, _, _ = self.scan(row, options, _Input("unknown"), False, completed=True)
         for opt, value in opts:
             self.option_raise(row.effects.get(opt), value)
 
@@ -821,8 +1092,8 @@ class _Assessment:
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
             self.add("destructive", OPAQUE)
-        if row.attrs.get("feed") and stdin == "feed":
-            self.add("privileged", "forbidden stdin feed", True)
+        if row.attrs.get("feed") and (stdin.kind == "feed" or stdin.inherited):
+            self.add("privileged", FEED, True)
         if row.mode == "find":
             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
             return
@@ -849,7 +1120,7 @@ class _Assessment:
                     values.append(value)
                 self.code(([value] if value else []) + args, stdin, elevated)
             elif effect == "stdin-tty":
-                stdin = "terminal"
+                stdin = stdin._replace(kind="terminal")
             elif effect == "replace":
                 replacement = value.text if value and value.literal else "{}"
             elif (
@@ -896,10 +1167,35 @@ class _Assessment:
         # the command word one can move or replace the command, also as an option value. A
         # command word that looks like an option or an assignment may still be read as one.
         command = len(words) - len(args) + row.attrs.get("skip", 0)
-        proven = all(w.literal for w in words[: command + 1]) and not any(
+        up_to_command = words[: command + 1]
+        proven = all(w.literal for w in up_to_command) and not any(
             w.text.startswith("-") or row.attrs.get("assignments") and "=" in w.text
             for w in words[command : command + 1]
         )
+        if stdin.inherited:
+            # The command of a wrapper is judged on its own, with the lists in its own words.
+            wraps = row.mode in {"argv", "replace-argv"}
+            self.read_lists(
+                words,
+                len(up_to_command) if wraps else len(words),
+                lambda trial, made: trial.evaluate(
+                    row,
+                    made,
+                    stdin,
+                    elevated,
+                    launcher=launcher,
+                    splits=splits,
+                    expanded=expanded,
+                ),
+            )
+        if (
+            stdin.inherited
+            and row.mode in {"argv", "replace-argv"} | _CODE_MODES
+            and (unknown or not self.shown or not all(map(_fixed, up_to_command)))
+        ):
+            # Another word may be the command, also one read as an option's value.
+            self.feed_only(lambda trial: trial.conservative(words, stdin, elevated))
+            stdin = stdin.unproven()
         if self.decoded and row.mode in {"argv", "replace-argv"} and not proven:
             self.add("destructive", OPAQUE)
         if expanded and any(o in row.attrs.get("split_unproven", []) for o, _ in opts):
@@ -936,7 +1232,7 @@ class _Assessment:
                 reviewed = False
                 if row.mode == "replace-argv":
                     if "stdin-file" not in active and "stdin-tty" not in active:
-                        stdin = "unknown"
+                        stdin = stdin._replace(kind="unknown")
                     # An expansion in an option value can add or end words. Beside a
                     # replacement string, another option that takes a value can switch
                     # replacement off and append the input instead.
@@ -976,10 +1272,11 @@ class _Assessment:
                     and not unknown
                     and not any_named(assigned, {"PATH"} | self.loader_variables)
                 )
+                stdin = self.input_of_command(row, opts, assigned, stdin)
                 self.command(args, stdin, elevated, reviewed=reviewed, splits=splits)
             elif "query" not in active:
                 self.default(
-                    row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
+                    row.attrs["terminal" if stdin.kind == "terminal" else "no_command"], elevated
                 )
         elif row.mode == "subcommands":
             if args:
@@ -993,7 +1290,7 @@ class _Assessment:
                     elif row.subs:
                         self.add("destructive", "indeterminate subcommand")
         elif row.mode in {"interpreter", "shell"}:
-            if args or values or stdin != "terminal":
+            if args or values or stdin.kind != "terminal":
                 self.code(args, stdin, elevated)
             else:
                 self.default(row.attrs["terminal"], elevated)
@@ -1034,8 +1331,9 @@ class _Assessment:
             self.add("destructive", OPAQUE, elevated and self.proposal)
         if not readable:
             return False
-        # The raise and the refusal that whole words of the unread string give still stand.
-        self.conservative(found.unsplit, stdin, elevated)
+        # The raise and the refusal that whole words of the unread string give still stand. The
+        # decoded argv shows which of them gets the feed of the shell.
+        self.conservative(found.unsplit, stdin.replaced(), elevated)
         outer, self.decoded = self.decoded, True
         self.evaluate(
             row,
@@ -1140,18 +1438,80 @@ class _Assessment:
             text = words[-1].text
         self.budget.spend(len(words))
         self.add(row.floor, row.reason)
-        self.launch.assess_text(text, spec)
+        self.launch.assess_text(text, spec, self.stdin_script is not None or stdin.inherited)
         return True
 
+    def fills_plus(self, word):
+        """Whether ``word`` is a `{}` after which this reading takes a `+` for the end of a find
+        action."""
+        if self.plus_ends:
+            return word.text == "{}"
+        return (_verbatim if self.in_full else _literal)(word) == "{}"
+
+    def possible_command(self, row, action, words, stdin, elevated):
+        """Beside an expansion, an option's value or an argument of find can be an exec action.
+        Then the ``words`` after it are a command, readable or not, and §5 judges it as one. Where
+        bash can split ``action``, the command starts with what that word shows after the action."""
+        if shown := _shown_beside(action, row.attrs["exec_actions"]):
+            after = action.text[shown[0][1] :]
+            # Without its quotes, `$z'sudo'` looks like one expansion.
+            as_written = action.source.rstrip('"').endswith(after)
+            if after and not (as_written and _EXPANSION.fullmatch(after)):
+                words = [Word("", False, after), *words]
+        self.feed_only(lambda trial: trial.command(words, stdin.unproven(), elevated))
+
     def find_actions(self, row, args, stdin, elevated, reviewed=False):
+        def is_action(word):
+            """Whether this word starts a command where find reads an action. A word of a brace
+            list counts when an expansion in it can make it one (`{x,-exec$z}`), also by splitting
+            it."""
+            actions = row.attrs["exec_actions"]
+            return word.text in actions or (
+                isinstance(word, _Listed)
+                and (_may_be(word, actions) or bool(_shown_beside(word, actions)))
+            )
+
+        def splits_off_action(word):
+            """Whether bash can put an action behind other text of this word in one of its own."""
+            return any(at for at, _ in _shown_beside(word, row.attrs["exec_actions"]))
+
+        if stdin.inherited and not self.plus_ends:
+            self.read_lists(
+                args,
+                len(args),
+                lambda trial, made: trial.find_actions(row, made, stdin, elevated, reviewed),
+                shows=lambda w: is_action(w) or self.named(w) is not None,
+            )
+        if (
+            stdin.inherited
+            and not self.plus_ends
+            and any(
+                _literal(after) == "+" and word.text == "{}" and not self.fills_plus(word)
+                for word, after in pairwise(args)
+            )
+        ):
+            # The reading below takes what follows this `{} +` into the same action. That only
+            # adds to its findings. But find ends the action there and starts the next one with
+            # the feed too, so the feed is judged by a reading that ends it as find does. Without
+            # such a `+` both readings are the same, and one is enough.
+            self.feed_only(
+                lambda trial: trial.find_actions(row, args, stdin, elevated), plus_ends=True
+            )
+            if self.shown:
+                stdin = stdin.replaced()
         # An expansion can add or end an action, so beside one no argv is known.
         reviewed = reviewed and all(_verbatim(w) is not None for w in args)
+        # Every word so far is one argument that the row reads, so an action is what it seems.
+        placed = self.shown
         i = 0
         while i < len(args):
             name = _literal(args[i])
             if name is None:
+                placed = False
                 self.add("destructive", "indeterminate find action")
                 self.conservative(args[i + 1 :], stdin, elevated)
+                if stdin.inherited and is_action(args[i]):
+                    self.possible_command(row, args[i], args[i + 1 :], stdin, elevated)
             elif name in row.attrs["actions"]:
                 self.add("destructive", "destructive find action")
             elif name in row.attrs["exec_actions"]:
@@ -1163,7 +1523,7 @@ class _Assessment:
                         token == "+"
                         and name in row.attrs["plus_actions"]
                         and i > start
-                        and (_verbatim if self.in_full else _literal)(args[i - 1]) == "{}"
+                        and self.fills_plus(args[i - 1])
                     ):
                         break
                     i += 1
@@ -1171,16 +1531,41 @@ class _Assessment:
                 # The terminator is never part of the argv. `;` fills each `{}` with one file
                 # name; `+` passes a number of them that is not known.
                 end = _literal(args[i]) if i < len(args) else None
+                argv = args[start:i]
+                given = stdin if placed else stdin.unproven()
+                if given.by_wrapper and name in row.attrs.get("null_stdin_actions", []):
+                    given = given.replaced()
                 self.command(
-                    _replaced(args[start:i], "{}", _Filled if end == ";" else Word),
-                    stdin,
+                    _replaced(argv, "{}", _Filled if end == ";" else Word),
+                    given,
                     elevated,
                     reviewed=reviewed and end is not None,
                 )
+                if stdin.inherited:
+                    # An expansion in the action can end it, and the words after it start another.
+                    # One before the action can do the same to any word of it.
+                    open_at = next((n for n, w in enumerate(argv) if not _fixed(w)), len(argv))
+                    rest = argv[open_at + 1 :]
+                    self.feed_only(lambda trial: trial.conservative(rest, stdin, elevated))
+                    for n, word in enumerate(argv):
+                        # A word that bash splits can end this action and start the next one.
+                        if is_action(word) and (
+                            n > open_at or not placed or splits_off_action(word)
+                        ):
+                            self.possible_command(row, word, argv[n + 1 :], stdin, elevated)
+                    placed = placed and open_at == len(argv)
             elif name in row.options:
                 for value in args[i + 1 :][: {"required": 1, "two": 2}.get(row.options[name], 0)]:
                     self.not_marker(value)
+                    placed = placed and _fixed(value)
                     i += 1
+                    if stdin.inherited and not placed and is_action(value):
+                        # Beside words that are not all known, this may be an action.
+                        rest = args[i + 1 :]
+                        self.feed_only(lambda trial: trial.conservative(rest, stdin, elevated))
+                        self.possible_command(row, value, rest, stdin, elevated)
+            elif name.startswith("-"):
+                placed = False  # the row does not say how many values it takes
             i += 1
 
     def scan(self, row, words, stdin, elevated, completed=False):
@@ -1293,7 +1678,13 @@ def classify(
     launch: Launch | None = None,
     nested: bool = False,
     in_full: bool = False,
+    shown: bool = False,
+    fed: bool = False,
+    names_kept: bool = False,
 ) -> Verdict:
+    """``fed``: the shell that runs ``invocation`` may have a feed as its stdin. ``shown``: no
+    argument is missing from the published words. ``names_kept``: a bare name finds the program
+    the target reviewed, as far as the input shows."""
     script = _literal_stdin(invocation)
     state = _Assessment(
         policy.rows,
@@ -1303,16 +1694,25 @@ def classify(
         proposal,
         budget,
         policy.loader_variables,
+        policy.feed_facts,
         launch,
         script,
         nested,
         launch is not None and launch.path_changed,
         in_full,
+        shown,
     )
-    stdin = _stdin(invocation)
+    stdin = _Input(_stdin(invocation))
+    if fed and may_keep_stdin(invocation):
+        stdin = _Input(
+            stdin.kind,
+            inherited=True,
+            by_wrapper=names_kept,
+            by_data_name=names_kept and not invocation.assignments,
+        )
     reviewed = launch is not None and not invocation.assignments and not invocation.in_function
     direct = reviewed and (
-        script is not None or (stdin == "terminal" and not invocation.redirects)
+        script is not None or (stdin.kind == "terminal" and not invocation.redirects)
     )
     state.command(
         invocation.words,
@@ -1346,11 +1746,12 @@ def partial_evidence(
     *,
     budget: CommandBudget,
     read_text: Callable[[str], ShellLayer],
+    names_kept: bool = False,
 ) -> Verdict:
     """Decision B′ (§4.1): what the command text of ``bash -c TEXT`` establishes although the
     shell it starts stays opaque. It serves only to add to the verdict of ``classify``. The
     caller proves that ``invocation`` holds every argument bash passes. ``read_text`` walks the
-    text under the shared walker allowance."""
+    text under the shared walker allowance. ``names_kept`` is as for ``classify``."""
     state = _Assessment(
         policy.rows,
         policy.dynamic,
@@ -1359,6 +1760,7 @@ def partial_evidence(
         proposal,
         budget,
         policy.loader_variables,
+        policy.feed_facts,
         launch=None,
         stdin_script=None,
         nested=False,
@@ -1368,7 +1770,8 @@ def partial_evidence(
     )
     text = partial_text(invocation, policy)
     if text is not None and text.literal:
-        state.complete_text(text.text, _stdin(invocation), read_text)
+        names_kept = names_kept and state.established(invocation.words[0].text)
+        state.complete_text(text.text, _stdin(invocation), read_text, names_kept)
     elif text is not None:
         state.completed_options(_literal_prefix(text))
     return Verdict(state.cls, tuple(state.reasons), state.rejected)
