@@ -501,6 +501,13 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     `ESC [21t`) reach the real terminal. A query's answer is typed on the real terminal:
     inside the §6 window it is forwarded to the command; after `D` it waits for whatever
     reads the terminal next. This breaks "Output rendering is filtered everywhere" above.
+  - **Pausing capture on the alternate screen assumes a UTF-8 terminal** (#164). Capture
+    follows `ESC [` and U+009B (C2 9B) and takes a lone `0x9b` as text, as a terminal that
+    decodes UTF-8 does. On one that acts on a raw `0x9b`, `9B ?47h` enters the alternate
+    screen without stopping capture, so what is drawn there is in the command's result:
+    still untrusted command output (item 1 of "Where untrusted input enters"). `9B ?47l`
+    leaves a screen entered with `ESC [?47h` without resuming capture, so later main-screen
+    output is missing from the result.
   - **A Ctrl-C typed just as a command ends degrades the session** (#102). Keys are
     forwarded until nl-shell reads `D`, so a `\x03` typed in the few milliseconds after the
     command ended reaches bash while its prompt hook runs. The SIGINT cuts the hook short,
@@ -528,8 +535,9 @@ protocol's in `docs/design/specs/pty-protocol/v1.md`. The session tests
 with no VM and no sudo. The terminal-ownership tests (`tests/test_session_terminal.py`,
 spec §6) do the same with an `os.openpty()` pair as the user's terminal: they type on it
 (Ctrl-C, typed-ahead input, a 200 KB burst), resize it, and check that forwarded input is
-in no result, object or log record, that alternate-screen output is not captured, and that
-the terminal's settings are put back. The recording stub backend (`RecordingStub` in
+in no result, object or log record, that alternate-screen output is not captured (for a
+terminal that decodes UTF-8, see Known gaps), and that the terminal's settings are put
+back. The recording stub backend (`RecordingStub` in
 `src/nl_shell/backend.py`) returns fixed model responses and records every model input it
 was sent, so the prompts, the proposal parser and the REPL are tested without a model or a
 GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline.py`)

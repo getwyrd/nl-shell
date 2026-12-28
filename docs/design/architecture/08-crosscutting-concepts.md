@@ -138,7 +138,9 @@ Confirm-UI vectors (#74):
 
 While any command runs, keystrokes go to the PTY unread and unlogged, and output is
 mirrored and captured (ADR-0014). Capture pauses while a program uses the alternate
-screen, so `vim`, `less` and `htop` need no special mode.
+screen, so `vim`, `less` and `htop` need no special mode. The rule assumes that the real
+terminal decodes UTF-8: a lone byte `0x9b` is text to it, not a control
+(pty-protocol v1 §6.2).
 
 **Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
 starts only when the gate classed the running command privileged *and* the session's own
