@@ -27,6 +27,8 @@ from nl_shell.gate.parse import (
     lex_word,
     make_word,
     may_keep_stdin,
+    named_descriptor,
+    redirects_may_keep_stdin,
     text_end,
 )
 
@@ -540,9 +542,11 @@ def _forwarded_argv(text, layer, slots):
 
 class _Input(NamedTuple):
     """The stdin of a program the gate assesses. ``kind`` is what the walk of its own text shows:
-    ``terminal``, ``unknown``, or ``feed`` for a pipe or here-feed of its own. The rest says
-    whether it may be the feed its shell started with (§4.1, inherited feeds). Only §5 asks for
-    that, so learning about this feed takes no other finding away."""
+    ``terminal``, ``unknown``, or ``feed`` for a pipe or here-feed of its own. ``undecided`` is an
+    unknown stdin that no redirect of the command proves to be another one. It is a feed when one
+    reaches the command without its unproven redirects (``feed_kept``). The rest says whether it may
+    be the feed its shell started with (§4.1, inherited feeds). Only §5 asks for that and for
+    ``undecided``, so learning about these feeds takes no other finding away."""
 
     kind: str
     # Nothing so far proves that it is not that feed.
@@ -580,6 +584,24 @@ def _stdin(inv):
         else:
             descriptors[fd] = "unknown"
     return descriptors.get("0", inv.stdin.kind)
+
+
+def _keeps_here_feed(inv):
+    """Whether a here-feed of this command stays on descriptor 0 behind redirects that prove no
+    other stdin, or gets there from descriptor 1 or 2 (``2<<E </dev/stderr``)."""
+    fed = set()
+    for redir in inv.redirects:
+        fd = redir.descriptor or ("0" if redir.operator.startswith("<") else "1")
+        stays = fd == "0" and fd in fed and redirects_may_keep_stdin([redir])
+        if (
+            stays
+            or redir.kind in {"heredoc_redirect", "herestring_redirect"}
+            or named_descriptor(redir) in fed
+        ):
+            fed.add(fd)
+        else:
+            fed.discard(fd)
+    return "0" in fed
 
 
 def _literal_stdin(inv):
@@ -712,6 +734,9 @@ class _Assessment:
     in_full: bool
     # The published words leave out no argument, wherever the command stands.
     shown: bool = True
+    # Whether a feed reaches the command behind redirects that prove no other stdin. The answer
+    # can take a walk, so only the refusal of a feed asks for it.
+    feed_kept: Callable[[], bool] = lambda: False
     # Take a `{} +` for the end of a find action, however it is spelled and wherever it stands.
     plus_ends: bool = False
     forwarded: bool = False
@@ -1092,7 +1117,12 @@ class _Assessment:
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
             self.add("destructive", OPAQUE)
-        if row.attrs.get("feed") and (stdin.kind == "feed" or stdin.inherited):
+        if row.attrs.get("feed") and (
+            stdin.kind == "feed"
+            or stdin.inherited
+            or stdin.kind == "undecided"
+            and self.feed_kept()
+        ):
             self.add("privileged", FEED, True)
         if row.mode == "find":
             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
@@ -1681,10 +1711,12 @@ def classify(
     shown: bool = False,
     fed: bool = False,
     names_kept: bool = False,
+    piped: Callable[[], bool] = lambda: False,
 ) -> Verdict:
     """``fed``: the shell that runs ``invocation`` may have a feed as its stdin. ``shown``: no
     argument is missing from the published words. ``names_kept``: a bare name finds the program
-    the target reviewed, as far as the input shows."""
+    the target reviewed, as far as the input shows. ``piped``: whether a pipe of the line reaches
+    ``invocation`` when redirects that prove no other stdin are left out of account."""
     script = _literal_stdin(invocation)
     state = _Assessment(
         policy.rows,
@@ -1701,9 +1733,13 @@ def classify(
         launch is not None and launch.path_changed,
         in_full,
         shown,
+        lambda: _keeps_here_feed(invocation) or piped(),
     )
     stdin = _Input(_stdin(invocation))
-    if fed and may_keep_stdin(invocation):
+    kept = may_keep_stdin(invocation)
+    if kept and stdin.kind == "unknown":
+        stdin = _Input("undecided")
+    if fed and kept:
         stdin = _Input(
             stdin.kind,
             inherited=True,

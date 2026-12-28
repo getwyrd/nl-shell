@@ -71,6 +71,11 @@ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-
 here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
 class, never lower it. Unparseable means at least mutating.
 
+A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
+here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`
+gets one. `echo x | sudo tee f </dev/stdin` still reads the pipe, so the gate rejects it. To find
+the pipe behind such a redirect, the gate has bashwalker walk the line a second time without it.
+
 A script that a shell reads from a here-string or here-document is also the stdin of the commands in
 it. Where the gate reads such a script, it rejects a `sudo` in it unless it can prove that `sudo` gets
 another stdin. A redirect on the command itself proves that (`sudo ls </dev/null`), and so does a

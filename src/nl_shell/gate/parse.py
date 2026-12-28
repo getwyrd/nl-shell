@@ -14,9 +14,10 @@ command layer (``nl_shell.gate.rules``). This module adds the gate's own policy 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from itertools import cycle
+from itertools import count, cycle
+from typing import NamedTuple
 
 from bashwalker.core import (
     HANDLERS,
@@ -30,6 +31,7 @@ from bashwalker.core import (
     Word,
     lex_word,
     make_word,
+    may_rewire_stdin,
     parse_source,
     untrusted_features,
     walk,
@@ -72,6 +74,8 @@ _DEV_NAMES = ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr")
 _DEV_SOCKETS = ("/dev/tcp/", "/dev/udp/")
 _SYSTEM_TREES = ("/dev", "/proc", "/sys")
 _LOW_FD = ("0", "1", "2")
+_STREAMS = {"stdin": "0", "stdout": "1", "stderr": "2"}
+_READ_REDIRECTS = ("file_redirect", "heredoc_redirect", "herestring_redirect")
 
 
 class GateFailure(Exception):
@@ -172,19 +176,38 @@ def _names_a_file(target: Word | None) -> bool:
     if not target.text.startswith("/"):
         *folders, name = path.split("/")
         folder = "fd" if name in _LOW_FD else "dev"
-        names = (*_LOW_FD, "stdin", "stdout", "stderr")
+        names = (*_LOW_FD, *_STREAMS)
         return name not in names or bool(folders) and folders[-1] != folder
     return path == "/dev/null" or not any(
         path == tree or path.startswith(tree + "/") for tree in _SYSTEM_TREES
     )
 
 
+def named_descriptor(redirect: Redirect) -> str | None:
+    """The descriptor that a redirect copies or opens by name: ``2`` for ``<&2``, ``<&2-`` and
+    ``</dev/stderr``. None when its target shows none."""
+    target = redirect.target
+    if target is None or not target.literal:
+        return None
+    if redirect.operator in ("<&", ">&"):
+        return target.text.removesuffix("-")
+    if _names_a_file(target):
+        return None
+    name = _normal_path(target.text)[0].rpartition("/")[2]
+    return _STREAMS.get(name, name)
+
+
 def may_keep_stdin(invocation: Invocation) -> bool:
     """Whether a command may read the stdin its shell started with. False only when its own
     redirects, read in order, leave descriptor 0 closed or on a literal file path. ``<&0`` keeps
     what was there before it, and any other copy proves nothing."""
+    return redirects_may_keep_stdin(invocation.redirects)
+
+
+def redirects_may_keep_stdin(redirects: Iterable[Redirect]) -> bool:
+    """``may_keep_stdin`` for the redirects of one command or of one group."""
     kept = True
-    for redirect in invocation.redirects:
+    for redirect in redirects:
         operator, target = redirect.operator, redirect.target
         if (redirect.descriptor or ("0" if operator.startswith("<") else "1")) != "0":
             continue
@@ -290,6 +313,213 @@ def shell_layer(
     )
     _unplaced_targets(layer, cwd_unplaced)
     return layer
+
+
+_WORD_NODES = ("word", "string", "raw_string", "concatenation")
+
+
+class _Place(NamedTuple):
+    """Where the source holds a redirect: its descriptor, the end of its operator, and the end of
+    its target or of a here-doc's delimiter."""
+
+    start: int
+    after_operator: int
+    end: int
+
+
+def _place(source: bytes, redirect: Redirect) -> _Place | None:
+    """The walk shows a here-doc without the blanks in ``<< E`` and a here-string without its
+    descriptor, and it gives the start of some redirects (``0<&0``) after the descriptor."""
+    descriptor = (redirect.descriptor or "").encode("utf-8", "surrogatepass")
+    operator = redirect.operator.encode()
+    shown = redirect.display.encode("utf-8", "surrogatepass").removeprefix(descriptor)
+    target = shown.removeprefix(operator).lstrip(b" \t")
+    for start in (redirect.start, redirect.start - len(descriptor)):
+        if start < 0 or not source.startswith(descriptor + operator, start):
+            continue
+        after_operator = at = start + len(descriptor + operator)
+        while source[at : at + 1] in (b" ", b"\t"):
+            at += 1
+        if source.startswith(target, at):
+            return _Place(start, after_operator, at + len(target))
+    return None
+
+
+def _of_groups(
+    source: bytes, redirects: list[tuple[_Place, Redirect]]
+) -> list[list[tuple[_Place, Redirect]]]:
+    """The redirects that belong to no command, as one list for each group they stand on. The walk
+    does not say which stand together. Only blanks part them, and a group in the target of one
+    can have redirects of its own."""
+    groups: list[list[tuple[_Place, Redirect]]] = []
+    around: list[list[tuple[_Place, Redirect]]] = []  # the groups that may still go on
+    for place, redirect in sorted(redirects, key=lambda placed: placed[0]):
+        while around and source[around[-1][-1][0].end : place.start].strip(b" \t"):
+            around.pop()
+        if not around or around[-1][-1][0].end > place.start:
+            groups.append(group := [])
+            around.append(group)
+        around[-1].append((place, redirect))
+    return groups
+
+
+def _nodes(source: bytes) -> Iterator:
+    """Every node of bashwalker's parse of ``source``."""
+    nodes = [parse_source(source).root_node]
+    while nodes:
+        yield (node := nodes.pop())
+        nodes += node.children
+
+
+def _is_pipe(node) -> bool:
+    """Whether this is one of the forms in which bashwalker gives a command a pipe as its stdin. A
+    `|` in a comment, a string, a here-doc body, a case pattern or `||` is none."""
+    return node.type == "pipeline" or (
+        node.type == "process_substitution" and node.children[0].type == ">("
+    )
+
+
+# An option word of bash's `exec`. `-a` takes its NAME from the same word or from the next one.
+_EXEC_OPTION = re.compile(r"-(?:[cl]+|[cl]*a(?P<name>.*))", re.S)
+
+
+# What can give no argument, or several, inside double quotes: `$@`, `${@…}`, and `${!x…}`, which can
+# stand for `@` or `a[@]`. `$!`, `${!}` and the text in `${x:-a@b!}` always give one.
+_MANY_ARGUMENTS = re.compile(r"\$(?:@|\{@|\{!(?!\}))")
+
+
+def _is_one_argument(word: Word | None) -> bool:
+    """Whether bash passes exactly one argument for this word, also when it holds expansions. An
+    unquoted one can vanish or split. So can ``"${a[@]}"``: the walker does not follow a subscript
+    and shows it as unquoted. Not seen: a nameref to such an array."""
+    return word is not None and (
+        word.literal
+        or bool(word.parts)
+        and all(
+            p.literal
+            or p.quoting == "ansi-c"
+            or p.quoting == "double"
+            and not _MANY_ARGUMENTS.search(p.source)
+            for p in word.parts
+        )
+    )
+
+
+def _exec_of_command(invocation: Invocation) -> bool:
+    """Whether this is an ``exec`` whose redirects may not stay on the shell: it starts a command,
+    which gets them, or bash rejects its options and drops them (``exec -a </f``). False for a
+    lone ``exec``, also with options, but only if every word after it is proven to be one."""
+    head = command_head(invocation)
+    if head is None or not head.literal or head.text != "exec":
+        return False
+    rest = iter(invocation.words[invocation.words.index(head) + 1 :])
+    for word in rest:
+        if word.literal and word.text == "--":
+            return next(rest, None) is not None
+        option = _EXEC_OPTION.fullmatch(word.text) if word.literal else None
+        if option is None or option["name"] == "" and not _is_one_argument(next(rest, None)):
+            return True
+    return False
+
+
+def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]] | None:
+    """The changes to ``source`` that put on descriptor 1 every redirect that proves no other stdin
+    (``redirects_may_keep_stdin``) for its command or its group: which bytes to replace, and by
+    what. None if a redirect is not where the walk says."""
+    places = {
+        id(r.fact): _place(source, r.fact) for r in layer.redirects if r.kind in _READ_REDIRECTS
+    }
+    if None in places.values():
+        return None
+    # A command without a word gets no stdin, and the grammar cannot read some of its redirects on
+    # another descriptor (`x=1 0<&0`). A stdin that the walk knows needs no other answer.
+    of_commands = [
+        [(places[id(r)], r) for r in i.redirects]
+        for i in layer.invocations
+        if i.words and i.stdin.kind == "unknown"
+    ]
+    owned = {id(r) for i in layer.invocations for r in i.redirects}
+    of_groups = _of_groups(
+        source,
+        [
+            (places[id(r.fact)], r.fact)
+            for r in layer.redirects
+            if id(r.fact) in places and id(r.fact) not in owned
+        ],
+    )
+    changes = []
+    for redirects in (*of_commands, *of_groups):
+        if not redirects_may_keep_stdin(r for _, r in redirects):
+            continue
+        for place, redirect in redirects:
+            operator = "<"
+            if redirect.operator in _CLOSE_OPERATORS:
+                operator = "<&-"
+            elif redirect.kind == "heredoc_redirect":
+                operator = redirect.operator
+            changes.append((place.start, place.after_operator, f" 1{operator}".encode()))
+    return changes
+
+
+def piped_without_unproven(source: str, layer: ShellLayer, budget: WalkBudget) -> list[bool]:
+    """For each invocation whose stdin ``layer`` does not know, whether a pipe of ``source`` is its
+    stdin when the redirects that prove no other one (``may_keep_stdin``) are left out of account,
+    its own and those of the groups around it. The walk reports only a final stdin, so
+    ``a | b </dev/stdin`` and ``b </dev/stdin`` look alike in it.
+
+    bashwalker says so in a second walk, which spends ``budget``. In it these redirects are on
+    descriptor 1 (`` 1<TARGET``). That keeps every command and substitution in its place, so the
+    Nth command is the same one in both walks. True for all if they do not match: then nothing
+    shows that an unproven stdin is not the pipe.
+
+    An ``exec`` with a redirect leaves the walk no stdin for any command. Unless it is a lone
+    ``exec`` (``_exec_of_command``), its redirects do not stay on the shell. So the second walk
+    reads another name there: the word as it is spelled (``e\\xec``), with a mark before it. False
+    for all when something can change the stdin of the shell (a lone ``exec``, ``eval``): §5 does
+    not refuse those with or without a redirect."""
+    nothing = [False] * len(layer.invocations)
+    unproven = [True] * len(layer.invocations)
+    rewiring = [i for i in layer.invocations if may_rewire_stdin(i)]
+    if layer.untrusted or not all(map(_exec_of_command, rewiring)):
+        return nothing
+    data = source.encode("utf-8", "surrogatepass")
+    nodes = list(_nodes(data))
+    if not any(map(_is_pipe, nodes)):
+        return nothing
+    changes = _off_stdin(data, layer)
+    if changes is None:
+        return unproven
+    if not changes and not rewiring:
+        return nothing
+    mark = next(m for n in count() if (m := f"M{n}_") not in source)
+    names = tuple(command_head(i).source.encode("utf-8", "surrogatepass") for i in rewiring)
+    words = {n.start_byte for n in nodes if n.type in _WORD_NODES}
+    changes += [(at, at, mark.encode()) for at in words if data.startswith(names, at)]
+
+    pieces, done = [], 0
+    for start, end, written in sorted(changes):
+        pieces += data[done:start], written
+        done = end
+    changed = b"".join([*pieces, data[done:]])
+    # The change adds to the length. ``source`` itself met the size cap.
+    again = shell_layer(
+        changed.decode("utf-8", "surrogatepass"), budget, max_input_bytes=len(changed)
+    )
+
+    def commands(walked: ShellLayer) -> list:
+        # A word that is not literal can hold a redirect that moved.
+        return [
+            (i.kind, [w.literal and w.text.replace(mark, "") for w in i.words])
+            for i in walked.invocations
+        ]
+
+    if (
+        again.untrusted
+        or commands(again) != commands(layer)
+        or any(map(may_rewire_stdin, again.invocations))
+    ):
+        return unproven
+    return [i.stdin.kind == "pipe" for i in again.invocations]
 
 
 # The characters that end a bash word.
