@@ -229,7 +229,13 @@ Trusted:
   bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
   For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
   ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
-  here-strings is rejected, and no stdin fact is kept. (2) Every named node is walked
+  here-strings is rejected, and no stdin fact is kept. Two findings of the walker reject
+  typed input too (#213): a backtick substitution nested in another one, and a backtick in
+  an unquoted here-doc body. Bash may run a command there that neither the class nor the
+  reasons show. This holds for the line and for a script the gate reads from the reviewed
+  Bash launcher (below). The rule covers these two findings only: no other finding rejects
+  typed input by itself. The gate does not read the text between the backticks, so harmless
+  input is rejected too (policy-gate v1 §5 lists that cost). (2) Every named node is walked
   exactly once and every simple command gives one invocation, checked on every
   classification; a node kind with no handler,
   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
