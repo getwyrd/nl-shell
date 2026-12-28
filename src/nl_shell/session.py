@@ -38,6 +38,7 @@ from typing import Callable
 
 import ptyprocess
 
+from nl_shell import render
 from nl_shell.pty_protocol import (
     MAX_RECORD,
     PASTE_END,
@@ -1354,6 +1355,8 @@ class Session:
                     target = os.readlink(path)
                 except OSError:
                     target = "unknown"
+                # A file name is untrusted: it must not reach a terminal raw (#165).
+                target = render.escape(target, backslash=True, one_line=True)
                 self._tracker.degrade(
                     f"the shell's fd {fd} is not what it was at the first prompt"
                     f" (now {target})",
