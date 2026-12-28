@@ -42,6 +42,9 @@ NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
 # and the tests that pin them (tests/test_teacher_client.py).
 SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
 SERVER_UNUSABLE = "The model server could not be used: {reason}."
+# The reply when Ctrl-C ends the wait for a proposal. It says nothing about the server:
+# a cancel is none of ADR-0018 §7's reasons to call the model unavailable.
+REQUEST_CANCELLED = "Model request cancelled."
 REASON_TEXT = {
     "unclear-request": "the request is unclear",
     "not-a-shell-task": "this is not a shell task",
@@ -392,6 +395,8 @@ class Repl:
                 raw = self._backend.complete(messages)
             except BackendError as exc:
                 return backend_failure(exc)
+            except KeyboardInterrupt:
+                return REQUEST_CANCELLED
             candidate = proposal.parse(raw)
             if not isinstance(candidate, proposal.Command):
                 return show_proposal(candidate)
