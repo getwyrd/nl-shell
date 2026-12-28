@@ -237,11 +237,14 @@ def _assess(
         if word_verdict is not None:
             tally.verdict(word_verdict)
 
+    def read_text(text: str) -> parse.ShellLayer:
+        return parse.shell_layer(text, walk_budget)
+
     launch = None
     if not layer.untrusted and not layer.functions:
         launch = rules.Launch(
             assess_text,
-            lambda text: parse.shell_layer(text, walk_budget),
+            read_text,
             loader_written,
             parse.may_change_path(layer),
         )
@@ -262,6 +265,25 @@ def _assess(
         extra = sensitive.check(invocation)
         if extra is not None:
             tally.verdict(extra)
+    if not nested and not layer.untrusted:
+        # Decision B′ only raises, so it needs no proof of the launch, just of the words.
+        found = [
+            n
+            for n, invocation in enumerate(layer.invocations)
+            if rules.partial_text(invocation, policy) is not None
+        ]
+        proven = [n for n in found if in_full[n]]
+        if len(proven) < len(found):
+            unproven = [n for n in found if not in_full[n]]
+            proven += parse.placed_in_source(
+                command, layer, unproven, walk_budget, command_budget.spend
+            )
+        for invocation in (layer.invocations[n] for n in proven):
+            tally.verdict(
+                rules.partial_evidence(
+                    invocation, policy, proposal, budget=command_budget, read_text=read_text
+                )
+            )
     if not layer.invocations:
         # Nothing was proven read-only.
         tally.raise_to("mutating", "no simple command to class")

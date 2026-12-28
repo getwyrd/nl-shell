@@ -241,6 +241,28 @@ Trusted:
   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
   class and rejections. An unproven execution context, unresolved stored code or a
   walker finding that makes execution uncertain retains the unreadable-code floor.
+  Unresolved text stays opaque, but it may add established facts to that floor (decision B′).
+  For an immediate `bash -c TEXT` or `rbash -c TEXT`, a literal text that is one simple command
+  with a trailing scalar adds its direct verdict, apart from code or a split string it takes
+  itself. A double-quoted text with a plain literal prefix and a final scalar adds the effects of
+  the options the prefix completes, also when it leaves a later option open. The gate must know
+  every argument of the command: the input must hold its published words with nothing but blanks
+  and redirects between them, and a second walk ties that text to this command, so no other text
+  vouches for it. This only raises or rejects, so a hostile launch environment gains nothing
+  from it.
+  Text in another command can still cost the evidence in two cases. The first is text the walk
+  does not trust, even if it is valid Bash: typed `bash -c 'sudo -S $x'; alias ll=ls`, or the same
+  with `cat <<\EOF`, is confirmed as destructive, not rejected. A proposal is rejected as
+  unparseable. The second is size: the search for the command and the second walk can exhaust the
+  shared allowances, which rejects the input (decision C). That also bounds the work a hostile
+  input can cause. Every other form or place keeps the plain floor, which the user may
+  still confirm. A steered proposal can choose one. These are shown as destructive, without the
+  direct command's elevation or refusal: `bash -c "sudo $x"`, `bash -c 'env -S sudo true $x'`,
+  `bash -c 'export SUDO_PROMPT=a $x'`, `bash -c 'sudo -S mv {a,b} $x'` (a brace expansion; braces
+  that bash does not expand, like `{}` and `-I{}`, do count), `bash -c 'sudo rm -- -f $x'` (an
+  option after the end-of-options marker, where only an option completed before the marker
+  counts), `A=$(id) bash -c 'sudo -S $x'` (an unquoted substitution in an assignment or a redirect
+  of the command), and `f() { bash -c 'sudo -S $x'; }` or a `case` branch on one line.
   `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
   variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
   before Bash starts. An input that writes or exports one, by assignment or as a literal

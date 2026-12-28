@@ -79,6 +79,11 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+Such code can still show something. When `bash -c '…'` holds one simple command that ends in a
+variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
+proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the
+command also stays marked as code the gate cannot read.
+
 A script that only runs its own arguments (`sh -c '"$@"' -- true`, `sh -c '$0' true`) is
 classed by the command it runs, for `sh`, `dash` and the clean launcher, also when `find` or
 `xargs` starts them. The gate must be able to prove which argument is that command. A file name
