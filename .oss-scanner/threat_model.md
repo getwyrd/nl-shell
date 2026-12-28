@@ -169,7 +169,12 @@ Trusted:
 - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
-  own UI. Full-screen programs keep their escape sequences, but not those.
+  own UI. Full-screen programs keep their escape sequences, but not those. Built for the
+  mirrored PTY output (#163): `OutputFilter` in `src/nl_shell/session_terminal.py` removes
+  the sequences listed in spec `pty-protocol/v1` §6.2 (control strings, requests the
+  terminal answers, in-band resize reports, window operations, printing, conceal by SGR or
+  for a rectangle). It does not stop UI spoofing, and a few kept sequences can still make a
+  terminal send input; see the entries on the §6 mirror filter under Known gaps.
 - **Background output can't reach the screen during a confirm.** Between commands, PTY
   output from background jobs is buffered and shown only outside a confirm, under
   `[background output]`; it is untrusted and never enters the state block (spec
@@ -495,12 +500,27 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     the next paste. It needs nl-shell to lag more than the snapshot time plus 50 ms in
     reading `D`. Closing it needs a back-channel (the hook waits on a second pipe until
     nl-shell says forwarding stopped), which changes the start-up command.
-  - **The §6 mirror is not filtered yet** (#102). `run(…, terminal=…)` copies the
-    command's output to the real terminal byte for byte, so until the output rendering
-    filter lands, OSC 52 clipboard writes, title changes and terminal queries (`ESC [6n`,
-    `ESC [21t`) reach the real terminal. A query's answer is typed on the real terminal:
-    inside the §6 window it is forwarded to the command; after `D` it waits for whatever
-    reads the terminal next. This breaks "Output rendering is filtered everywhere" above.
+  - **The §6 mirror filter does not stop spoofing** (#163). Printed text can still imitate
+    nl-shell's own screen or hide what was printed, by erasing, cursor movement or equal
+    foreground and background colours, and a mode a program leaves on (mouse, alternate
+    screen) stays on. This is an open risk against "spoof nl-shell's own UI" above.
+  - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
+    Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
+    locator, the first two of which full-screen programs use. The terminal then types a
+    report at a later focus change, click or movement (for focus perhaps also at once; not
+    tested): inside the §6 window it is forwarded to the command; after `D` it waits for
+    whatever reads the terminal next, since the mode stays on. `CSI ? … c` (cursor shape
+    on the Linux console) is kept too; some terminals (perhaps `st`; not tested) may answer
+    it as a device attributes request. Mode 2048 (in-band resize reports), which a terminal
+    may answer at once, is removed.
+  - **A stalled terminal can keep the start of one sequence** (#163). If the real terminal
+    takes the first bytes of a kept sequence and then reads nothing until the run ends, the
+    end of the run waits at most 1 s and drops the rest. nl-shell can't take the start
+    back, so what is printed next may complete it into another sequence.
+    `CommandResult.mirror_dropped` is true then.
+  - **The mirror filter assumes a UTF-8 terminal** (#163, as #164). On a terminal that
+    decodes another character set, a character such as `Û` (C3 9B) holds a CSI, so
+    `Û6n` is a query there. The filter removes `ESC % @`, which would leave UTF-8.
   - **Pausing capture on the alternate screen assumes a UTF-8 terminal** (#164). Capture
     follows `ESC [` and U+009B (C2 9B) and takes a lone `0x9b` as text, as a terminal that
     decodes UTF-8 does. On one that acts on a raw `0x9b`, `9B ?47h` enters the alternate
@@ -522,7 +542,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     does not see it. It never reaches the screen or a command's result.
   - **Other evasions of the hooks** are under review (#145).
 
-  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78, and the output rendering filter (OSC 52, terminal queries) is applied to the §6 mirror.
+  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
 
 ## How to exercise it
 
