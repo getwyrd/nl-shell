@@ -54,7 +54,7 @@ graph TB
 | Model backend | Builds the prompt from the editable YAML prompts; calls the command model; parses the proposal | No (its output is untrusted) |
 | Policy gate | Classes every command by the allowlist, static rules and the live session snapshot (spec `policy-gate/v1`) | **Yes, the most critical** |
 | Confirm UI | Shows the command exactly as bash will parse it; strips escape sequences | Yes |
-| PTY session | One persistent bash with a control channel on fd 3 for start/done records and session snapshots (spec `pty-protocol/v1`); input forwarding; sudo passthrough | Yes (password, completion) |
+| PTY session | One persistent bash with a control channel on fd 3 for start/done records and session snapshots (spec `pty-protocol/v1`); input forwarding; sudo passthrough; escapes an untrusted file name before it goes into a degrade reason | Yes (password, completion, untrusted file names) |
 | Quarantined reader | Reads raw untrusted text as a separate model request; returns only fixed choices and validated names (ADR-0017) | Yes |
 | Session log, history | JSONL per turn; appends executed commands to `~/.bash_history`; silent during passthrough | Yes (secrets) |
 | Target folder `targets/<id>/` | Active-target data shared by REPL start-up, gate, installer and pipeline; status below | Yes (policy and model integrity) |

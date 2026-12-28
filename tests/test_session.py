@@ -1136,6 +1136,35 @@ def test_redirected_shell_fds_are_refused(start_session, monkeypatch, tmp_path, 
     _assert_refused_unsent(session, pty_writes, f"touch {marker}; echo hello", marker)
 
 
+# Each name as bash's $'…' writes it, and how the reason shows it (#165).
+_HOSTILE_FD_TARGETS = {
+    "osc52": (r"a\e]52;c;QUFB\ab.log", r"a\x1b]52;c;QUFB\x07b.log"),
+    "newline": (r"a\nb.log", r"a\x0ab.log"),
+    "tab": (r"a\tb.log", r"a\x09b.log"),
+    "bidi": (r"a\xe2\x80\xaeb.log", r"a\u202eb.log"),
+    "braille-blank": (r"a\xe2\xa0\x80b.log", r"a\u2800b.log"),
+    "raw-byte": (r"a\xffb.log", r"a\udcffb.log"),
+    # Text that only looks like an escape reads differently from the real character.
+    "typed-escape": (r"a\\x1bb.log", r"a\\x1bb.log"),
+    "plain": ("plain.log", "plain.log"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HOSTILE_FD_TARGETS))
+def test_redirected_fd_target_is_escaped_in_the_reason(start_session, name):
+    render = importlib.import_module("nl_shell.render")
+    quoted, shown = _HOSTILE_FD_TARGETS[name]
+    session, _ = start_session()
+    outcome = _assert_degrades_at_its_snapshot(session, f"exec 2>$'{quoted}'",
+                                               "outside-check")
+    for text in (session.degraded_reason, outcome.reason, str(outcome)):
+        raw = [c for c in text if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F
+               or 0xD800 <= ord(c) <= 0xDFFF or render.is_hidden(c)]
+        assert not raw, (raw, text)
+        assert "fd 2" in text
+        assert f"/{shown})" in text, text
+
+
 # ---- (h2) code that runs synchronously after D, before readline --
 
 

@@ -170,6 +170,10 @@ Trusted:
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
   own UI. Full-screen programs keep their escape sequences, but not those.
+  The character policy above leaves LF and TAB as they are. One message is stricter: when a
+  command redirects one of the shell's own fds, the session's degrade reason names the new
+  target with LF, TAB and backslashes escaped too, so a hostile file name can't add a line
+  of its own or pass typed text off as an escaped character (#165).
 - **Background output can't reach the screen during a confirm.** Between commands, PTY
   output from background jobs is buffered and shown only outside a confirm, under
   `[background output]`; it is untrusted and never enters the state block (spec
