@@ -219,6 +219,12 @@ Trusted:
   Foreground and background bytes are not sent. The prompt seam accepts only the
   canonical trusted, local-reference and untrusted labels, so secret and unknown
   labels are omitted before rendering.
+- **Ctrl-C while the REPL waits for a proposal cancels only that request** (#170). No gate
+  call, review or command follows, and a late answer is never used. The prompt returns at
+  once and the client shuts the request's connection down, with one exception: during an
+  `https://` endpoint's TLS handshake the connection stays open until the handshake ends or
+  the request's deadline (`model.timeout_s`) passes. A name lookup in progress also runs
+  on, for as long as the resolver takes. In both cases the request itself is never sent.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
