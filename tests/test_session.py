@@ -1136,6 +1136,35 @@ def test_redirected_shell_fds_are_refused(start_session, monkeypatch, tmp_path, 
     _assert_refused_unsent(session, pty_writes, f"touch {marker}; echo hello", marker)
 
 
+# Each name as bash's $'…' writes it, and how the reason shows it (#165).
+_HOSTILE_FD_TARGETS = {
+    "osc52": (r"a\e]52;c;QUFB\ab.log", r"a\x1b]52;c;QUFB\x07b.log"),
+    "newline": (r"a\nb.log", r"a\x0ab.log"),
+    "tab": (r"a\tb.log", r"a\x09b.log"),
+    "bidi": (r"a\xe2\x80\xaeb.log", r"a\u202eb.log"),
+    "braille-blank": (r"a\xe2\xa0\x80b.log", r"a\u2800b.log"),
+    "raw-byte": (r"a\xffb.log", r"a\udcffb.log"),
+    # Text that only looks like an escape reads differently from the real character.
+    "typed-escape": (r"a\\x1bb.log", r"a\\x1bb.log"),
+    "plain": ("plain.log", "plain.log"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HOSTILE_FD_TARGETS))
+def test_redirected_fd_target_is_escaped_in_the_reason(start_session, name):
+    render = importlib.import_module("nl_shell.render")
+    quoted, shown = _HOSTILE_FD_TARGETS[name]
+    session, _ = start_session()
+    outcome = _assert_degrades_at_its_snapshot(session, f"exec 2>$'{quoted}'",
+                                               "outside-check")
+    for text in (session.degraded_reason, outcome.reason, str(outcome)):
+        raw = [c for c in text if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F
+               or 0xD800 <= ord(c) <= 0xDFFF or render.is_hidden(c)]
+        assert not raw, (raw, text)
+        assert "fd 2" in text
+        assert f"/{shown})" in text, text
+
+
 # ---- (h2) code that runs synchronously after D, before readline --
 
 
@@ -1283,6 +1312,120 @@ def test_tiocsti_not_off_starts_degraded(start_session, monkeypatch, tmp_path, c
     assert session.degraded
     _refused_with_code(session, pty_writes, "echo hello", "tiocsti")
     assert str(path) in session.degraded_reason
+
+
+def _spy_on_spawns(monkeypatch) -> list[object]:
+    """Every process started on a PTY from now on (each is still started)."""
+    import ptyprocess
+
+    spawns: list[object] = []
+    real_spawn = ptyprocess.PtyProcess.spawn
+
+    def spy(*args, **kwargs):
+        spawns.append(args)
+        return real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(ptyprocess.PtyProcess, "spawn", spy)
+    return spawns
+
+
+def _open_fds() -> set[int]:
+    """This process's open file descriptors (below 1024)."""
+    found = set()
+    for fd in range(1024):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        found.add(fd)
+    return found
+
+
+def _rcfile_parent(monkeypatch, tmp_path):
+    """An empty folder in which sessions make their temporary rcfile folders."""
+    import tempfile
+
+    parent = tmp_path / "rcfiles"
+    parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+    return parent
+
+
+def _assert_no_bash(session, writes, path):
+    """The session was refused because of ``path``: degraded, open, without a bash."""
+    assert session.degraded
+    assert session.degraded_code == "tiocsti"
+    assert str(path) in session.degraded_reason
+    assert (session.pid, session.baseline, session.snapshot) == (None, None, None)
+    _refused_with_code(session, writes, "echo hello", "tiocsti")
+    assert session.interrupt() is False
+    assert writes == []
+
+
+def _assert_closed(session):
+    """``run`` and ``interrupt`` say that the session is closed, not that it is degraded."""
+    session_mod = _session_module()
+    for call in (lambda: _run(session, "echo hello"), session.interrupt):
+        with pytest.raises(session_mod.SessionError, match="the session is closed") as caught:
+            call()
+        assert type(caught.value) is session_mod.SessionError
+
+
+@pytest.mark.parametrize("content", ["1\n", None], ids=["allowed", "missing"])
+def test_tiocsti_not_off_never_starts_bash(start_session, monkeypatch, tmp_path, content):
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    spawns = _spy_on_spawns(monkeypatch)
+    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
+    path = tmp_path / "legacy_tiocsti"
+    if content is not None:
+        path.write_text(content, encoding="ascii")
+    fds = _open_fds()
+    session, records = start_session(tiocsti_path=str(path))
+    assert spawns == []
+    _assert_no_bash(session, pty_writes, path)
+    session.close()
+    session.close()
+    _assert_closed(session)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
+    assert (spawns, records.lines) == ([], [])
+
+
+def test_restart_checks_tiocsti_before_starting_bash(start_session, monkeypatch, tmp_path):
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    spawns = _spy_on_spawns(monkeypatch)
+    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
+    path = tmp_path / "legacy_tiocsti"
+    path.write_text("0\n", encoding="ascii")
+    fds = _open_fds()
+    session, _ = start_session(tiocsti_path=str(path))
+    assert not session.degraded, session.degraded_reason
+    old_pid = session.pid
+    assert len(spawns) == 1
+
+    path.write_text("1\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    assert len(spawns) == 1
+    with pytest.raises(ProcessLookupError):  # the old bash has exited and was reaped
+        os.kill(old_pid, 0)
+    _assert_no_bash(session, pty_writes, path)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
+
+    path.write_text("0\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    assert len(spawns) == 2
+    assert not session.degraded, session.degraded_reason
+    assert session.baseline is not None
+    assert _run(session, "echo back").text == "back\n"
+
+    path.write_text("1\n", encoding="ascii")
+    session.restart(timeout=START_TIMEOUT)
+    session.close()
+    session.close()
+    _assert_closed(session)
+    assert _open_fds() == fds
+    assert list(rcfiles.iterdir()) == []
 
 
 def test_stopped_shell_degrades_instead_of_hanging(start_session):
@@ -1745,3 +1888,105 @@ def test_bashrc_functrace_starts_degraded(start_session, monkeypatch, setting):
     assert session.degraded
     _assert_refused_unsent(session, pty_writes, "echo hello")
     assert "functrace" in session.degraded_reason
+
+
+# ---- (#173) a ~/.bashrc that disables a builtin the hooks use --
+
+# With these disabled no usable baseline may arrive, so Session.start may raise: only the
+# exception named here (`return`: only if a prompt hook such as VTE's needs it).
+_NO_BASELINE_BUILTINS = {
+    "declare": "SessionDegraded",
+    "printf": "SessionTimeout",
+    "return": "SessionTimeout",
+    "set": "SessionTimeout",
+    "builtin": "SessionTimeout",
+}
+_BLIND_START_BUILTINS = (
+    ":", "alias", "bind", "compgen", "enable", "eval", "jobs", "read", "shift", "shopt",
+    "trap",
+)
+
+
+def test_blind_start_builtins_and_the_raising_ones_are_all_hook_builtins():
+    names = [*_BLIND_START_BUILTINS, *_NO_BASELINE_BUILTINS]
+    assert sorted(names) == sorted(_session_module().HOOK_BUILTINS)
+
+
+@pytest.mark.parametrize("name", _BLIND_START_BUILTINS)
+def test_bashrc_disabling_a_hook_builtin_starts_degraded(start_session, monkeypatch, name):
+    _write_bashrc(f"enable -n {name}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    session, _ = start_session()
+    assert session.degraded
+    assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize("name, raised", _NO_BASELINE_BUILTINS.items(),
+                         ids=_NO_BASELINE_BUILTINS)
+def test_bashrc_disabling_a_record_builtin_never_starts_healthy(start_session, monkeypatch,
+                                                                name, raised):
+    _write_bashrc(f"enable -n {name}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    try:
+        session, _ = start_session()
+    except getattr(_session_module(), raised):  # any other exception fails the test
+        return
+    assert session.degraded
+    assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize(
+    "names, named",
+    [("compgen enable", ["compgen", "enable"]), ("compgen alias", ["compgen", "alias"])],
+    ids=["compgen-enable", "compgen-alias"],
+)
+def test_bashrc_disabling_the_builtins_that_list_disabled_ones(start_session, monkeypatch,
+                                                               names, named):
+    _write_bashrc(f"enable -n {names}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    session, _ = start_session()
+    assert session.degraded
+    for name in named:
+        assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize(
+    "disabled, first, second",
+    [
+        ("compgen", "alias zz='touch MARK'; enable -n alias", "zz"),
+        ("alias", "BASH_ALIASES[zz]='touch MARK'", "zz"),
+        ("trap", "enable trap; trap 'touch MARK' DEBUG; enable -n trap", "true"),
+        ("bind", "enable bind; bind -x '\"\\C-m\": \"touch MARK\"'; enable -n bind", "true"),
+    ],
+    ids=["compgen", "alias", "trap", "bind"],
+)
+def test_bashrc_disabled_builtin_cannot_hide_a_change(start_session, monkeypatch, tmp_path,
+                                                      disabled, first, second):
+    _write_bashrc(f"enable -n {disabled}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    marker = tmp_path / "MARK"
+    session, _ = start_session()
+    # The commands run before the asserts: on a session that starts healthy they show the harm.
+    pty_writes.clear()
+    outcomes = [_try_run(session, first), _try_run(session, second)]
+    time.sleep(0.2)
+    assert not marker.exists()
+    assert session.degraded
+    assert pty_writes == []
+    assert all(isinstance(o, _session_module().SessionDegraded) for o in outcomes)
+
+
+@pytest.mark.parametrize(
+    "bashrc",
+    ["enable -n echo\n", "compgen() { :; }\n", "alias compgen=:\n"],
+    ids=["other-builtin", "function", "alias"],
+)
+def test_bashrc_not_touching_a_hook_builtin_starts_healthy(start_session, bashrc):
+    _write_bashrc(bashrc)
+    session, _ = start_session()
+    assert not session.degraded, session.degraded_reason
+    assert _run(session, "printf 'hello\\n'").text == "hello\n"
+    assert not session.degraded, session.degraded_reason

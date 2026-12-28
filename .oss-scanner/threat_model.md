@@ -32,6 +32,13 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   on a separate control channel (fd 3) that printed text can't reach; commands are sent
   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
   while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
+  At the first start and at every restart, nl-shell checks before it starts bash that the
+  kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
+  typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
+  session is degraded, has no process and refuses every command.
+  Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
+  builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
+  arrives, starting fails with an error and there is no session.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
@@ -166,6 +173,12 @@ Trusted:
   marks. Rejecting quoted text too is stricter than the policy-gate spec's "outside
   quotes" (policy-gate v1 §1, step 1); it is a superset of that MUST-reject rule, so the
   spec is unchanged, and #12, which has the bash parser, may relax it.
+- **No bash is started while the kernel allows TIOCSTI** (spec `pty-protocol/v1` §4.2).
+  Otherwise an unprivileged process on the session's terminal could push a command into the
+  waiting shell, and it would run with no confirm. `/proc/sys/dev/tty/legacy_tiocsti` must
+  hold `0`; a missing or unreadable file counts as allowed. The file is read once per start
+  or restart, so a setting that root changes while bash runs is not seen until the next
+  restart.
 - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
@@ -175,6 +188,10 @@ Trusted:
   terminal answers, in-band resize reports, window operations, printing, conceal by SGR or
   for a rectangle). It does not stop UI spoofing, and a few kept sequences can still make a
   terminal send input; see the entries on the §6 mirror filter under Known gaps.
+  The character policy above leaves LF and TAB as they are. One message is stricter: when a
+  command redirects one of the shell's own fds, the session's degrade reason names the new
+  target with LF, TAB and backslashes escaped too, so a hostile file name can't add a line
+  of its own or pass typed text off as an escaped character (#165).
 - **Background output can't reach the screen during a confirm.** Between commands, PTY
   output from background jobs is buffered and shown only outside a confirm, under
   `[background output]`; it is untrusted and never enters the state block (spec
@@ -207,6 +224,12 @@ Trusted:
   Foreground and background bytes are not sent. The prompt seam accepts only the
   canonical trusted, local-reference and untrusted labels, so secret and unknown
   labels are omitted before rendering.
+- **Ctrl-C while the REPL waits for a proposal cancels only that request** (#170). No gate
+  call, review or command follows, and a late answer is never used. The prompt returns at
+  once and the client shuts the request's connection down, with one exception: during an
+  `https://` endpoint's TLS handshake the connection stays open until the handshake ends or
+  the request's deadline (`model.timeout_s`) passes. A name lookup in progress also runs
+  on, for as long as the resolver takes. In both cases the request itself is never sent.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
@@ -217,7 +240,13 @@ Trusted:
   bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
   For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
   ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
-  here-strings is rejected, and no stdin fact is kept. (2) Every named node is walked
+  here-strings is rejected, and no stdin fact is kept. Two findings of the walker reject
+  typed input too (#213): a backtick substitution nested in another one, and a backtick in
+  an unquoted here-doc body. Bash may run a command there that neither the class nor the
+  reasons show. This holds for the line and for a script the gate reads from the reviewed
+  Bash launcher (below). The rule covers these two findings only: no other finding rejects
+  typed input by itself. The gate does not read the text between the backticks, so harmless
+  input is rejected too (policy-gate v1 §5 lists that cost). (2) Every named node is walked
   exactly once and every simple command gives one invocation, checked on every
   classification; a node kind with no handler,
   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
@@ -285,10 +314,39 @@ Trusted:
   script matches the target's reviewed stream-preserving forms. External executables in
   those forms require exact absolute paths at every step because a default PATH can
   resolve a bare name outside the reviewed directories.
-  That feed is also the stdin of the commands in the script, so whoever steers the script could
-  answer an elevating command there from text (ADR-0015). In text that a shell with an established
-  feed runs, the gate therefore rejects an elevating or unreadable command, for either origin and
-  at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as the feed.
+  A pipe, here-document or here-string to an elevating command is rejected (§5), also behind a
+  redirect that may leave descriptor 0 on it: `echo x | sudo tee f </dev/stdin`, the same redirect
+  on a group around the command, and a redirect of `exec sudo tee f` on any descriptor, for which
+  the walker gives no stdin at all. Only the redirects that count as proof for an inherited feed
+  (below) end the rejection. The walker reports `unknown` there with or without a pipe. So the gate
+  walks the line once more, with the unproven redirects on descriptor 1 and a mark before the name of
+  such an `exec`, and takes the stdin of the same command from that walk. An `exec` that is not proven
+  to be a lone one gets the mark too, because bash drops its redirects when it rejects its options
+  (`echo x | { exec -a </f; sudo ls; }`). If the two walks do not match, every unproven stdin on the
+  line counts as a feed, also where no pipe reaches the command.
+  The second walk spends the shared walker allowance, so a harmless line with a pipe and such a
+  command can be rejected for its length at about half the usual limit.
+  Residual gaps, where bash may hand a feed to the command and the user can still confirm it:
+  - a literal path that is a symlink to the feed;
+  - a feed that a group keeps on another descriptor (`{ sudo ls </dev/stderr; } 2<&0 </dev/null`);
+  - the pipe that the command or its group writes to, opened by name
+    (`{ echo x; sudo ls </dev/stdout; } | cat`);
+  - a here-document or here-string on a group that no pipe reaches (`{ sudo ls; } <<E`), which the
+    walker does not report as a feed;
+  - such a redirect on a `bash -c TEXT` whose text decision B′ reads
+    (`echo x | bash -c 'sudo ls $y' </dev/stdin`). Without the redirect it is rejected (below);
+  - a stdin that is unknown for another reason, with or without a redirect on the command: when the
+    line holds a lone `exec` with redirects (`exec 2>/dev/null; echo x | sudo ls`), also one with
+    options (`exec -c </f`), `eval`, `trap` or an unreadable command word, for the stdin that a
+    function body starts with (`f() { sudo ls; }`), or in a typed line that the walker cannot parse;
+  - an `exec` that the gate takes for a lone one although bash rejects its options, because the NAME
+    of `-a` is a nameref to an empty array (`declare -n n='a[@]'`, then
+    `echo x | { exec -a "$n" </f; sudo ls; }`).
+  The feed that holds a script is also the stdin of the commands in it, so whoever steers the script
+  could answer an elevating command there from text (ADR-0015). In text that a shell with an
+  established feed runs, the gate therefore rejects an elevating or unreadable command, for either
+  origin and at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as
+  the feed.
   The same holds for a pipe, here-document or here-string to `bash -c TEXT` when decision B′ reads
   the complete text, also past an end-of-options marker. Four things count as proof (policy-gate/v1
   §4.1): the command's own redirect to a literal path or a close; a wrapper whose target row gives

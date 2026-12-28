@@ -69,7 +69,18 @@ runs unconfirmed, every command word is resolved against the **live session snap
 aliases are expanded, and a function, a non-system executable or changed session hooks
 make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
 here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
-class, never lower it. Unparseable means at least mutating.
+class, never lower it. Unparseable means at least mutating, and a proposal is then rejected.
+
+Two kinds of unparseable input are rejected when typed as well: a backtick substitution nested in
+another one, and a backtick in the body of an unquoted here-document. Bash may run a command there
+that the gate does not show. The gate does not read the text between the backticks, so it also
+rejects harmless input, such as backticks that are only text. The spec lists that cost and what to
+write instead (§5). No other kind of unparseable input is rejected for that alone when typed.
+
+A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
+here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`
+gets one. `echo x | sudo tee f </dev/stdin` still reads the pipe, so the gate rejects it. To find
+the pipe behind such a redirect, the gate has bashwalker walk the line a second time without it.
 
 A script that a shell reads from a here-string or here-document is also the stdin of the commands in
 it. Where the gate reads such a script, it rejects a `sudo` in it unless it can prove that `sudo` gets

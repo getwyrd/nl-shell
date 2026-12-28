@@ -33,6 +33,9 @@ sequenceDiagram
 If the gate returns mutating, destructive or privileged, or untrusted content was in context,
 the REPL shows the command and waits for the user's confirm or edit before running it.
 
+Ctrl-C while the REPL waits for the command model cancels the request. Nothing reaches the
+gate, and the REPL asks for the next line.
+
 ## 6.2 sudo
 
 This flow describes the `ubuntu-26.04` target, whose sudo implementation is sudo-rs.

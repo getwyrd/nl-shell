@@ -18,6 +18,7 @@ character or any character ``nl_shell.render.is_hidden`` reports.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 
 from nl_shell import render
 from nl_shell.gate import live, parse, rules, sensitive, words
@@ -68,6 +69,15 @@ _SESSION_NAMES = frozenset(
 )
 _SESSION_PREFIXES = ("LD_", "SUDO_", "PYTHON", "PERL5", "GIT_")
 _SUDO_REJECTED = ("SUDO_PROMPT", "SUDO_ASKPASS")  # §5
+# §5: bashwalker findings that reject typed input too, because bash may run a command there
+# that neither the class nor the reasons show (#213). These are bashwalker's own names, and
+# the gate tests fail if a later version renames one.
+_BACKTICK_FINDINGS = frozenset(
+    (
+        "backtick substitution nested in a backtick substitution",
+        "backtick in an unquoted here-doc body",
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -228,6 +238,8 @@ def _assess(
     for feature in layer.untrusted:
         if proposal:
             tally.reject(f"unparseable proposal: {feature}")
+        elif feature in _BACKTICK_FINDINGS:
+            tally.reject(f"unparseable: {feature}")
         else:
             tally.raise_to("mutating", f"unparseable: {feature}")
         if nested and feature not in {"syntax error", "missing token"}:
@@ -260,8 +272,13 @@ def _assess(
             loader_written,
             path_changed,
         )
+
+    @cache
+    def piped() -> list[bool]:
+        return parse.piped_without_unproven(command, layer, walk_budget)
+
     in_full = parse.published_in_full(command, layer)
-    for invocation, all_words in zip(layer.invocations, in_full, strict=True):
+    for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
         _shell_rules(tally, invocation, policy.system_dirs)
         verdict = rules.classify(
             invocation,
@@ -274,6 +291,7 @@ def _assess(
             shown=all_words or fed and parse.shows_every_argument(command, invocation),
             fed=fed,
             names_kept=names_kept,
+            piped=lambda n=n: piped()[n],
         )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)

@@ -329,6 +329,135 @@ def test_rule1_untrusted_redirects():
     assert {i.stdin.kind for i in layer.invocations} == {"unknown"}
 
 
+# --- §5: the two backtick findings that reject typed input too (#213) -----------------
+
+# The texts bashwalker gives. If a later version renames one, the typed cases below fail.
+NESTED_BACKTICK = "backtick substitution nested in a backtick substitution"
+HEREDOC_BACKTICK = "backtick in an unquoted here-doc body"
+NESTED_SUDO = "echo `echo \\`sudo id\\``"
+CLEAN_BASH = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
+OPAQUE = "runs code the gate cannot read"
+
+# (command, class, finding)
+BACKTICK_REJECTED = [
+    (NESTED_SUDO, "mutating", NESTED_BACKTICK),
+    ('echo "`echo \\`sudo id\\``"', "mutating", NESTED_BACKTICK),
+    ("x=`echo \\`sudo id\\``", "mutating", NESTED_BACKTICK),
+    (f"echo $({NESTED_SUDO})", "mutating", NESTED_BACKTICK),
+    ("cat <<< `echo \\`sudo id\\``", "mutating", NESTED_BACKTICK),
+    # Rejected for its redirect as well.
+    ("echo `echo \\`echo hi >&3\\``", "mutating", NESTED_BACKTICK),
+    ("cat <<E\n`sudo id >&3`\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\n`echo hi >&3`\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<-E\n\t`sudo id`\n\tE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E | wc -l\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
+    ("echo $(cat <<E\n`sudo id`\nE\n)", "mutating", HEREDOC_BACKTICK),
+    ("while read a; do echo $a; done <<E\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
+    ("f() { cat <<E\n`sudo id`\nE\n}", "session-altering", HEREDOC_BACKTICK),
+    # A script the gate reads: given with -c, or as literal stdin.
+    (f"{CLEAN_BASH} -c '{NESTED_SUDO}'", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} -c 'cat <<E\n`sudo id >&3`\nE'", "destructive", HEREDOC_BACKTICK),
+    (f"{CLEAN_BASH} <<< '{NESTED_SUDO}'", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} <<'E'\n{NESTED_SUDO}\nE", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} <<'E'\ncat <<F\n`sudo id`\nF\nE", "destructive", HEREDOC_BACKTICK),
+    # The accepted cost (spec §5). A harmless command:
+    ("echo `basename \\`pwd\\``", "mutating", NESTED_BACKTICK),
+    ("cat <<E\n`date`\nE", "mutating", HEREDOC_BACKTICK),
+    # A backtick that is only text; bash runs nothing there:
+    ("echo `echo '\\`'`", "mutating", NESTED_BACKTICK),
+    ("cat <<E\nrun \\`make\\` now\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\nHi $USER, use \\`make\\` now\nE", "mutating", HEREDOC_BACKTICK),
+    # A delimiter quoted in some other way than 'E' or "E"; bash takes the body literally:
+    ("cat <<\\E\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<-\\E\n\tuse `make` now\n\tE", "mutating", HEREDOC_BACKTICK),
+    ('cat <<E"F"\nuse `make` now\nEF', "mutating", HEREDOC_BACKTICK),
+    ("cat <<$'E'\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+    # A backtick inside a `$(…)` in the body, which the gate does read:
+    ("cat <<E\n$(echo `date`)\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\n$(echo `sudo id`)\nE", "privileged", HEREDOC_BACKTICK),
+    # Also redirected to a file, which is rejected on its own:
+    ("cat <<E > README\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+]
+
+# (command, class, findings of the walker, every other reason). Typed, none of these is
+# rejected; a proposal is rejected when the walker reports a finding.
+BACKTICK_UNCHANGED = [
+    (f"{CLEAN_BASH} <<'E'\necho hi\nE", "destructive", (), (OPAQUE, NA)),
+    # Partial evidence (decision B′) ignores a text the walk does not trust.
+    (f"bash -c '{NESTED_SUDO} $x'", "destructive", (), (NA, OPAQUE)),
+    ("bash -c 'cat <<F\n`sudo id`\nF\nsudo -S $x'", "destructive", (), (NA, OPAQUE)),
+    # Text the gate does not read.
+    (f"bash -c '{NESTED_SUDO}'", "destructive", (), (NA, OPAQUE)),
+    # One level of backticks, or `$(…)`.
+    ("echo `date`", "mutating", (), (NA,)),
+    ("echo $(id) `pwd`", "mutating", (), (NA,)),
+    ("echo $(echo $(date))", "mutating", (), (NA,)),
+    ("cat <<E\n$(date)\nE", "mutating", (), (NA,)),
+    # Backticks that are only text, which the walker does not report.
+    ("cat <<'E'\n`date`\nE", "mutating", (), (NA,)),
+    ('cat <<"E"\n`date`\nE', "mutating", (), (NA,)),
+    ("echo '`echo \\`x\\``'", "mutating", (), (NA,)),
+    ("ls # `echo \\`x\\``", "mutating", (), (NA,)),
+    # The inner command is already shown.
+    (
+        "echo `id` `sudo id`",
+        "privileged",
+        ("backtick substitutions the parser merged into one",),
+        (
+            "command word is not a literal: id` `sudo",
+            "unreadable command word",
+            "requests elevation",
+            NA,
+        ),
+    ),
+    (
+        "echo `echo \\$(sudo id)`",
+        "privileged",
+        (
+            "backslash bash removes in a backtick substitution before parsing it",
+            "syntax error",
+        ),
+        ("requests elevation", NA),
+    ),
+    # Every other finding leaves typed input confirmable.
+    ("if true; then", "mutating", ("missing token",), (NA,)),
+    (
+        "echo a\\\nb",
+        "mutating",
+        ("backslash-newline", "arithmetic on a value the walker cannot prove is a number"),
+        (NA,),
+    ),
+    ("ls ?(a)", "mutating", ("syntax error", "extglob pattern"), (NA,)),
+    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA,)),
+]
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("command,cls,finding", BACKTICK_REJECTED)
+def test_backtick_findings_are_rejected(command, cls, finding, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == (cls, True), result
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    assert f"{prefix}: {finding}" in result.reasons, result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("command,cls,findings,others", BACKTICK_UNCHANGED)
+def test_other_backticks_and_findings_are_unchanged(command, cls, findings, others, origin):
+    result = classify(command, origin)
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    assert result.reasons == (*(f"{prefix}: {f}" for f in findings), *others), result
+    assert (result.cls, result.rejected) == (cls, bool(findings) and origin == "proposal"), result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_backtick_in_a_substitution_the_gate_reads_keeps_its_reasons(origin):
+    # The here-doc finding is reported for a backtick anywhere in the body, so the command
+    # can be shown and the input rejected as well.
+    result = classify("cat <<E\n$(echo `sudo id`)\nE", origin)
+    assert result.rejected and "requests elevation" in result.reasons, result
+
+
 # --- Rule 2 --------------------------------------------------------------------------
 
 
@@ -541,6 +670,249 @@ def test_rule3_stdin_sources():
     # `exec` with no redirect does not, and neither does a bare redirect.
     assert stdin_of("exec; cat")["cat"] == ("terminal", None)
     assert stdin_of("PATH=x >/dev/null")[""][0] == "unknown"  # untrusted (MISSING)
+
+
+def test_rule3_stdin_of_issue_212():
+    assert stdin_of("coproc sudo tee /x")["coproc"][0] == "unknown"
+    assert stdin_of("echo hi | sudo tee /etc/y </dev/stdin")["sudo"][0] == "unknown"
+
+
+# --- §5: a redirect that proves nothing keeps the refusal of a feed (#212) -------------
+
+FEED = "forbidden stdin feed"
+ELEVATES = "requests elevation"
+DEV_FD = "redirection rejected (target is under /dev, /proc or /sys): </dev/fd/0"
+both_origins = pytest.mark.parametrize("origin", ["typed", "proposal"])
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo hi | sudo tee /etc/y </dev/stdin",
+        "echo hi | sudo tee /etc/y <//dev/stdin",
+        "echo hi | sudo tee /etc/y <&0",
+        "echo hi | sudo tee /etc/y 0<&0",
+        "echo hi | sudo tee /etc/y <stdin",
+        "echo hi | sudo tee /etc/y <fd/0",
+        "echo hi | sudo true 2<&0 </dev/stderr",
+        "echo hi | { sudo tee /etc/y; } </dev/stdin",
+        "echo hi | { sudo tee /etc/y </dev/stdin; }",
+        "echo hi | (sudo tee /etc/y </dev/stdin)",
+        "echo hi | env sudo tee /etc/y </dev/stdin",
+        "echo hi | doas id </dev/stdin",
+        "sudo tee /etc/y <<< hi </dev/stdin",
+        "sudo tee /etc/y <<E </dev/stdin\nhi\nE",
+        # `exec` with a redirect leaves the walk no stdin for any command on the line. The
+        # command that it starts still reads the pipe, and so does the one beside it.
+        "echo hi | exec sudo tee /etc/y </dev/stdin",
+        "echo hi | exec sudo tee /etc/y <&0",
+        "echo hi | exec sudo tee /etc/y 2>/dev/null",
+        "echo hi | (exec sudo tee /etc/y </dev/stdin)",
+        "echo hi | { exec sudo tee /etc/y; } </dev/stdin",
+        "echo hi | command exec sudo ls </dev/stdin",
+        "echo hi | exec env sudo ls <&0",
+        "echo hi | exec -a x sudo ls </dev/stdin",
+        "echo hi | exec -c sudo ls </dev/stdin",
+        "echo hi | exec -- sudo ls </dev/stdin",
+        "echo hi | exec -cla x -- sudo ls </dev/stdin",
+        "echo hi | exec -ax sudo ls </dev/stdin",
+        "echo hi | exec -a -- sudo ls </dev/stdin",
+        'echo hi | exec -a "$n" sudo ls </dev/stdin',
+        # Bash rejects these options, or does so when `$n` is empty. Then it drops the redirect of
+        # `exec`, and `sudo` reads the pipe.
+        "echo hi | { exec -a </etc/hostname; sudo ls; }",
+        "echo hi | { exec -z </etc/hostname; sudo ls; }",
+        "echo hi | { exec -a $n </etc/hostname; sudo ls; }",
+        'echo hi | { exec -a"$n" </etc/hostname; sudo ls; }',
+        'echo hi | { exec -a "$@" </etc/hostname; sudo ls; }',
+        'echo hi | { exec -a "${@:1}" </etc/hostname; sudo ls; }',
+        'echo hi | { exec -a "${a[@]}" </etc/hostname; sudo ls; }',
+        'echo hi | { exec -a "${!x@}" </etc/hostname; sudo ls; }',
+        # With one of those inside another expansion, the number of arguments is not proven.
+        'echo hi | { exec -a "${x+$@}" </etc/hostname; sudo ls; }',
+        'echo hi | { exec -a "${x-${@}}" </etc/hostname; sudo ls; }',
+        'echo hi | "exec" sudo ls </dev/stdin',
+        "echo hi | e\\xec sudo ls </dev/stdin",
+        'echo hi | command ex"ec" sudo ls </dev/stdin',
+        "echo hi | exec sudo ls 2<<E </dev/stdin\nx\nE",
+        "exec sudo tee /etc/y <<<hi </dev/stdin",
+        "echo hi | sudo ls; exec ls 2>/dev/null",
+        # The feed expands something.
+        "sudo tee /etc/y <<<$x </dev/stdin",
+        "sudo tee /etc/y <<E </dev/stdin\n$x\nE",
+        # A here-document on descriptor 2 that reaches descriptor 0.
+        "sudo true 2<<E </dev/stderr\nhi\nE",
+        "sudo true 2<<E <fd/2\nhi\nE",
+        "sudo true 2<<E 0<&2 </dev/stdin\nhi\nE",
+        "sudo true 2<<E 0<&2 0<&0-\nhi\nE",
+        # Descriptor 0 is moved, or the target cannot be read.
+        "echo hi | sudo ls 0<&0-",
+        "echo hi | sudo ls 2<&0- </dev/stderr",
+        "echo hi | sudo ls <$f",
+        'echo hi | sudo ls <"$(cat x)"',
+        # Which redirects stand together on a group. Bytes, not characters, place them, and a
+        # target can hold a group of its own.
+        "echo ä | { sudo ls <&0; } 2>/dev/null </dev/stdin",
+        "echo hi | if true; then sudo ls; fi </dev/stdin",
+        "echo hi | { sudo ls; } 2<&0 </etc/hostname <&2",
+        'echo hi | { sudo ls; } </dev/stdin >"$( { ls; } </etc/hostname )"',
+        # A here-document or here-string on a group takes the place of the pipe. It is a feed too.
+        "echo hi | { sudo ls; } <<E\nx\nE",
+        "echo hi | { sudo ls; } << 'E' </dev/stdin\nx\nE",
+        "echo hi | if true; then sudo ls; fi <<<x",
+        # Other places for the pipe.
+        'echo "$(echo hi | sudo ls </dev/stdin)"',
+        "tee >(sudo ls </dev/stdin)",
+        "cat <<E | sudo ls </dev/stdin\nx\nE",
+        "cat << E | sudo ls </dev/stdin\nx\nE",
+        "cat << 'E' | exec sudo ls </dev/stdin\nx\nE",
+        # Another command on the line has such redirects and no command word.
+        "x=1 0<&0; echo hi | sudo ls </dev/stdin",
+        # The grammar reads the first command only as it is written, so the two walks do not
+        # match. Then an unproven stdin counts as the feed.
+        "0<&0 <<E <&0 cat\nx\nE\necho hi | sudo ls </dev/stdin",
+    ],
+)
+def test_unproven_redirect_keeps_the_feed_refusal(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert {FEED, ELEVATES} <= set(result.reasons), result
+    assert not has_reason(result, COULD_NOT), result
+
+
+@both_origins
+def test_unproven_redirect_rejected_for_its_path_keeps_both_reasons(origin):
+    result = classify("echo hi | sudo tee /etc/y </dev/fd/0", origin)
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert {FEED, ELEVATES, DEV_FD} <= set(result.reasons), result
+
+
+@both_origins
+def test_exec_with_an_indirect_name_stays_rejected(origin):
+    # `"${!r}"` gives no argument when `r` is `@`. The walker trusts no line that holds it, so
+    # this one is rejected before the gate asks for a feed.
+    result = classify('echo hi | { exec -a "${!r}" </etc/hostname; sudo ls; }', origin)
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert ELEVATES in result.reasons and has_reason(result, "unparseable"), result
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command,cls,rejected,reasons",
+    [
+        *(
+            (command, "privileged", False, {NA, ELEVATES})
+            for command in (
+                # No feed on the line.
+                "sudo ls",
+                "sudo ls <&0",
+                "sudo tee /etc/y </dev/stdin",
+                "sudo tee /etc/y <stdin",
+                # Another stdin is proven, also by a group.
+                "echo hi | sudo tee /etc/y </etc/hostname",
+                "echo hi | sudo tee /etc/y </dev/null",
+                "echo hi | sudo tee /etc/y <&-",
+                "echo hi | { sudo tee /etc/y; } </etc/hostname",
+                # A copy of a descriptor that is not the feed.
+                "sudo true 0<&2 2<<EOF\ndata\nEOF",
+                # A here-document on descriptor 2, and descriptor 0 stays what it was.
+                "sudo true 2<<E </dev/stdin\nhi\nE",
+                "sudo true 2<<E <&0\nhi\nE",
+                # The feed goes to another command.
+                "echo hi | cat </dev/stdin; sudo ls </dev/stdin",
+                "echo hi | cat; sudo ls </dev/stdin",
+                "echo hi | cat; sudo ls 0<&0",
+                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
+                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
+                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
+            )
+        ),
+        *(
+            (command, "privileged", False, {NA, ELEVATES, "session builtin"})
+            for command in (
+                "exec 2>/dev/null; sudo ls",
+                "exec sudo ls </dev/stdin",
+                "echo hi | exec sudo ls </etc/hostname",
+                "echo hi | cat; exec sudo ls </dev/stdin",
+                "echo hi | cat; e\\xec sudo ls </dev/stdin",
+                'echo hi | cat; "exec" sudo ls </dev/stdin',
+                "echo hi | cat; ex''ec sudo ls 2>/dev/null",
+                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
+                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
+                # A lone `exec` puts its redirects on the shell, also when it has options.
+                "echo hi | { exec </etc/hostname; sudo ls; }",
+                "echo hi | { exec -- </etc/hostname; sudo ls; }",
+                "echo hi | { exec -c </etc/hostname; sudo ls; }",
+                "echo hi | { exec -a x </etc/hostname; sudo ls; }",
+                "echo hi | { exec -l -cax </etc/hostname; sudo ls; }",
+                "echo hi | { exec -cla x -- </etc/hostname; sudo ls; }",
+                "echo hi | { exec -a -- </etc/hostname; sudo ls; }",
+                'echo hi | { exec -a "$n" </etc/hostname; sudo ls; }',
+                # An `!` or `@` that does not make the NAME of `-a` vanish.
+                'echo hi | { exec -a "job-$!" </dev/null; sudo ls; }',
+                'echo hi | { exec -a "${USER:-name@example}" </dev/null; sudo ls; }',
+                'echo hi | { exec -a "${n@Q}$(id -un)@h!" </dev/null; sudo ls; }',
+                "echo hi | { exec -a $'job@1!' </dev/null; sudo ls; }",
+                "echo hi | (exec -a x </etc/hostname; sudo ls </dev/stdin)",
+            )
+        ),
+        ("echo hi | cat </dev/stdin", "mutating", False, {NA}),
+        ("sudo tee /etc/y </dev/fd/0", "privileged", True, {NA, ELEVATES, DEV_FD}),
+    ],
+)
+def test_redirect_without_a_kept_feed_changes_nothing(command, cls, rejected, reasons, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == (cls, rejected), result
+    assert set(result.reasons) == reasons, result
+
+
+LONG = "; ls" * 800  # more than half of the walker allowance
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command,cls",
+    [
+        # A `|` that is no pipe.
+        ("cat </dev/stdin" + LONG + " # |", "mutating"),
+        ("sudo ls </dev/stdin" + LONG + " # | >(", "privileged"),
+        ("echo '| >('; sudo ls </dev/stdin" + LONG, "privileged"),
+        ("sudo ls </dev/stdin || true" + LONG, "privileged"),
+        ("case x in a|b) sudo ls </dev/stdin;; esac" + LONG, "privileged"),
+        ("cat <<E\na|b\nE\nsudo ls </dev/stdin" + LONG, "privileged"),
+        # A pipe, but no command that §5 names, or one whose stdin is proven.
+        ("echo hi | cat </dev/stdin" + LONG, "mutating"),
+        ("echo hi | sudo ls </etc/hostname" + LONG, "privileged"),
+    ],
+)
+def test_only_a_pipe_and_an_elevating_command_cost_a_second_walk(command, cls, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == (cls, False), result
+    assert not has_reason(result, COULD_NOT), result
+
+
+def test_the_second_walk_spends_the_walker_allowance():
+    result = classify("echo hi | sudo ls </dev/stdin" + LONG)
+    assert result.rejected and has_reason(result, COULD_NOT), result
+    assert has_reason(result, "work budget"), result
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command,reasons",
+    [
+        ("PATH=/tmp/evil $(true)", ["assignment to PATH"]),
+        ("LD_PRELOAD=/tmp/x.so $empty", ["assignment to LD_PRELOAD"]),
+        ("coproc sudo tee /x", [ELEVATES, "coproc, whose command runs in a subshell"]),
+    ],
+)
+def test_facts_of_issue_212(command, reasons, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", origin == "proposal"), result
+    for reason in reasons:
+        assert has_reason(result, reason), (reason, result)
+    assert not has_reason(result, "prefix assignment"), result
 
 
 def test_words_next_to_redirects_are_kept():

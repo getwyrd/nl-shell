@@ -68,7 +68,7 @@ lands, it is canonical and this table points to it.
 | **Control channel** | The pipe on fd 3 the PTY session writes start/done records and snapshots to; printed text can't reach it (ADR-0014) |
 | **Confirm** | The user's explicit yes (or edit) before a non-read-only command runs |
 | **Correction pair** | Training pair mapping an outdated habit to the target's way (initially 26.04) |
-| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves or its hooks were changed: no further command is sent to the session until it is restarted |
+| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves, its hooks were changed or another session check fails: no further command is sent to the session until it is restarted. A session also starts degraded when `~/.bashrc` left it in a state the checks cannot work with, such as a disabled builtin that the hooks use. If `~/.bashrc` keeps a usable first snapshot from arriving (by disabling `printf`, for example), starting fails with an error and there is no session. If the kernel allows TIOCSTI, nl-shell refuses before bash starts: the session is degraded and has no bash process |
 | **Execution filter** | Keeping a training pair only if its command ran correctly in a fresh snapshot of the target's VM (initially 26.04) |
 | **GGUF** | llama.cpp's model file format; one format for every GPU vendor |
 | **Grounded generation** | The teacher writes training pairs from a tool's real man page, not from memory |

@@ -6,10 +6,12 @@ ADR-0021 §2) with a pipe as fd 3, the control channel (spec
 confirmed command (§5) and returns its status, ``PIPESTATUS``, output and snapshot. Status
 and completion come only from control-channel records, never from text on the PTY.
 
-A protocol violation puts the session in degraded mode (§4.2) until ``restart()``; while
-degraded nothing more is written to the PTY (§4.3). ``run(…, terminal=…)`` hands the
-real terminal to the command (§6, ``nl_shell.session_terminal``); the REPL is later work
-(#78). The prompt rule reads Linux ``/proc``.
+If the kernel allows TIOCSTI, no bash is started: the session is degraded, without a
+process. A protocol violation puts the session in degraded mode (§4.2) until
+``restart()``; while degraded nothing more is written to the PTY (§4.3).
+``run(…, terminal=…)`` hands the real terminal to the command (§6,
+``nl_shell.session_terminal``); the REPL is later work (#78). The prompt rule reads Linux
+``/proc``.
 
 Between commands a thread of the session keeps reading the PTY (§6.6). What a background
 job writes once bash waits for its next line is held in a bounded buffer
@@ -38,6 +40,7 @@ from typing import Callable
 
 import ptyprocess
 
+from nl_shell import render
 from nl_shell.pty_protocol import (
     MAX_RECORD,
     PASTE_END,
@@ -91,8 +94,10 @@ HOOK_STATE_VARS = (
 # functions, PS0 and nl-shell's PROMPT_COMMAND element, plus `builtin` itself (the rcfile
 # lists them quoted, so the list never reads as a call). H lists which of them are disabled, so
 # `enable -n` of one degrades at that command's snapshot; other disabled builtins are only
-# reported in B. Disabling `printf`, `builtin` or `set` stops the hooks writing records at
-# all; the prompt rule then degrades the session ("no done record").
+# reported in B. A command that disables `printf`, `builtin` or `set` stops the hooks writing
+# records at all; the prompt rule then degrades the session ("no done record"). One that
+# ~/.bashrc disabled is the same in every H, so the baseline is checked for it
+# (`_blind_builtins`); if no usable baseline arrives, `Session.start` raises instead.
 HOOK_BUILTINS = (
     ":",
     "alias",
@@ -160,9 +165,10 @@ _V_VARS = (
 #   variables except history-size, the key bindings of the five keymaps, and history
 #   expansion. Every `$( … )` in the hooks keeps stderr, so a failing builtin never yields a
 #   baseline-matching empty value. If a hook function's first `\builtin set` fails (`set`
-#   or `builtin` disabled) it returns, so no record is written and the prompt rule fires
-#   (a plain `return`: with `builtin` disabled `\builtin return` would fail too, and every
-#   later `\builtin` would run bash's command-not-found handler).
+#   or `builtin` disabled) it returns, so no record is written: after a command the prompt
+#   rule fires, at start no baseline arrives and `Session.start` raises (a plain `return`:
+#   with `builtin` disabled `\builtin return` would fail too, and every later `\builtin`
+#   would run bash's command-not-found handler).
 # - the terminal settings are not bash state: nl-shell reads them from outside (spec §3).
 # - last before E, `__nls_snap` drains bash's stdin (`read -N`, non-canonical, so a partial
 #   line goes too) until 50 ms pass with nothing to read: input forwarded while the command
@@ -380,6 +386,10 @@ _UNPINNED_NAMES = {_UNPINNED + name for name in _PINNED}
 # expansion). It is checked on the value itself, because the sentinel above needs `eval`,
 # which ~/.bashrc can disable. A value `declare -p` shows in `$'…'` form fails it too.
 _PS4_SAFE = r'declare -\S*r\S* PS4(="[^"$`\\]*")?'
+
+# One line of B (`enable -n`). With `enable` disabled B holds bash's error text instead,
+# which never matches.
+_DISABLED_LINE = r"enable -n (\S+)"
 
 _TERMIOS_FIELDS = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
 
@@ -630,8 +640,8 @@ class Session:
         ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd`` and ``fdinfo``
         are read (the prompt rule, the stopped check and the outside checks, §3-§4.2); if
         one cannot be read the session degrades with a reason naming the file.
-        ``tiocsti_path`` is read once at start: unless it holds ``0`` the session starts
-        degraded.
+        ``tiocsti_path`` is read before bash is started, at the start and at every
+        restart: unless it holds ``0`` no bash is started and the session is degraded.
         """
         if max_output < 1:
             raise ValueError("max_output must be at least 1")
@@ -646,6 +656,9 @@ class Session:
         self._dimensions = dimensions
         self._on_record = on_record
         self._proc: ptyprocess.PtyProcess | None = None
+        # Open, but bash was not started because of a system setting (§4.2). Tells this
+        # session without a process from a closed one.
+        self._refused = False
         self._ctl: int | None = None
         self._ctl_open = False
         self._rcdir: str | None = None
@@ -666,8 +679,14 @@ class Session:
 
     @classmethod
     def start(cls, *, timeout: float = 10.0, **kwargs) -> "Session":
-        """Start bash and wait for the baseline snapshot (§1, §3). Raises if that fails; a
-        session that cannot apply the prompt rule is returned degraded."""
+        """Check that the kernel does not allow TIOCSTI (§4.2), then start bash and wait
+        for the baseline snapshot (§1, §3). Raises, and returns no session, if starting
+        bash fails or no usable baseline arrives: :class:`SessionTimeout` if it is not
+        complete within ``timeout`` (a ~/.bashrc that disables ``printf``, say),
+        :class:`SessionDegraded` if it breaks the protocol or bash exits. If the TIOCSTI
+        check fails, the session is returned degraded with no bash: ``pid``, ``baseline``
+        and ``snapshot`` are None. A session whose baseline fails a start check, or that
+        cannot apply the prompt rule, is returned degraded too, with its bash."""
         session = cls(**kwargs)
         try:
             session._spawn(timeout)
@@ -677,8 +696,9 @@ class Session:
         return session
 
     def restart(self, timeout: float = 10.0) -> None:
-        """Fresh bash, fresh baseline, not degraded. Restoring the cwd and logging the
-        restart (spec §4.4-§4.5) land with #121."""
+        """End the old bash, then start again as :meth:`start` does: fresh bash, fresh
+        baseline, not degraded, or degraded with no bash if the kernel allows TIOCSTI now.
+        Restoring the cwd and logging the restart (spec §4.4-§4.5) land with #121."""
         self.close()
         self._tracker = ProtocolTracker(self._on_record)
         try:
@@ -692,6 +712,7 @@ class Session:
         output still waiting stays takeable."""
         self._stop_background()  # before the PTY fd is closed and its number reused
         self._background.take_control()  # this bash's records; a restart starts afresh
+        self._refused = False
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -712,6 +733,12 @@ class Session:
         self.close()
 
     def _spawn(self, timeout: float) -> None:
+        # Before bash exists: a waiting bash could already read input pushed into its
+        # terminal (§4.2).
+        self._check_tiocsti()
+        if self._tracker.degraded:
+            self._refused = True
+            return
         self._rcdir = tempfile.mkdtemp(prefix="nl-shell-session-")
         rcfile = os.path.join(self._rcdir, "rc.bash")
         token = secrets.token_hex(16)
@@ -759,7 +786,6 @@ class Session:
         # Fail closed at start if the prompt rule cannot be applied (§4.2 third trigger).
         if self._wait_for_prompt() and not self._check_stopped():
             self._prompt_baseline()
-        self._check_tiocsti()
         self._start_background()
 
     def _start_checks(self) -> None:
@@ -804,6 +830,13 @@ class Session:
             self._tracker.degrade(
                 "PS1 or PS2 could not be reset after ~/.bashrc (readonly, or another"
                 " attribute): bash expands it after the snapshot, before readline"
+            )
+        elif blind := _blind_builtins(baseline):
+            self._tracker.degrade(
+                "after ~/.bashrc nl-shell's hooks cannot use the builtin "
+                + " or ".join(f"'{name}'" for name in blind)
+                + " (disabled with enable -n?): a later change to the session could go"
+                " unseen"
             )
 
     def _remove_rcfile(self) -> None:
@@ -910,8 +943,7 @@ class Session:
         ``S``, before its ``D``); else return ``False``. At a prompt it would make bash
         send an unrequested ``D``. One that races the command's end degrades the session.
         """
-        if self._proc is None:
-            raise SessionError("the session is closed")
+        self._raise_if_closed()
         if self._tracker.phase is not Phase.RUNNING:
             return False
         _write_all(self._proc.fd, b"\x03")
@@ -931,8 +963,7 @@ class Session:
         the command's own run degraded the session), or :class:`SessionTimeout`.
         """
         data = check_command(command)
-        if self._proc is None:
-            raise SessionError("the session is closed")
+        self._raise_if_closed()
         self._raise_if_degraded()
 
         # The PTY is this thread's again until the command ends (§6.6).
@@ -978,6 +1009,10 @@ class Session:
             # command still prints, and the prompt, come before bash is seen waiting for a
             # line and are dropped, as the next run's drain always dropped them.
             self._start_background()
+
+    def _raise_if_closed(self) -> None:
+        if self._proc is None and not self._refused:
+            raise SessionError("the session is closed")
 
     def _raise_if_degraded(self) -> None:
         if self._tracker.degraded:
@@ -1354,6 +1389,8 @@ class Session:
                     target = os.readlink(path)
                 except OSError:
                     target = "unknown"
+                # A file name is untrusted: it must not reach a terminal raw (#165).
+                target = render.escape(target, backslash=True, one_line=True)
                 self._tracker.degrade(
                     f"the shell's fd {fd} is not what it was at the first prompt"
                     f" (now {target})",
@@ -1385,10 +1422,8 @@ class Session:
         return False
 
     def _check_tiocsti(self) -> None:
-        """Start degraded unless ``tiocsti_path`` holds ``0``: otherwise another process
-        could push bytes into the session's terminal input (TIOCSTI)."""
-        if self._tracker.degraded:
-            return
+        """Degrade unless ``tiocsti_path`` holds ``0``: otherwise another process could
+        push bytes into the session's terminal input (TIOCSTI). Needs no bash."""
         path = self.tiocsti_path
         try:
             with open(path, encoding="ascii") as fh:
@@ -1461,6 +1496,23 @@ class Session:
             self._tracker.eof()
             return []
         return self._tracker.feed(data)
+
+
+def _blind_builtins(baseline: Snapshot) -> list[str]:
+    """The hook builtins that did not work, or are not shown to have worked, when the
+    baseline was taken. Whatever they read then failed the same way as it will in every
+    later snapshot, so comparing ``H`` with the baseline would never show a change.
+
+    ``enable`` and ``compgen`` can be disabled themselves, so each is judged by its own
+    output: every line of ``B`` must be an ``enable -n`` line, and ``F`` (`compgen -A
+    function`) must list nl-shell's own hook. ``B`` then names the others."""
+    blind = set()
+    for line in baseline.disabled_builtins.splitlines():
+        match = re.fullmatch(_DISABLED_LINE, line)
+        blind.add(match[1] if match else "enable")
+    if "__nls_snap" not in baseline.functions:
+        blind.add("compgen")
+    return sorted(blind.intersection(HOOK_BUILTINS))
 
 
 def _pty_slave_rdev(master_fd: int) -> int | None:
