@@ -1888,3 +1888,105 @@ def test_bashrc_functrace_starts_degraded(start_session, monkeypatch, setting):
     assert session.degraded
     _assert_refused_unsent(session, pty_writes, "echo hello")
     assert "functrace" in session.degraded_reason
+
+
+# ---- (#173) a ~/.bashrc that disables a builtin the hooks use --
+
+# With these disabled no usable baseline may arrive, so Session.start may raise: only the
+# exception named here (`return`: only if a prompt hook such as VTE's needs it).
+_NO_BASELINE_BUILTINS = {
+    "declare": "SessionDegraded",
+    "printf": "SessionTimeout",
+    "return": "SessionTimeout",
+    "set": "SessionTimeout",
+    "builtin": "SessionTimeout",
+}
+_BLIND_START_BUILTINS = (
+    ":", "alias", "bind", "compgen", "enable", "eval", "jobs", "read", "shift", "shopt",
+    "trap",
+)
+
+
+def test_blind_start_builtins_and_the_raising_ones_are_all_hook_builtins():
+    names = [*_BLIND_START_BUILTINS, *_NO_BASELINE_BUILTINS]
+    assert sorted(names) == sorted(_session_module().HOOK_BUILTINS)
+
+
+@pytest.mark.parametrize("name", _BLIND_START_BUILTINS)
+def test_bashrc_disabling_a_hook_builtin_starts_degraded(start_session, monkeypatch, name):
+    _write_bashrc(f"enable -n {name}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    session, _ = start_session()
+    assert session.degraded
+    assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize("name, raised", _NO_BASELINE_BUILTINS.items(),
+                         ids=_NO_BASELINE_BUILTINS)
+def test_bashrc_disabling_a_record_builtin_never_starts_healthy(start_session, monkeypatch,
+                                                                name, raised):
+    _write_bashrc(f"enable -n {name}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    try:
+        session, _ = start_session()
+    except getattr(_session_module(), raised):  # any other exception fails the test
+        return
+    assert session.degraded
+    assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize(
+    "names, named",
+    [("compgen enable", ["compgen", "enable"]), ("compgen alias", ["compgen", "alias"])],
+    ids=["compgen-enable", "compgen-alias"],
+)
+def test_bashrc_disabling_the_builtins_that_list_disabled_ones(start_session, monkeypatch,
+                                                               names, named):
+    _write_bashrc(f"enable -n {names}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    session, _ = start_session()
+    assert session.degraded
+    for name in named:
+        assert f"'{name}'" in session.degraded_reason
+    _assert_refused_unsent(session, pty_writes, "echo hello")
+
+
+@pytest.mark.parametrize(
+    "disabled, first, second",
+    [
+        ("compgen", "alias zz='touch MARK'; enable -n alias", "zz"),
+        ("alias", "BASH_ALIASES[zz]='touch MARK'", "zz"),
+        ("trap", "enable trap; trap 'touch MARK' DEBUG; enable -n trap", "true"),
+        ("bind", "enable bind; bind -x '\"\\C-m\": \"touch MARK\"'; enable -n bind", "true"),
+    ],
+    ids=["compgen", "alias", "trap", "bind"],
+)
+def test_bashrc_disabled_builtin_cannot_hide_a_change(start_session, monkeypatch, tmp_path,
+                                                      disabled, first, second):
+    _write_bashrc(f"enable -n {disabled}\n")
+    pty_writes = _spy_on_pty_writes(monkeypatch)
+    marker = tmp_path / "MARK"
+    session, _ = start_session()
+    # The commands run before the asserts: on a session that starts healthy they show the harm.
+    pty_writes.clear()
+    outcomes = [_try_run(session, first), _try_run(session, second)]
+    time.sleep(0.2)
+    assert not marker.exists()
+    assert session.degraded
+    assert pty_writes == []
+    assert all(isinstance(o, _session_module().SessionDegraded) for o in outcomes)
+
+
+@pytest.mark.parametrize(
+    "bashrc",
+    ["enable -n echo\n", "compgen() { :; }\n", "alias compgen=:\n"],
+    ids=["other-builtin", "function", "alias"],
+)
+def test_bashrc_not_touching_a_hook_builtin_starts_healthy(start_session, bashrc):
+    _write_bashrc(bashrc)
+    session, _ = start_session()
+    assert not session.degraded, session.degraded_reason
+    assert _run(session, "printf 'hello\\n'").text == "hello\n"
+    assert not session.degraded, session.degraded_reason

@@ -94,8 +94,10 @@ HOOK_STATE_VARS = (
 # functions, PS0 and nl-shell's PROMPT_COMMAND element, plus `builtin` itself (the rcfile
 # lists them quoted, so the list never reads as a call). H lists which of them are disabled, so
 # `enable -n` of one degrades at that command's snapshot; other disabled builtins are only
-# reported in B. Disabling `printf`, `builtin` or `set` stops the hooks writing records at
-# all; the prompt rule then degrades the session ("no done record").
+# reported in B. A command that disables `printf`, `builtin` or `set` stops the hooks writing
+# records at all; the prompt rule then degrades the session ("no done record"). One that
+# ~/.bashrc disabled is the same in every H, so the baseline is checked for it
+# (`_blind_builtins`); if no usable baseline arrives, `Session.start` raises instead.
 HOOK_BUILTINS = (
     ":",
     "alias",
@@ -163,9 +165,10 @@ _V_VARS = (
 #   variables except history-size, the key bindings of the five keymaps, and history
 #   expansion. Every `$( … )` in the hooks keeps stderr, so a failing builtin never yields a
 #   baseline-matching empty value. If a hook function's first `\builtin set` fails (`set`
-#   or `builtin` disabled) it returns, so no record is written and the prompt rule fires
-#   (a plain `return`: with `builtin` disabled `\builtin return` would fail too, and every
-#   later `\builtin` would run bash's command-not-found handler).
+#   or `builtin` disabled) it returns, so no record is written: after a command the prompt
+#   rule fires, at start no baseline arrives and `Session.start` raises (a plain `return`:
+#   with `builtin` disabled `\builtin return` would fail too, and every later `\builtin`
+#   would run bash's command-not-found handler).
 # - the terminal settings are not bash state: nl-shell reads them from outside (spec §3).
 # - last before E, `__nls_snap` drains bash's stdin (`read -N`, non-canonical, so a partial
 #   line goes too) until 50 ms pass with nothing to read: input forwarded while the command
@@ -383,6 +386,10 @@ _UNPINNED_NAMES = {_UNPINNED + name for name in _PINNED}
 # expansion). It is checked on the value itself, because the sentinel above needs `eval`,
 # which ~/.bashrc can disable. A value `declare -p` shows in `$'…'` form fails it too.
 _PS4_SAFE = r'declare -\S*r\S* PS4(="[^"$`\\]*")?'
+
+# One line of B (`enable -n`). With `enable` disabled B holds bash's error text instead,
+# which never matches.
+_DISABLED_LINE = r"enable -n (\S+)"
 
 _TERMIOS_FIELDS = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
 
@@ -673,10 +680,13 @@ class Session:
     @classmethod
     def start(cls, *, timeout: float = 10.0, **kwargs) -> "Session":
         """Check that the kernel does not allow TIOCSTI (§4.2), then start bash and wait
-        for the baseline snapshot (§1, §3). Raises if starting bash fails. If the check
-        fails, the session is returned degraded with no bash: ``pid``, ``baseline`` and
-        ``snapshot`` are None. A session that cannot apply the prompt rule is returned
-        degraded too, with its bash."""
+        for the baseline snapshot (§1, §3). Raises, and returns no session, if starting
+        bash fails or no usable baseline arrives: :class:`SessionTimeout` if it is not
+        complete within ``timeout`` (a ~/.bashrc that disables ``printf``, say),
+        :class:`SessionDegraded` if it breaks the protocol or bash exits. If the TIOCSTI
+        check fails, the session is returned degraded with no bash: ``pid``, ``baseline``
+        and ``snapshot`` are None. A session whose baseline fails a start check, or that
+        cannot apply the prompt rule, is returned degraded too, with its bash."""
         session = cls(**kwargs)
         try:
             session._spawn(timeout)
@@ -820,6 +830,13 @@ class Session:
             self._tracker.degrade(
                 "PS1 or PS2 could not be reset after ~/.bashrc (readonly, or another"
                 " attribute): bash expands it after the snapshot, before readline"
+            )
+        elif blind := _blind_builtins(baseline):
+            self._tracker.degrade(
+                "after ~/.bashrc nl-shell's hooks cannot use the builtin "
+                + " or ".join(f"'{name}'" for name in blind)
+                + " (disabled with enable -n?): a later change to the session could go"
+                " unseen"
             )
 
     def _remove_rcfile(self) -> None:
@@ -1479,6 +1496,23 @@ class Session:
             self._tracker.eof()
             return []
         return self._tracker.feed(data)
+
+
+def _blind_builtins(baseline: Snapshot) -> list[str]:
+    """The hook builtins that did not work, or are not shown to have worked, when the
+    baseline was taken. Whatever they read then failed the same way as it will in every
+    later snapshot, so comparing ``H`` with the baseline would never show a change.
+
+    ``enable`` and ``compgen`` can be disabled themselves, so each is judged by its own
+    output: every line of ``B`` must be an ``enable -n`` line, and ``F`` (`compgen -A
+    function`) must list nl-shell's own hook. ``B`` then names the others."""
+    blind = set()
+    for line in baseline.disabled_builtins.splitlines():
+        match = re.fullmatch(_DISABLED_LINE, line)
+        blind.add(match[1] if match else "enable")
+    if "__nls_snap" not in baseline.functions:
+        blind.add("compgen")
+    return sorted(blind.intersection(HOOK_BUILTINS))
 
 
 def _pty_slave_rdev(master_fd: int) -> int | None:
