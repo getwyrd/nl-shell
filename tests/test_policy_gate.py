@@ -329,6 +329,135 @@ def test_rule1_untrusted_redirects():
     assert {i.stdin.kind for i in layer.invocations} == {"unknown"}
 
 
+# --- §5: the two backtick findings that reject typed input too (#213) -----------------
+
+# The texts bashwalker gives. If a later version renames one, the typed cases below fail.
+NESTED_BACKTICK = "backtick substitution nested in a backtick substitution"
+HEREDOC_BACKTICK = "backtick in an unquoted here-doc body"
+NESTED_SUDO = "echo `echo \\`sudo id\\``"
+CLEAN_BASH = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
+OPAQUE = "runs code the gate cannot read"
+
+# (command, class, finding)
+BACKTICK_REJECTED = [
+    (NESTED_SUDO, "mutating", NESTED_BACKTICK),
+    ('echo "`echo \\`sudo id\\``"', "mutating", NESTED_BACKTICK),
+    ("x=`echo \\`sudo id\\``", "mutating", NESTED_BACKTICK),
+    (f"echo $({NESTED_SUDO})", "mutating", NESTED_BACKTICK),
+    ("cat <<< `echo \\`sudo id\\``", "mutating", NESTED_BACKTICK),
+    # Rejected for its redirect as well.
+    ("echo `echo \\`echo hi >&3\\``", "mutating", NESTED_BACKTICK),
+    ("cat <<E\n`sudo id >&3`\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\n`echo hi >&3`\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<-E\n\t`sudo id`\n\tE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E | wc -l\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
+    ("echo $(cat <<E\n`sudo id`\nE\n)", "mutating", HEREDOC_BACKTICK),
+    ("while read a; do echo $a; done <<E\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
+    ("f() { cat <<E\n`sudo id`\nE\n}", "session-altering", HEREDOC_BACKTICK),
+    # A script the gate reads: given with -c, or as literal stdin.
+    (f"{CLEAN_BASH} -c '{NESTED_SUDO}'", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} -c 'cat <<E\n`sudo id >&3`\nE'", "destructive", HEREDOC_BACKTICK),
+    (f"{CLEAN_BASH} <<< '{NESTED_SUDO}'", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} <<'E'\n{NESTED_SUDO}\nE", "destructive", NESTED_BACKTICK),
+    (f"{CLEAN_BASH} <<'E'\ncat <<F\n`sudo id`\nF\nE", "destructive", HEREDOC_BACKTICK),
+    # The accepted cost (spec §5). A harmless command:
+    ("echo `basename \\`pwd\\``", "mutating", NESTED_BACKTICK),
+    ("cat <<E\n`date`\nE", "mutating", HEREDOC_BACKTICK),
+    # A backtick that is only text; bash runs nothing there:
+    ("echo `echo '\\`'`", "mutating", NESTED_BACKTICK),
+    ("cat <<E\nrun \\`make\\` now\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\nHi $USER, use \\`make\\` now\nE", "mutating", HEREDOC_BACKTICK),
+    # A delimiter quoted in some other way than 'E' or "E"; bash takes the body literally:
+    ("cat <<\\E\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<-\\E\n\tuse `make` now\n\tE", "mutating", HEREDOC_BACKTICK),
+    ('cat <<E"F"\nuse `make` now\nEF', "mutating", HEREDOC_BACKTICK),
+    ("cat <<$'E'\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+    # A backtick inside a `$(…)` in the body, which the gate does read:
+    ("cat <<E\n$(echo `date`)\nE", "mutating", HEREDOC_BACKTICK),
+    ("cat <<E\n$(echo `sudo id`)\nE", "privileged", HEREDOC_BACKTICK),
+    # Also redirected to a file, which is rejected on its own:
+    ("cat <<E > README\nuse `make` now\nE", "mutating", HEREDOC_BACKTICK),
+]
+
+# (command, class, findings of the walker, every other reason). Typed, none of these is
+# rejected; a proposal is rejected when the walker reports a finding.
+BACKTICK_UNCHANGED = [
+    (f"{CLEAN_BASH} <<'E'\necho hi\nE", "destructive", (), (OPAQUE, NA)),
+    # Partial evidence (decision B′) ignores a text the walk does not trust.
+    (f"bash -c '{NESTED_SUDO} $x'", "destructive", (), (NA, OPAQUE)),
+    ("bash -c 'cat <<F\n`sudo id`\nF\nsudo -S $x'", "destructive", (), (NA, OPAQUE)),
+    # Text the gate does not read.
+    (f"bash -c '{NESTED_SUDO}'", "destructive", (), (NA, OPAQUE)),
+    # One level of backticks, or `$(…)`.
+    ("echo `date`", "mutating", (), (NA,)),
+    ("echo $(id) `pwd`", "mutating", (), (NA,)),
+    ("echo $(echo $(date))", "mutating", (), (NA,)),
+    ("cat <<E\n$(date)\nE", "mutating", (), (NA,)),
+    # Backticks that are only text, which the walker does not report.
+    ("cat <<'E'\n`date`\nE", "mutating", (), (NA,)),
+    ('cat <<"E"\n`date`\nE', "mutating", (), (NA,)),
+    ("echo '`echo \\`x\\``'", "mutating", (), (NA,)),
+    ("ls # `echo \\`x\\``", "mutating", (), (NA,)),
+    # The inner command is already shown.
+    (
+        "echo `id` `sudo id`",
+        "privileged",
+        ("backtick substitutions the parser merged into one",),
+        (
+            "command word is not a literal: id` `sudo",
+            "unreadable command word",
+            "requests elevation",
+            NA,
+        ),
+    ),
+    (
+        "echo `echo \\$(sudo id)`",
+        "privileged",
+        (
+            "backslash bash removes in a backtick substitution before parsing it",
+            "syntax error",
+        ),
+        ("requests elevation", NA),
+    ),
+    # Every other finding leaves typed input confirmable.
+    ("if true; then", "mutating", ("missing token",), (NA,)),
+    (
+        "echo a\\\nb",
+        "mutating",
+        ("backslash-newline", "arithmetic on a value the walker cannot prove is a number"),
+        (NA,),
+    ),
+    ("ls ?(a)", "mutating", ("syntax error", "extglob pattern"), (NA,)),
+    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA,)),
+]
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("command,cls,finding", BACKTICK_REJECTED)
+def test_backtick_findings_are_rejected(command, cls, finding, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == (cls, True), result
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    assert f"{prefix}: {finding}" in result.reasons, result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("command,cls,findings,others", BACKTICK_UNCHANGED)
+def test_other_backticks_and_findings_are_unchanged(command, cls, findings, others, origin):
+    result = classify(command, origin)
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    assert result.reasons == (*(f"{prefix}: {f}" for f in findings), *others), result
+    assert (result.cls, result.rejected) == (cls, bool(findings) and origin == "proposal"), result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_backtick_in_a_substitution_the_gate_reads_keeps_its_reasons(origin):
+    # The here-doc finding is reported for a backtick anywhere in the body, so the command
+    # can be shown and the input rejected as well.
+    result = classify("cat <<E\n$(echo `sudo id`)\nE", origin)
+    assert result.rejected and "requests elevation" in result.reasons, result
+
+
 # --- Rule 2 --------------------------------------------------------------------------
 
 
