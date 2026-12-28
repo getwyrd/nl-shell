@@ -6,6 +6,9 @@ command between sending the paste and its ``D`` record:
 - the real terminal is put in raw mode and every byte typed on it goes to the PTY master
   unchanged; no forwarded byte is logged, captured or kept (§6.1). Bytes typed before the
   paste are discarded, and bytes still queued in nl-shell when ``D`` arrives are dropped;
+- the copy of PTY output goes through :class:`OutputFilter`, which takes out what must not
+  reach a real terminal (clipboard and title strings, requests the terminal answers,
+  concealed text); the capture stays raw;
 - PTY output is copied to the real terminal and captured, except on the alternate screen:
   capture stops on ``ESC [?1049h``, ``ESC [?47h`` or ``ESC [?1047h`` and resumes only on
   the reset of the same mode, wherever the mode appears in the sequence (§6.2). The copy
@@ -43,7 +46,7 @@ import threading
 import time
 import tty
 
-__all__ = ["Terminal"]
+__all__ = ["OutputFilter", "Terminal"]
 
 # Forwarded input goes to the session master in writes of at most this many bytes, and the
 # control channel is checked before every one of them (the brief of #102).
@@ -134,6 +137,297 @@ class _AltScreen:
         return held if self.mode is None else b""
 
 
+# ----- what of a command's output may reach the real terminal (§6.2, #163) --
+#
+# The filter sends only text and complete escape sequences. One that is cut short by another
+# control, or that no terminal defines, has no effect there and is dropped whole: if its
+# start were sent, the text after a removed sequence could complete it (``ESC [``, a removed
+# ``ESC [6n``, then the text ``6n``).
+
+# The longest string or sequence the filter removes or waits for, from the first byte of
+# its introducer to the last of its end. Past it the filter is back in ordinary text.
+SEQUENCE_LIMIT = 4096
+
+# Text: controls other than ENQ and ESC, and whole UTF-8 characters, including the C1
+# controls (C2 80 to C2 9F) other than the string introducers, CSI and DECID.
+_TEXT = re.compile(
+    rb"(?:[\x00-\x04\x06-\x1a\x1c-\x7f]++"
+    rb"|\xc2[\x80-\x8f\x91-\x97\x99\x9c\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
+    rb"|\xe0[\xa0-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]"
+    rb"|[\xe1-\xec\xee\xef][\x80-\xbf]{2}"
+    rb"|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}"
+    rb"|\xf4[\x80-\x8f][\x80-\xbf]{2})++"
+)
+# A character whose last bytes are still to come, at the end of a read.
+_PARTIAL_CHAR = re.compile(
+    rb"(?:[\xc2-\xdf]|\xe0[\xa0-\xbf]?|\xed[\x80-\x9f]?|[\xe1-\xec\xee\xef][\x80-\xbf]?"
+    rb"|\xf0(?:[\x90-\xbf][\x80-\xbf]?)?|[\xf1-\xf3][\x80-\xbf]{0,2}"
+    rb"|\xf4(?:[\x80-\x8f][\x80-\xbf]?)?)\Z"
+)
+# A terminal acts on a control character inside a sequence and then goes on with the
+# sequence, so the patterns allow them there (all but CAN, SUB and ESC, which end it).
+_ESCAPE = re.compile(rb"\x1b([\x00-\x17\x19\x1c-\x2f\x7f]*+)([\x30-\x7e])?")
+_CSI_REST = re.compile(rb"([\x00-\x17\x19\x1c-\x3f\x7f]*+)([\x40-\x7e])?")
+# Private marker, parameters, intermediate.
+_CSI_BODY = re.compile(rb"([<=>?]?)([0-9:;]*)([ -/]?)")
+_CONTROLS = bytes(range(0x20)) + b"\x7f"
+_NOT_CONTROLS = b"\x05\x1b" + bytes(range(0x20, 0x100))  # what never stays on its own
+_RAW_C1 = bytes(range(0x80, 0xA0))
+
+# The second byte of the 7-bit form and of the C1 form (after C2) of each string
+# introducer. ``ESC k`` is the title string of tmux and screen; it has no C1 form.
+_STRINGS = frozenset(b"]PX^_k")
+_C1_STRINGS = frozenset(b"\x9d\x90\x98\x9e\x9f")
+_STRING_END = re.compile(rb"[\x18\x1a\x1b]|\xc2\x9c")
+_OSC_END = re.compile(rb"[\x07\x18\x1a\x1b]|\xc2\x9c")
+
+# Control sequences the copy never sends, as intermediate + final byte, with the private
+# markers they count for (None: any).
+_REMOVED_CSI: dict[bytes, tuple[bytes, ...] | None] = {
+    b"c": (b"", b">", b"="),  # device attributes (``CSI ? c`` is Linux's cursor shape)
+    b"n": (b"", b"?"),  # status and cursor position reports
+    b"$p": None,  # DECRQM, mode state
+    b"x": None,  # DECREQTPARM
+    b"q": (b">",),  # XTVERSION
+    b" q": (b">",),  # kitty's multiple cursors query
+    b"u": (b"?",),  # kitty's keyboard query
+    b"*y": None,  # DECRQCRA, checksum of a screen area
+    b"t": None,  # window operations and reports
+    b"i": None,  # printing
+    # Conceal without SGR: xterm takes attribute 8 for a rectangle.
+    b"$r": None,  # DECCARA, set attributes
+    b"$t": None,  # DECRARA, reverse attributes
+    # Other requests that xterm or a VT answers.
+    b"m": (b"?",),  # XTQMODKEYS
+    b"g": (b"?",),  # XTQFMTKEYS
+    b"S": (b"?",),  # XTSMGRAPHICS
+    b"#S": None,  # XTTITLEPOS, position on the title stack
+    b"#R": None,  # XTREPORTCOLORS
+    b"#|": None,  # XTREPORTSGR
+    b"'|": None,  # DECRQLP, locator position
+    b'"v': None,  # DECRQDE, displayed extent
+    b"$w": None,  # DECRQPSR, cursor and tab state
+    b"$u": None,  # DECRQTSR, terminal state
+    b"&u": None,  # DECRQUPSS, preferred character set
+    b"+x": None,  # DECRQPKFM, function keys
+    b"+p": None,  # DECSR, secure reset with a confirmation
+}
+
+
+def _conceals(param: bytes) -> bool:
+    """An SGR parameter that is 8 (leading zeros and subparameters allowed), or that has
+    no meaning and could become 8 in a parser that lets large numbers overflow."""
+    digits = param.split(b":", 1)[0].lstrip(b"0")
+    return digits == b"8" or len(digits) > 3
+
+
+def _reveal(params: bytes) -> bytes | None:
+    """SGR parameters without conceal; None if none are left (an empty list would be a
+    reset). The numbers of a colour (``38;5;8``) are not conceal. An underline colour
+    (58) that holds an 8 gets its colon form: terminals that don't know 58, such as xterm,
+    would read ``58;5;8`` as blink and conceal, but skip ``58:5:8`` whole."""
+    parts = params.split(b";")
+    if not any(_conceals(part) for part in parts):
+        return params
+    kept: list[bytes] = []
+    pos = 0
+    while pos < len(parts):
+        if parts[pos].lstrip(b"0") in (b"38", b"48", b"58"):
+            kind = parts[pos + 1].lstrip(b"0") if pos + 1 < len(parts) else b""
+            size = {b"5": 3, b"2": 5}.get(kind, 0)
+            colour = parts[pos : pos + size]
+            if not size or len(colour) < size or any(b":" in part for part in colour):
+                break  # not a colour: terminals differ on what the rest then means
+            if parts[pos].lstrip(b"0") == b"58":
+                if kind == b"2":
+                    colour.insert(2, b"")  # the colour space
+                colour = [b":".join(colour)]
+            kept += colour
+            pos += size
+            continue
+        if not _conceals(parts[pos]):
+            kept.append(parts[pos])
+        pos += 1
+    return b";".join(kept) if kept else None
+
+
+def _sets_resize_reports(param: bytes) -> bool:
+    """A private mode parameter that holds 2048, in-band resize reports. A number that is
+    2048 in a parser with 16-bit or wider numbers that wrap counts too; for that, only its
+    last 16 digits matter (65536 divides 10**16)."""
+    return any(
+        digits and int(digits[-16:]) % 65536 == 2048 for digits in param.split(b":")
+    )
+
+
+def _without_resize_reports(params: bytes) -> bytes | None:
+    """The private modes to set without 2048; None if none are left. A terminal that has
+    this mode answers at once with its size, and again at each resize."""
+    parts = params.split(b";")
+    kept = [part for part in parts if not _sets_resize_reports(part)]
+    if len(kept) == len(parts):
+        return params
+    return b";".join(kept) if any(kept) else None
+
+
+class OutputFilter:
+    """What of a command's output may reach the real terminal (pty-protocol v1 §6.2): no
+    clipboard, title or other control string, no request the terminal answers, no in-band
+    resize reports, no window operation, no printing and no concealed text. Everything
+    else passes unchanged.
+
+    :meth:`feed` takes the output in any pieces and returns units: runs of text, and whole
+    sequences, which a caller that drops output must drop whole. The real terminal is
+    taken to decode UTF-8, as in :class:`_AltScreen`."""
+
+    def __init__(self) -> None:
+        self._held = b""  # the start of a sequence or character, split across reads
+        self._left = 0  # inside a string: how many more bytes it may take
+        self._string_end = _STRING_END
+
+    def feed(self, data: bytes) -> list[bytes]:
+        buf = self._held + data
+        self._held = b""
+        out: list[bytes] = []
+        pos = 0
+        while pos < len(buf):
+            if self._left:
+                pos = self._skip_string(buf, pos)
+                continue
+            text = _TEXT.match(buf, pos)
+            if text:
+                out.append(text.group())
+                pos = text.end()
+                continue
+            byte = buf[pos]
+            if byte == 0x1B or (byte == 0xC2 and pos + 1 < len(buf)):
+                pos = self._sequence(buf, pos, out)
+            elif byte == 0x05 or 0x80 <= byte <= 0x9F:
+                pos += 1  # ENQ; a raw C1 byte, which is not a control in UTF-8 (#164)
+            elif _PARTIAL_CHAR.match(buf, pos):
+                self._held = buf[pos:]
+                break
+            else:
+                out.append(buf[pos : pos + 1])  # not UTF-8: shown as U+FFFD
+                pos += 1
+        return out
+
+    def finish(self) -> list[bytes]:
+        """At the end of the output: an unfinished sequence is dropped, so it can't swallow
+        what is printed next, and does not carry over."""
+        held, self._held = self._held, b""
+        in_string, self._left = self._left > 0, 0
+        if in_string:
+            return []
+        if held.startswith((b"\x1b", b"\xc2\x9b")):
+            held = held.translate(None, _NOT_CONTROLS)
+        else:
+            held = held.translate(None, _RAW_C1)  # an unfinished character
+        return [held] if held else []
+
+    def _skip_string(self, buf: bytes, pos: int) -> int:
+        """Drop string bytes from ``pos``; the position where the filter goes on."""
+        limit = pos + self._left
+        end = self._string_end.search(buf, pos, limit)
+        if end is None:
+            stop = min(limit, len(buf))
+            if stop < limit and buf[stop - 1] == 0xC2:
+                stop -= 1  # may be the first byte of ST
+                self._held = buf[stop:]
+                self._left -= stop - pos
+                return len(buf)
+            self._left -= stop - pos
+            return stop
+        stop = end.end()
+        if end.group() == b"\x1b" and stop < limit:
+            if stop == len(buf):  # ST or a new sequence: the next byte tells
+                self._held = b"\x1b"
+                self._left -= end.start() - pos
+                return stop
+            stop = stop + 1 if buf[stop] == 0x5C else end.start()
+        self._left = 0
+        return stop
+
+    def _sequence(self, buf: bytes, pos: int, out: list[bytes]) -> int:
+        """Handle the sequence that starts at ``pos``: add what may be shown of it to
+        ``out``, or hold it if the rest is still to come."""
+        if buf[pos] == 0x1B:
+            match = _ESCAPE.match(buf, pos)
+            assert match is not None
+            between = match.group(1).translate(None, _CONTROLS)
+            final = match.group(2)
+            csi = final == b"[" and not between
+            string = final is not None and not between and final[0] in _STRINGS
+            osc = final == b"]"
+            # ``ESC % @`` and the like leave UTF-8, on which the rest of the filter relies
+            # (``Û`` would then hold a CSI); ``ESC % G`` selects it.
+            removed = (final == b"Z" and not between) or (
+                between.startswith(b"%") and between + (final or b"") != b"%G"
+            )
+            end = match.end()
+        else:
+            second = buf[pos + 1]
+            final = b""
+            csi = second == 0x9B
+            string = second in _C1_STRINGS
+            osc = second == 0x9D
+            removed = second == 0x9A  # DECID, as ESC Z
+            end = pos + 2
+            if not (csi or string or removed):  # a broken character, not a sequence
+                out.append(buf[pos : pos + 1])
+                return pos + 1
+        params = b""
+        if csi:
+            match = _CSI_REST.match(buf, end)
+            assert match is not None
+            params, final = match.group(1).translate(None, _CONTROLS), match.group(2)
+            end = match.end()
+
+        size = end - pos
+        if size > SEQUENCE_LIMIT or (final is None and size == SEQUENCE_LIMIT):
+            end = pos + SEQUENCE_LIMIT
+            removed = True
+        elif final is None and end == len(buf):
+            self._held = buf[pos:]
+            return end
+        elif string:
+            self._left = SEQUENCE_LIMIT - size
+            self._string_end = _OSC_END if osc else _STRING_END
+            removed = True  # but not a control character inside the introducer, below
+        raw = buf[pos:end]
+        shown: bytes | None = raw.replace(b"\x05", b"")
+        if removed or final is None:
+            shown = None
+        elif csi:
+            body = _CSI_BODY.fullmatch(params)
+            if body is None:
+                shown = None  # not a form any terminal defines
+            else:
+                marker, numbers, intermediate = body.groups()
+                markers = _REMOVED_CSI.get(intermediate + final, ())
+                kept: bytes | None = numbers
+                if markers is None or marker in markers:
+                    kept = None
+                elif marker + intermediate + final == b"m":
+                    kept = _reveal(numbers)
+                elif marker + intermediate + final == b"?h":
+                    kept = _without_resize_reports(numbers)
+                if kept is None:
+                    shown = None
+                elif kept != numbers:
+                    intro = b"\x1b[" if raw[0] == 0x1B else b"\xc2\x9b"
+                    inside = raw.translate(None, _NOT_CONTROLS)
+                    if inside:
+                        out.append(inside)
+                    shown = intro + marker + kept + final
+        if shown is None:
+            # The terminal acts on the control characters inside, so they stay.
+            shown = raw.translate(None, _NOT_CONTROLS)
+        if shown:
+            out.append(shown)
+        return end
+
+
 def _open_private(fd: int) -> tuple[int, bool]:
     """A non-blocking way to write to what ``fd`` refers to, without changing ``fd``.
 
@@ -196,7 +490,8 @@ class _Ownership:
         self._master_blocking: bool | None = None
         self._out = terminal.output_fd  # where the copy is written (see begin)
         self._out_own = False  # _out is nl-shell's own description, closed in end()
-        self._mirror = bytearray()  # PTY output not yet taken by the real terminal
+        self._filter = OutputFilter()  # what of the output the copy may hold
+        self._mirror = bytearray()  # filtered PTY output not yet taken by the terminal
         self.mirror_dropped = False  # some of the copy never reached the real terminal
         self._previous_winch: object = None
         self._winch_installed = False
@@ -321,17 +616,27 @@ class _Ownership:
     # ----- output (§6.2) --
 
     def mirror(self, data: bytes) -> None:
-        """Copy the command's output to the real terminal: queue it and write what the
-        terminal takes now, without waiting. :meth:`pump` writes the rest when the
+        """Copy the command's output to the real terminal, filtered: queue it and write
+        what the terminal takes now, without waiting. :meth:`pump` writes the rest when the
         terminal is writable. Past ``MIRROR_LIMIT`` queued bytes the copy is dropped."""
         if not self._output_open:
             return
-        room = MIRROR_LIMIT - len(self._mirror)
-        if len(data) > room:
-            self.mirror_dropped = True
-            data = data[: max(room, 0)]
-        self._mirror += data
+        self._queue(self._filter.feed(data))
         self._write_mirror()
+
+    def _queue(self, units: list[bytes]) -> None:
+        """Queue what fits. A sequence is queued whole or not at all: cut in the middle, it
+        would join the text queued after it, once there is room again, into another one."""
+        for unit in units:
+            room = MIRROR_LIMIT - len(self._mirror)
+            if len(unit) > room:
+                self.mirror_dropped = True
+                if unit[0] != 0x1B and unit[:2] != b"\xc2\x9b":  # text: cut at a character
+                    while room > 0 and 0x80 <= unit[room] <= 0xBF:
+                        room -= 1
+                    self._mirror += unit[: max(room, 0)]
+                return
+            self._mirror += unit
 
     def _write_mirror(self) -> bool:
         """One write of the queued copy that cannot block; True if the terminal took
@@ -363,6 +668,9 @@ class _Ownership:
         """At the end of the run: write the rest of the copy while the terminal keeps
         taking it, for at most ``MIRROR_SETTLE`` s; then drop what is left and set
         ``mirror_dropped``. ``Session`` calls it before building the result."""
+        rest = self._filter.finish()  # what it held may be an echo of forwarded input
+        if self._output_open:
+            self._queue(rest)
         fd = self._out
         deadline = time.monotonic() + MIRROR_SETTLE
         try:
