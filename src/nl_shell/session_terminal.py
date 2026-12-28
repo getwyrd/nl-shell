@@ -62,53 +62,26 @@ _SHARED_CHUNK = 256
 # The alternate-screen modes (xterm: 1049 saves the cursor and clears, 47 and 1047 do not).
 # A terminal acts on them anywhere in a DEC private mode sequence: alone (``ESC [?1049h``),
 # among other parameters (``ESC [?25;1049h``), with leading zeros (``ESC [?01049h``), or
-# after the 8-bit CSI ``0x9b`` where the terminal accepts C1 codes. So the whole parameter
-# list is parsed. In UTF-8 text ``0x9b`` is also a continuation byte (``Û`` is C3 9B), so a
-# ``0x9b`` inside a character is text, not CSI (see ``_c1_csi_at``).
+# after U+009B, the 8-bit CSI. So the whole parameter list is parsed. The real terminal is
+# taken to decode UTF-8, where U+009B is the two bytes C2 9B. Any other ``0x9b`` is text: a
+# byte of another character (``Û`` is C3 9B), or a lone byte, which the terminal shows as
+# U+FFFD and does not act on. If a lone one counted, output could fake a reset (#164).
 _ALT_MODES = frozenset({47, 1047, 1049})
-# C2 9B (U+009B in UTF-8) is taken whole, so its lead byte is not left in the capture.
-_PRIVATE_MODE = re.compile(rb"(?:\x1b\[|\xc2?\x9b)\?([0-9;]*)([hl])")
+# C2 always starts a character in UTF-8, so C2 9B is U+009B whatever comes before it.
+_PRIVATE_MODE = re.compile(rb"(?:\x1b\[|\xc2\x9b)\?([0-9;]*)([hl])")
 # The end of a read that may be the start of such a sequence, split across reads.
 _PRIVATE_MODE_START = re.compile(
-    rb"(?:\x1b(?:\[(?:\?[0-9;]*)?)?|\xc2?\x9b(?:\?[0-9;]*)?|\xc2)\Z"
+    rb"(?:\x1b(?:\[(?:\?[0-9;]*)?)?|\xc2(?:\x9b(?:\?[0-9;]*)?)?)\Z"
 )
 # At most this much is held back waiting for the rest of a split sequence.
 _HOLD_LIMIT = 4096
 
 
-def _c1_csi_at(text: bytes, i: int) -> bool:
-    """Whether the ``0x9b`` at ``text[i]`` is the 8-bit CSI and not part of a UTF-8
-    character. Inside a character (``Û`` = C3 9B, ``ћ`` = D1 9B, or a 3- or 4-byte one) it
-    is text. C2 9B is U+009B, the CSI itself, and a stray ``0x9b`` is the raw C1 code."""
-    for back in (1, 2, 3):
-        if i - back < 0:
-            return True
-        byte = text[i - back]
-        if 0x80 <= byte <= 0xBF:
-            continue  # another continuation byte: look further back for the lead byte
-        if 0xC2 <= byte <= 0xDF:
-            size = 2
-        elif 0xE0 <= byte <= 0xEF:
-            size = 3
-        elif 0xF0 <= byte <= 0xF4:
-            size = 4
-        else:
-            return True  # ASCII or a byte that never leads: the 0x9b stands alone
-        return size <= back or byte == 0xC2
-    return True
-
-
-def _held_tail(buf: bytes, before: bytes = b"") -> int:
+def _held_tail(buf: bytes) -> int:
     """How many bytes at the end of ``buf`` may be the start of a private mode sequence
-    split across reads. ``before`` is the output that came just before ``buf``."""
-    tail = buf[-_HOLD_LIMIT:]
-    match = _PRIVATE_MODE_START.search(tail)
-    if not match:
-        return 0
-    start = len(buf) - len(tail) + match.start()
-    if buf[start] == 0x9B and not _c1_csi_at(before + buf, len(before) + start):
-        return 0  # a UTF-8 character, not the start of a sequence
-    return len(match.group(0))
+    split across reads."""
+    match = _PRIVATE_MODE_START.search(buf[-_HOLD_LIMIT:])
+    return len(match.group(0)) if match else 0
 
 
 def _alt_modes(params: bytes) -> list[int]:
@@ -129,19 +102,13 @@ class _AltScreen:
     def __init__(self) -> None:
         self.mode: int | None = None  # the alternate-screen mode in use, None: main screen
         self._held = b""
-        # The last bytes before ``_held``: a UTF-8 lead byte for a ``0x9b`` in the next read.
-        self._before = b""
 
     def filter(self, data: bytes) -> bytes:
         buf = self._held + data
         self._held = b""
-        context = self._before
-        text = context + buf  # ``buf`` with the bytes before it, for ``_c1_csi_at``
         kept = bytearray()
         pos = 0
         for match in _PRIVATE_MODE.finditer(buf):
-            if buf[match.start()] == 0x9B and not _c1_csi_at(text, len(context) + match.start()):
-                continue  # part of a UTF-8 character: plain output, kept below
             before = self.mode
             if before is None:
                 kept += buf[pos : match.start()]
@@ -155,10 +122,9 @@ class _AltScreen:
                 kept += match.group(0)  # no switch: plain output on the main screen
             pos = match.end()
         rest = buf[pos:]
-        held = _held_tail(rest, text[: len(context) + pos][-3:])
+        held = _held_tail(rest)
         if held:
             self._held, rest = rest[-held:], rest[:-held]
-        self._before = text[: len(text) - held][-3:]
         if self.mode is None:
             kept += rest
         return bytes(kept)

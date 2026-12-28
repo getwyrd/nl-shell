@@ -180,10 +180,12 @@ def test_alternate_screen_is_mirrored_but_not_captured(start_session, stand_in):
         r"printf 'A1\n\033[?1049hHIDDEN1\033[?1049lA2\n'; "
         r"printf '\033[?47hHIDDEN2\033[?47lA3\n'; "
         r"printf '\033[?1047hHIDDEN3\033[?1047lA4\n'; "
-        # The mode among other parameters, with leading zeros, and after 8-bit CSI (0x9b):
-        # the terminal switches screens for all of them, so capture must stop too.
+        # The mode among other parameters and with leading zeros: the terminal switches
+        # screens for both, so capture must stop too.
         r"printf '\033[?25;1049hHIDDEN6\033[?1049;25lA5\n'; "
         r"printf '\033[?01047hHIDDEN7\033[?1047lA6\n'; "
+        # A lone 0x9b is not CSI on a UTF-8 terminal: it stays on the main screen, so all
+        # of this is captured (each 0x9b decodes to U+FFFD).
         r"printf '\233?47hHIDDEN8\233?47lA7\n'; "
         r"printf '\033[?25lA8\033[?25h\n'; "
         # 0x9b inside a UTF-8 character is text, not CSI: U+00DB (C3 9B) and U+045B (D1 9B)
@@ -201,7 +203,7 @@ def test_alternate_screen_is_mirrored_but_not_captured(start_session, stand_in):
     # Capture resumes after each matching reset; `?1049h` closed by `?47l` stays paused.
     # Private modes that are not the alternate screen are plain output.
     expected = (
-        "A1\nA2\nA3\nA4\nA5\nA6\nA7\n\x1b[?25lA8\x1b[?25h\n"
+        "A1\nA2\nA3\nA4\nA5\nA6\n\ufffd?47hHIDDEN8\ufffd?47lA7\n\x1b[?25lA8\x1b[?25h\n"
         "B1\u00db?1049hB2\u045b?47lB3\nA9\nA10\nA11\n"
     )
     assert result.text == expected, result.text
@@ -223,7 +225,7 @@ def test_utf8_text_is_not_read_as_8_bit_csi_when_split_across_reads():
         (b"\x1b[?47hX\xd1\x9b?47lY\x1b[?47lZ", b"Z"),
         (b"\x1b[?1049hX\xe2\x80\x9b?1049lY\x1b[?1049lZ", b"Z"),
         (b"A\xc2\x9b?47hX\xc2\x9b?47lB", b"AB"),
-        (b"A\x9b?47hX\x9b?47lB", b"AB"),
+        (b"A\x9b?47hX\x9b?47lB", b"A\x9b?47hX\x9b?47lB"),
     ]
     for data, captured in cases:
         whole = terminal_mod._AltScreen()
@@ -231,6 +233,49 @@ def test_utf8_text_is_not_read_as_8_bit_csi_when_split_across_reads():
         split = terminal_mod._AltScreen()
         out = b"".join(split.filter(data[i : i + 1]) for i in range(len(data)))
         assert out + split.flush() == captured, data
+
+
+def _feed(alt, data: bytes, size: int) -> bytes:
+    return b"".join(alt.filter(data[i : i + size]) for i in range(0, len(data), size))
+
+
+@pytest.mark.parametrize("size", [1, 4096], ids=["bytewise", "whole"])
+@pytest.mark.parametrize(
+    "before",
+    [b"A", b"\xc3\xa9", b"\xf5", b"\xc0", b"", b"\x9b"],
+    ids=["ascii", "finished-character", "f5", "c0", "nothing", "another-9b"],
+)
+def test_lone_9b_neither_resumes_nor_stops_capture(before, size):
+    # A UTF-8 terminal shows a lone 0x9b as U+FFFD and stays on its screen (#164).
+    alt = _terminal_module()._AltScreen()
+    assert _feed(alt, b"\x1b[?1049h", size) == b""
+    assert _feed(alt, before + b"\x9b?1049lLEAK", size) == b""
+    assert alt.mode == 1049
+    assert _feed(alt, b"\x1b[?1049lBACK", size) == b"BACK"
+    assert alt.mode is None
+
+    main = _terminal_module()._AltScreen()
+    data = before + b"\x9b?47hSHOWN"
+    assert _feed(main, data, size) == data
+    assert main.mode is None
+
+
+@pytest.mark.parametrize("data", [b"A\x9b?47", b"A\x9b?", b"A\x9b"])
+def test_unfinished_lone_9b_sequence_is_not_held_back(data):
+    module = _terminal_module()
+    assert module._AltScreen().filter(data) == data
+    alt = module._AltScreen()
+    for i in range(len(data)):
+        assert alt.filter(data[i : i + 1]) == data[i : i + 1]
+
+
+@pytest.mark.parametrize("cut", range(1, 7))
+def test_utf8_encoded_csi_split_between_reads_sets_and_resets(cut):
+    alt = _terminal_module()._AltScreen()
+    for data, mode in ((b"\xc2\x9b?47h", 47), (b"\xc2\x9b?47l", None)):
+        assert alt.filter(data[:cut]) == b""
+        assert alt.filter(data[cut:]) == b""
+        assert alt.mode == mode
 
 
 # ---- (b) vector 10 via forwarding: Ctrl-C typed on the real terminal --
