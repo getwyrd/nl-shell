@@ -36,6 +36,9 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
   typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
   session is degraded, has no process and refuses every command.
+  Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
+  builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
+  arrives, starting fails with an error and there is no session.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
