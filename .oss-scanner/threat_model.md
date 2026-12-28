@@ -290,10 +290,39 @@ Trusted:
   script matches the target's reviewed stream-preserving forms. External executables in
   those forms require exact absolute paths at every step because a default PATH can
   resolve a bare name outside the reviewed directories.
-  That feed is also the stdin of the commands in the script, so whoever steers the script could
-  answer an elevating command there from text (ADR-0015). In text that a shell with an established
-  feed runs, the gate therefore rejects an elevating or unreadable command, for either origin and
-  at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as the feed.
+  A pipe, here-document or here-string to an elevating command is rejected (§5), also behind a
+  redirect that may leave descriptor 0 on it: `echo x | sudo tee f </dev/stdin`, the same redirect
+  on a group around the command, and a redirect of `exec sudo tee f` on any descriptor, for which
+  the walker gives no stdin at all. Only the redirects that count as proof for an inherited feed
+  (below) end the rejection. The walker reports `unknown` there with or without a pipe. So the gate
+  walks the line once more, with the unproven redirects on descriptor 1 and a mark before the name of
+  such an `exec`, and takes the stdin of the same command from that walk. An `exec` that is not proven
+  to be a lone one gets the mark too, because bash drops its redirects when it rejects its options
+  (`echo x | { exec -a </f; sudo ls; }`). If the two walks do not match, every unproven stdin on the
+  line counts as a feed, also where no pipe reaches the command.
+  The second walk spends the shared walker allowance, so a harmless line with a pipe and such a
+  command can be rejected for its length at about half the usual limit.
+  Residual gaps, where bash may hand a feed to the command and the user can still confirm it:
+  - a literal path that is a symlink to the feed;
+  - a feed that a group keeps on another descriptor (`{ sudo ls </dev/stderr; } 2<&0 </dev/null`);
+  - the pipe that the command or its group writes to, opened by name
+    (`{ echo x; sudo ls </dev/stdout; } | cat`);
+  - a here-document or here-string on a group that no pipe reaches (`{ sudo ls; } <<E`), which the
+    walker does not report as a feed;
+  - such a redirect on a `bash -c TEXT` whose text decision B′ reads
+    (`echo x | bash -c 'sudo ls $y' </dev/stdin`). Without the redirect it is rejected (below);
+  - a stdin that is unknown for another reason, with or without a redirect on the command: when the
+    line holds a lone `exec` with redirects (`exec 2>/dev/null; echo x | sudo ls`), also one with
+    options (`exec -c </f`), `eval`, `trap` or an unreadable command word, for the stdin that a
+    function body starts with (`f() { sudo ls; }`), or in a typed line that the walker cannot parse;
+  - an `exec` that the gate takes for a lone one although bash rejects its options, because the NAME
+    of `-a` is a nameref to an empty array (`declare -n n='a[@]'`, then
+    `echo x | { exec -a "$n" </f; sudo ls; }`).
+  The feed that holds a script is also the stdin of the commands in it, so whoever steers the script
+  could answer an elevating command there from text (ADR-0015). In text that a shell with an
+  established feed runs, the gate therefore rejects an elevating or unreadable command, for either
+  origin and at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as
+  the feed.
   The same holds for a pipe, here-document or here-string to `bash -c TEXT` when decision B′ reads
   the complete text, also past an end-of-options marker. Four things count as proof (policy-gate/v1
   §4.1): the command's own redirect to a literal path or a close; a wrapper whose target row gives
