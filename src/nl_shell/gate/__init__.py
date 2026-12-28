@@ -18,6 +18,7 @@ character or any character ``nl_shell.render.is_hidden`` reports.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 
 from nl_shell import render
 from nl_shell.gate import live, parse, rules, sensitive, words
@@ -260,8 +261,13 @@ def _assess(
             loader_written,
             path_changed,
         )
+
+    @cache
+    def piped() -> list[bool]:
+        return parse.piped_without_unproven(command, layer, walk_budget)
+
     in_full = parse.published_in_full(command, layer)
-    for invocation, all_words in zip(layer.invocations, in_full, strict=True):
+    for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
         _shell_rules(tally, invocation, policy.system_dirs)
         verdict = rules.classify(
             invocation,
@@ -274,6 +280,7 @@ def _assess(
             shown=all_words or fed and parse.shows_every_argument(command, invocation),
             fed=fed,
             names_kept=names_kept,
+            piped=lambda n=n: piped()[n],
         )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
