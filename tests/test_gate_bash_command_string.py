@@ -180,8 +180,6 @@ LAUNCH_FORMS = [f"{LAUNCHER} -c 'true'", f"{LAUNCHER} <<< 'true'"]
         ("read -rp prompt LD_PRELOAD", {NA}),
         ("read -d '' -- LD_PRELOAD", {NA}),
         ('read -p "$p" LD_PRELOAD', {NA}),
-        # Bash drops an empty $p, so `-p` is the prompt and LD_PRELOAD the destination.
-        ("read -p $p -p LD_PRELOAD answer", {NA}),
         ("printf -v LD_PRELOAD x", {NA}),
         ("printf -vLD_PRELOAD x", {NA}),
         # Bash writes the last `-v` name, and the count to the argument each `%n` takes.
@@ -204,6 +202,18 @@ def test_loader_variable_leaves_launch_unestablished(origin, launch, before, rea
     result = classify(f"{before}; {launch}", origin)
     assert (result.cls, result.rejected) == ("destructive", False)
     assert reasons | {OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("launch", LAUNCH_FORMS)
+def test_loader_variable_after_an_unquoted_prompt_keeps_floor(origin, launch):
+    # Bash drops an empty $p, so `-p` is the prompt and LD_PRELOAD the destination. The
+    # walker cannot prove what `read` writes, so a proposal is rejected as well.
+    result = classify(f"read -p $p -p LD_PRELOAD answer; {launch}", origin)
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    unproven = f"{prefix}: arithmetic on a value the walker cannot prove is a number"
+    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
+    assert {unproven, NA, OPAQUE} <= set(result.reasons)
 
 
 @pytest.mark.parametrize("origin", ["typed", "proposal"])

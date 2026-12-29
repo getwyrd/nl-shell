@@ -238,6 +238,7 @@ BUILTIN = "session builtin"
 FIND_OPEN = "indeterminate find action"
 UNSEEN_CODE = "shell code the walker does not see may change how bash reads the line"
 NOT_A_NUMBER = "arithmetic on a value the walker cannot prove is a number"
+LONE_DOLLAR = "lone `$` the parser joined to the word after it"
 
 
 class Before(NamedTuple):
@@ -403,7 +404,7 @@ REFUSED_SCRIPTS = [
         r"watch -n \  sudo ls",
     ),
     *cases(POSSIBLE.plus(BUILTIN), r"exec -a \  sudo which sudo"),
-    *cases(POSSIBLE_ARGV, "xargs <<<$ -a f sudo ls"),
+    *cases(POSSIBLE_ARGV.unparsed(LONE_DOLLAR), "xargs <<<$ -a f sudo ls"),
     *cases(
         POSSIBLE.plus("indeterminate inner command", "unreadable command word"),
         "xargs --arg-f=f env $x ls",
@@ -645,10 +646,13 @@ REFUSED_SCRIPTS = [
         POSSIBLE,
         "setsid which sudo",
         "man -P sudo ls",
-        "man <<<$ -P sudo <&2",
         "man $x sudo",
         "cat sudo",
         "echo sudo; sudo ls",
+    ),
+    *cases(
+        POSSIBLE.unparsed(LONE_DOLLAR).plus("unparseable: redirection in untrusted text: <&2"),
+        "man <<<$ -P sudo <&2",
     ),
     *cases(POSSIBLE.plus(FINDS), r"setsid find . -exec which sudo \;"),
     # `dpkg --pre-invoke su` runs `su`. The last one hides an argument from the walk.

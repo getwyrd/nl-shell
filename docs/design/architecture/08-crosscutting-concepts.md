@@ -71,11 +71,14 @@ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-
 here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
 class, never lower it. Unparseable means at least mutating, and a proposal is then rejected.
 
-Two kinds of unparseable input are rejected when typed as well: a backtick substitution nested in
-another one, and a backtick in the body of an unquoted here-document. Bash may run a command there
-that the gate does not show. The gate does not read the text between the backticks, so it also
-rejects harmless input, such as backticks that are only text. The spec lists that cost and what to
-write instead (§5). No other kind of unparseable input is rejected for that alone when typed.
+Four kinds of unparseable input are rejected when typed as well: a backtick substitution nested in
+another one, a backtick in the body of an unquoted here-document, an expansion in text the parser
+did not read (`echo ${x#$(sudo id)}`), and a lone `$` that the parser joined to the word after it
+(`<<<$ sudo true`). Bash may run a command there that the gate does not show. The gate rejects for
+the finding alone, so it also rejects harmless input, such as backticks that are only text, two
+backtick substitutions side by side, `echo "$USER $(date)"`, or a pasted prompt (`$ ls`). The spec
+gives examples of that cost and what to write instead (§5). No other kind of unparseable input is
+rejected for that alone when typed.
 
 A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
 here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`

@@ -70,12 +70,14 @@ _SESSION_NAMES = frozenset(
 _SESSION_PREFIXES = ("LD_", "SUDO_", "PYTHON", "PERL5", "GIT_")
 _SUDO_REJECTED = ("SUDO_PROMPT", "SUDO_ASKPASS")  # §5
 # §5: bashwalker findings that reject typed input too, because bash may run a command there
-# that neither the class nor the reasons show (#213). These are bashwalker's own names, and
-# the gate tests fail if a later version renames one.
-_BACKTICK_FINDINGS = frozenset(
+# that neither the class nor the reasons show (#213, #321). These are bashwalker's own names,
+# and the gate tests fail if a later version renames one.
+_HIDDEN_COMMAND_FINDINGS = frozenset(
     (
         "backtick substitution nested in a backtick substitution",
         "backtick in an unquoted here-doc body",
+        "expansion in text the parser did not read",
+        "lone `$` the parser joined to the word after it",
     )
 )
 
@@ -238,7 +240,7 @@ def _assess(
     for feature in layer.untrusted:
         if proposal:
             tally.reject(f"unparseable proposal: {feature}")
-        elif feature in _BACKTICK_FINDINGS:
+        elif feature in _HIDDEN_COMMAND_FINDINGS:
             tally.reject(f"unparseable: {feature}")
         else:
             tally.raise_to("mutating", f"unparseable: {feature}")

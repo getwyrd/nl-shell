@@ -132,7 +132,6 @@ def test_scalar_spellings(origin, scalar):
         "x=1; printf '[%s]' bash\\ -c; bash -c 'sudo -S $x'",
         "x=1; bash\\ -c 'sudo -S $x'; bash -c 'sudo -S $x'",
         "x=1; bash -c \\  'sudo -S $x'; bash -c 'sudo -S $x'",
-        "x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'",
         "x=1; echo >&- \\ ; bash -c 'sudo -S $x' >&-",
         "x=1; echo $$\\  b; ( bash -c <<<$y 'sudo -S $x' )",
         "x=1; echo \v bash -c; bash -c 'sudo -S $x'",
@@ -741,8 +740,6 @@ def test_unpinned_forms_keep_the_floor(origin, command):
         "x=1; bash -c \\  'sudo -S $x' # bash -c 'sudo -S $x'",
         # Here `bash -c` is one word, the name of another program.
         "x=1; bash -c true; bash\\ -c 'sudo -S $x'",
-        # The published redirect holds the argument `_`, which is the text.
-        "x=1; bash -c <<<$ _ 'sudo -S $x'",
         # The walk drops a word after a close.
         "x=1; bash -c 'sudo -S $x' <&- \\ ;",
         "x=1; bash -c 'sudo -S $x' <&-\\ ;",
@@ -768,6 +765,21 @@ def test_unpinned_forms_keep_the_floor(origin, command):
 )
 def test_hidden_argument_adds_nothing(origin, command):
     assert verdict(command, origin) == FLOOR
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command",
+    [
+        "x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'",
+        # The published redirect holds the argument `_`, which is the text.
+        "x=1; bash -c <<<$ _ 'sudo -S $x'",
+    ],
+)
+def test_untrusted_dollar_adds_nothing_and_is_rejected(origin, command):
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    finding = f"{prefix}: lone `$` the parser joined to the word after it"
+    assert verdict(command, origin) == ("destructive", True, (finding, NA, OPAQUE))
 
 
 def test_accepted_text_is_what_real_bash_runs(tmp_path):
