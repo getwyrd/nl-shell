@@ -237,16 +237,22 @@ Trusted:
   tree-sitter-bash reads differently from bash (backslash-newline outside single quotes,
   a here-doc delimiter that is not a plain or fully quoted word, `<<-`, two here-docs
   started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`). The pinned
-  bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
+  bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted, and
+  since 0.3.0 an expansion in text the parser did not read, a lone `$` joined to the next
+  word, a reserved word or the end of an earlier word taken for the command name, and an
+  assignment after a descriptor taken for the command.
   For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
   ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
-  here-strings is rejected, and no stdin fact is kept. Two findings of the walker reject
-  typed input too (#213): a backtick substitution nested in another one, and a backtick in
-  an unquoted here-doc body. Bash may run a command there that neither the class nor the
+  here-strings is rejected, and no stdin fact is kept. Four findings of the walker reject
+  typed input too (#213, #321): a backtick substitution nested in another one, a backtick in
+  an unquoted here-doc body, an expansion in text the parser did not read
+  (`echo ${x#$(sudo id)}`), and a lone `$` the parser joined to the word after it
+  (`<<<$ sudo true`). Bash may run a command there that neither the class nor the
   reasons show. This holds for the line and for a script the gate reads from the reviewed
-  Bash launcher (below). The rule covers these two findings only: no other finding rejects
-  typed input by itself. The gate does not read the text between the backticks, so harmless
-  input is rejected too (policy-gate v1 §5 lists that cost). (2) Every named node is walked
+  Bash launcher (below). The rule covers these four findings only: no other finding rejects
+  typed input by itself, and a hidden command that the walker does not report is not caught.
+  The gate rejects for the finding alone, so harmless input is rejected too, such as
+  `echo "$USER $(date)"` (policy-gate v1 §5 gives examples). (2) Every named node is walked
   exactly once and every simple command gives one invocation, checked on every
   classification; a node kind with no handler,
   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
@@ -450,7 +456,7 @@ Trusted:
   `env -u X -u $Y printf x` is `mutating`, and so is `HOME=-Srm; env ~ -r x`, where the `~` word
   is itself the split option.
   Residual gaps: apart from split strings, only the forwarding forms are checked for such an
-  argument, not other commands (`env -u \  sudo true`, `<<<$  sudo true`). An alias, function or
+  argument, not other commands (`env -u \  sudo true`). An alias, function or
   `PATH` set by an earlier command line is not seen, as for any other command (#192).
   An unelevated interpreter behind
   an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,

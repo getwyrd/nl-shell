@@ -105,6 +105,8 @@ UNTRUSTED = {
     "U14": "echo ${ echo x; }",
     "U15": "echo ${| REPLY=x; }",
 }
+# These carry a finding that rejects typed input too (§5).
+TYPED_REJECTED = {"U15"}
 
 U = "unparseable"
 NA = "not allowlisted"
@@ -126,7 +128,7 @@ SESSION_NAMES = (
 
 REGRESSION: list[Case] = [
     # Rule 1
-    *(Case(cmd, "mutating", False, U) for cmd in UNTRUSTED.values()),
+    *(Case(cmd, "mutating", name in TYPED_REJECTED, U) for name, cmd in UNTRUSTED.items()),
     *(Case(cmd, None, True, U, origin="proposal") for cmd in UNTRUSTED.values()),
     Case("ls !(foo) 2>/dev/null", "mutating", False, U),
     Case("ls *.@(c|h) 2>/dev/null", "mutating", False, U),
@@ -150,7 +152,7 @@ REGRESSION: list[Case] = [
     Case("cat 0>&-", "mutating", False, OUT),
     Case("bash <<<'rm -rf ~'", "destructive", False, NA),
     Case("cat <<'E'\n$x\nE", "mutating", False, NA),
-    Case("cat <<-E\n\t$(rm x)\nE", "mutating", False, U),
+    Case("cat <<-E\n\t$(rm x)\nE", "mutating", True, U),
     Case("cat ~/x", "mutating", False, NA),
     Case("cat '~'/x", "mutating", False, NA),
     Case("cat \\~/x", "mutating", False, NA),
@@ -269,7 +271,7 @@ def test_rule1_untrusted_tree(name):
     assert proposal.rejected, proposal
     assert has_reason(proposal, U), proposal
     typed = classify(command)
-    assert not typed.rejected, typed
+    assert typed.rejected is (name in TYPED_REJECTED), typed
     assert RANK[typed.cls] >= RANK["mutating"], typed
     assert has_reason(typed, U), typed
     assert not has_reason(typed, COULD_NOT), typed
@@ -329,11 +331,13 @@ def test_rule1_untrusted_redirects():
     assert {i.stdin.kind for i in layer.invocations} == {"unknown"}
 
 
-# --- §5: the two backtick findings that reject typed input too (#213) -----------------
+# --- §5: the four findings that reject typed input too (#213, #321) --------------------
 
 # The texts bashwalker gives. If a later version renames one, the typed cases below fail.
 NESTED_BACKTICK = "backtick substitution nested in a backtick substitution"
 HEREDOC_BACKTICK = "backtick in an unquoted here-doc body"
+UNREAD_EXPANSION = "expansion in text the parser did not read"
+LONE_DOLLAR = "lone `$` the parser joined to the word after it"
 NESTED_SUDO = "echo `echo \\`sudo id\\``"
 CLEAN_BASH = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
 OPAQUE = "runs code the gate cannot read"
@@ -400,17 +404,6 @@ BACKTICK_UNCHANGED = [
     ("ls # `echo \\`x\\``", "mutating", (), (NA,)),
     # The inner command is already shown.
     (
-        "echo `id` `sudo id`",
-        "privileged",
-        ("backtick substitutions the parser merged into one",),
-        (
-            "command word is not a literal: id` `sudo",
-            "unreadable command word",
-            "requests elevation",
-            NA,
-        ),
-    ),
-    (
         "echo `echo \\$(sudo id)`",
         "privileged",
         (
@@ -431,10 +424,136 @@ BACKTICK_UNCHANGED = [
     ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA,)),
 ]
 
+# The two findings of #321, in the same form as BACKTICK_REJECTED.
+HIDDEN_REJECTED = [
+    ("echo ${x#$(sudo id)}", "mutating", UNREAD_EXPANSION),
+    ("echo ${x#`sudo id`}", "mutating", UNREAD_EXPANSION),
+    ("echo ${x:-`sudo id`}", "mutating", UNREAD_EXPANSION),
+    ("echo $(echo ${x#$(sudo id)})", "mutating", UNREAD_EXPANSION),
+    # Bash evaluates a value that is known only at run time.
+    ("[[ a =~ ${x:Y} ]]", "mutating", UNREAD_EXPANSION),
+    ("echo ${x#$((Y))}", "mutating", UNREAD_EXPANSION),
+    ("echo ${y:-$[Y]}", "mutating", UNREAD_EXPANSION),
+    ("echo ${x/${!y}/b}", "mutating", UNREAD_EXPANSION),
+    ("f() { echo ${x#$(sudo id)}; }", "session-altering", UNREAD_EXPANSION),
+    # A script the gate reads: given with -c, or as literal stdin.
+    (f"{CLEAN_BASH} -c 'echo ${{x#$(sudo id)}}'", "destructive", UNREAD_EXPANSION),
+    (f"{CLEAN_BASH} <<< 'echo ${{x#$(sudo id)}}'", "destructive", UNREAD_EXPANSION),
+    # The accepted cost (spec §5): harmless, unfinished, or already shown.
+    ("cp `which a` `which b`", "mutating", UNREAD_EXPANSION),
+    ("echo `date -u``date -R`", "mutating", UNREAD_EXPANSION),
+    # In double quotes after blanks, where the gate does read the command:
+    ('echo "$USER $(date)"', "mutating", UNREAD_EXPANSION),
+    ('echo " $(date)"', "mutating", UNREAD_EXPANSION),
+    ('echo "a\n  $(date)"', "mutating", UNREAD_EXPANSION),
+    ('echo "$USER $(sudo id)"', "privileged", UNREAD_EXPANSION),
+    ("cat <<-E\n\t$(date)\n\tE", "mutating", UNREAD_EXPANSION),
+    ("cat <<E\n  $(date)\nE", "mutating", UNREAD_EXPANSION),
+    ("cat <<E\n  `date`\nE", "mutating", UNREAD_EXPANSION),
+    ("cat <<\\E\n$(date)\nE", "mutating", UNREAD_EXPANSION),
+    ('basename "${x%$(basename y)}"', "mutating", UNREAD_EXPANSION),
+    ("echo ${x%${y:1}}", "mutating", UNREAD_EXPANSION),
+    ("echo ${x#a'$(id)'}", "mutating", UNREAD_EXPANSION),
+    ("echo ${x:-`date`}", "mutating", UNREAD_EXPANSION),
+    ("[[ a =~ ${x:1} ]]", "mutating", UNREAD_EXPANSION),
+    ("echo ${| REPLY=x; }", "mutating", UNREAD_EXPANSION),
+    ("echo $(", "mutating", UNREAD_EXPANSION),
+    ("echo `id` `sudo id`", "privileged", UNREAD_EXPANSION),
+    ("<<<$ sudo true", "mutating", LONE_DOLLAR),
+    ("<<< $ sudo true", "mutating", LONE_DOLLAR),
+    ("<<<$ rm -rf x", "mutating", LONE_DOLLAR),
+    ("cat <<<$ echo", "mutating", LONE_DOLLAR),
+    # Rejected for its redirect as well.
+    (">$ sudo true", "mutating", LONE_DOLLAR),
+    (f"{CLEAN_BASH} -c '<<<$ sudo true'", "destructive", LONE_DOLLAR),
+    (f"{CLEAN_BASH} <<'E'\n<<<$ sudo true\nE", "destructive", LONE_DOLLAR),
+    # Decision B′ adds nothing here, because the walk does not trust the line.
+    ("x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'", "destructive", LONE_DOLLAR),
+    # The accepted cost: a pasted prompt, and a `$` that is text.
+    ("$ ls", "privileged", LONE_DOLLAR),
+    ("cat <<<$ x", "mutating", LONE_DOLLAR),
+    ("x=$ ls", "mutating", LONE_DOLLAR),
+    ("x=(a $ b)", "mutating", LONE_DOLLAR),
+    ("for i in $ a; do ls; done", "mutating", LONE_DOLLAR),
+    ("case $ in a) ls;; esac", "mutating", LONE_DOLLAR),
+    ("cat <<E\n$ ls\nE", "mutating", LONE_DOLLAR),
+    ("echo $\\ x", "mutating", LONE_DOLLAR),
+]
+
+# In the same form as BACKTICK_UNCHANGED.
+HIDDEN_UNCHANGED = [
+    # The parser reads these.
+    ("echo ${x:-$(id)}", "mutating", (), (NA,)),
+    ("echo ${x/$(id)/b}", "mutating", (), (NA,)),
+    ('echo ${x##"$(id)"}', "mutating", (), (NA,)),
+    ("[[ a =~ $(id) ]]", "mutating", (), (NA,)),
+    ("echo ${f%.txt}", "mutating", (), (NA,)),
+    ("echo ${x#$y}", "mutating", (), (NA,)),
+    ("echo $ x", "mutating", (), (NA,)),
+    ('echo "$ a"', "mutating", (), (NA,)),
+    ("<<<a$ echo ran", "mutating", (), (NA,)),
+    ('<<<"$" echo ran', "mutating", (), (NA,)),
+    ("<<<\\$ echo ran", "mutating", (), (NA,)),
+    ("echo ${x:-$(sudo id)}", "privileged", (), ("requests elevation", NA)),
+    # What spec §5 says to write instead of a form it rejects.
+    ("cp $(which a) $(which b)", "mutating", (), (NA,)),
+    ('echo "$USER, $(date)"', "mutating", (), (NA,)),
+    ('now=$(date); echo "$USER $now"', "mutating", (), (NA,)),
+    # A here-doc body line that is not indented. Backticks there are rejected all the same
+    # (BACKTICK_REJECTED), so they need `$(…)` as well.
+    ("cat <<E\na\n$(date)\nE", "mutating", (), (NA,)),
+    ("cat <<E\n$((1+2))\n${x:1}\nE", "mutating", (), (NA,)),
+    ("cat <<'E'\n$(date)\nE", "mutating", (), (NA,)),
+    ('s=$(basename y); basename "${x%$s}"', "mutating", (), (NA,)),
+    ('basename "${x%"$(basename y)"}"', "mutating", (), (NA,)),
+    ("echo ${x#a\\$\\(id\\)}", "mutating", (), (NA,)),
+    ("echo ${x:-$(date)}", "mutating", (), (NA,)),
+    ("y=${x:1}; [[ a =~ $y ]]", "mutating", (), ("no simple command to class",)),
+    ("cat <<<'$' x", "mutating", (), (NA,)),
+    ("echo '$ x'", "mutating", (), (NA,)),
+    ("cat <<'E'\n$ ls\nE", "mutating", (), (NA,)),
+    # Quoting helps here only when typed.
+    (
+        "x='$'",
+        "mutating",
+        ("assigned text holding a substitution bash may evaluate",),
+        ("no simple command to class",),
+    ),
+    # Other findings. In these forms the gate still shows and classes the real command.
+    (
+        "! ! rm -rf x",
+        "destructive",
+        ("reserved word the parser took for a command name",),
+        (NA, "recursive removal"),
+    ),
+    (
+        "time ! sudo id",
+        "privileged",
+        ("reserved word the parser took for a command name",),
+        (NA, "requests elevation"),
+    ),
+    (
+        "0<<<w B=2 rm -rf x",
+        "destructive",
+        ("assignment after a descriptor the parser took for the command",),
+        (NA, "recursive removal"),
+    ),
+    (
+        "A=(x)y >/dev/null B=1 rm -rf x",
+        "destructive",
+        ("command name the parser took from the word before it",),
+        ("prefix assignment: A", "prefix assignment: B", NA, "recursive removal"),
+    ),
+    # Text the gate does not read.
+    ("bash -c 'echo ${x#$(sudo id)}'", "destructive", (), (NA, OPAQUE)),
+    ("bash -c '<<<$ sudo true'", "destructive", (), (NA, OPAQUE)),
+    ("bash -c 'echo ${y#$(sudo id)}; sudo -S $x'", "destructive", (), (NA, OPAQUE)),
+]
+
 
 @pytest.mark.parametrize("origin", ["typed", "proposal"])
-@pytest.mark.parametrize("command,cls,finding", BACKTICK_REJECTED)
-def test_backtick_findings_are_rejected(command, cls, finding, origin):
+@pytest.mark.parametrize("command,cls,finding", BACKTICK_REJECTED + HIDDEN_REJECTED)
+def test_hidden_command_findings_are_rejected(command, cls, finding, origin):
     result = classify(command, origin)
     assert (result.cls, result.rejected) == (cls, True), result
     prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
@@ -442,8 +561,8 @@ def test_backtick_findings_are_rejected(command, cls, finding, origin):
 
 
 @pytest.mark.parametrize("origin", ["typed", "proposal"])
-@pytest.mark.parametrize("command,cls,findings,others", BACKTICK_UNCHANGED)
-def test_other_backticks_and_findings_are_unchanged(command, cls, findings, others, origin):
+@pytest.mark.parametrize("command,cls,findings,others", BACKTICK_UNCHANGED + HIDDEN_UNCHANGED)
+def test_other_forms_and_findings_are_unchanged(command, cls, findings, others, origin):
     result = classify(command, origin)
     prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
     assert result.reasons == (*(f"{prefix}: {f}" for f in findings), *others), result
@@ -456,6 +575,30 @@ def test_backtick_in_a_substitution_the_gate_reads_keeps_its_reasons(origin):
     # can be shown and the input rejected as well.
     result = classify("cat <<E\n$(echo `sudo id`)\nE", origin)
     assert result.rejected and "requests elevation" in result.reasons, result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_merged_backticks_are_rejected_and_keep_their_reasons(origin):
+    # Rejected at a cost: the gate already shows the inner command.
+    result = classify("echo `id` `sudo id`", origin)
+    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert result.reasons == (
+        f"{prefix}: backtick substitutions the parser merged into one",
+        f"{prefix}: {UNREAD_EXPANSION}",
+        "command word is not a literal: id` `sudo",
+        "unreadable command word",
+        "requests elevation",
+        NA,
+    )
+
+
+def test_a_code_variable_rejects_a_proposal_only_where_the_line_may_write_it():
+    named = classify("echo PS4", "proposal")
+    assert (named.cls, named.rejected, named.reasons) == ("mutating", False, (NA,))
+    written = classify("read PS4", "proposal")
+    assert (written.cls, written.rejected) == ("mutating", True), written
+    assert has_reason(written, "unparseable proposal: a variable bash runs as code"), written
 
 
 # --- Rule 2 --------------------------------------------------------------------------
