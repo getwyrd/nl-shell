@@ -27,6 +27,8 @@ import stat
 
 import pytest
 
+import suite_home
+
 pytest_plugins = ["pytester"]
 
 ENV_FOR_MARKER = {
@@ -57,6 +59,7 @@ def isolated_environment(request, tmp_path_factory, monkeypatch):
     """A temporary HOME and history for every test; guarded privilege commands."""
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
+    request.addfinalizer(suite_home.activate(home))  # lets tests write its .bashrc (#338)
     monkeypatch.setenv("HISTFILE", str(home / ".bash_history"))
     for var, sub in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                      ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")):

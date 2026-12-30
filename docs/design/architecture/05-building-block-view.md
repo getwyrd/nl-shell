@@ -65,9 +65,10 @@ graph TB
 [ADR-0023](../adr/0023-os-targets.md) defines `targets/<id>/`; the shared gate
 procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate/v1.md)).
 `ubuntu-26.04` is the first and currently only target; bash remains the only shell.
-The folder currently contains `target.toml`, `sensitive.toml`, `gate-vectors.toml`
-and `prompts/`, plus `sudo-pty-vectors.toml`, the privilege prompts captured on the
-reference VM (#24), which only tests read. Targets are not packaged yet (#48, #50).
+The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
+`sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus `sudo-pty-vectors.toml`, the
+privilege prompts captured on the reference VM (#24), which only tests read. Targets are
+not packaged yet (#48, #50).
 
 - **REPL start-up (built):** Loads `target.toml` and command `prompts/`; selects by
   exact os-release `ID` and `VERSION_ID`, never `ID_LIKE` or a nearby version. With
@@ -77,9 +78,11 @@ reference VM (#24), which only tests read. Targets are not packaged yet (#48, #5
   mismatched weights; read `sensitive.toml` for sensitive-data handling. These inputs
   are not built.
 - **Gate integration (planned, #12, #190):** Use the target's package-owner query,
-  `sensitive.toml` and planned `allowlist.toml`. On a mismatched named target,
-  every command must need confirmation. These integrations are not built;
-  gate-vector loading from `gate-vectors.toml` is built for conformance tests.
+  `sensitive.toml` and, with authority, `allowlist.toml`. On a mismatched named target,
+  every command must need confirmation. These integrations are not built.
+  Built for assessment only: a caller that passes the selected target gets its
+  `allowlist.toml` compared, and a match still needs confirmation (#198). The REPL
+  does not pass it yet. Loading `gate-vectors.toml` is built for conformance tests.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
 - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;
@@ -88,7 +91,7 @@ reference VM (#24), which only tests read. Targets are not packaged yet (#48, #5
 - **Pipeline (planned):** Reads `harvest.toml` for harvest inputs and the reference
   VM, `prompts/` for training and `eval/` for training/release evaluation.
   `harvest.toml` and `eval/` are build-time material, not runtime files; neither
-  exists yet, nor do `model.toml` or `allowlist.toml`.
+  exists yet, nor does `model.toml`.
 
 ## 5.2 Build-time components (not shipped)
 

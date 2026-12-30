@@ -73,9 +73,10 @@ def test_target_component_and_layout():
         )),
         ("Gate integration", (
             "(planned", "package-owner query", "`sensitive.toml`",
-            "planned `allowlist.toml`", "every command must need confirmation",
-            "integrations are not built", "gate-vector loading",
-            "`gate-vectors.toml` is built for conformance tests",
+            "with authority, `allowlist.toml`", "every command must need confirmation",
+            "integrations are not built", "Built for assessment only",
+            "a match still needs confirmation",
+            "Loading `gate-vectors.toml` is built for conformance tests",
         )),
         ("Reader module", (
             "(built, not yet wired into the REPL)", "`prompts/reader.yaml`",
