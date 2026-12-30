@@ -48,7 +48,8 @@ detection in #13.
 - **`-A` without a helper** is `no-pty-prompt` because sudo itself worked and refused. No
   helper or agent was involved.
 - **`su`.** Why it rejected the password was not investigated.
-- **`pkexec`** first printed this, and the operator chose `2`:
+- **`pkexec`** first printed this, and the operator chose `2`. The quote leaves out 11 bytes
+  of colour codes: `ESC[1;31m` before the first line and `ESC[0m` after it.
 
   ```text
   ==== AUTHENTICATING FOR org.freedesktop.policykit.exec ====
