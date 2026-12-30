@@ -617,7 +617,8 @@ def test_a_folder_that_became_a_link_out_of_the_root_allows_nothing(tmp_path):
 @pytest.mark.parametrize("contents", [None, b"\xff", b"#" * (1 << 22)], ids=["gone", "bad", "big"])
 def test_only_the_allowlist_of_the_selected_target_is_read(tmp_path, contents):
     # `targets.load` validated target.toml when the target was selected. It has no size limit, so
-    # the gate must not read it again for each command.
+    # the allowlist step must not read it again for each command. `rules.load` still does (#352);
+    # it reads the shipped target here, not this copy, so the spy below does not count it.
     target = copy_target(tmp_path, GOOD)
     path = target.folder / "target.toml"
     path.unlink()
