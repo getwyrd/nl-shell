@@ -6,7 +6,8 @@ returns a ``Result`` with the session-log ``gate`` shape
 
 The shell layer establishes syntax and stdin facts. The command layer reads the selected
 target's reviewed command policy. Live read-only resolution (§7) and sensitive paths (§8)
-remain separate steps.
+remain separate steps. The read-only allowlist (§6) applies only when the caller passes the
+selected ``Target``. Until §7 is built a match is still ``mutating``.
 
 Decision C: any gate failure (an unhandled node kind, the work budget, input over the size
 cap, any internal error) gives ``privileged``, rejected, reason "could not class".
@@ -20,8 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cache
 
-from nl_shell import render
-from nl_shell.gate import live, parse, rules, sensitive, words
+from nl_shell import render, targets
+from nl_shell.gate import allowlist, live, parse, rules, sensitive, words
 from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
 from nl_shell.gate.rules import Verdict
 
@@ -115,9 +116,13 @@ class _Tally:
         self.cls = "read-only"
         self.reasons: list[str] = []
         self.rejected = False
+        # How often a rule asked for more than read-only. ``_redirects`` takes out what counts for
+        # one simple command only.
+        self.raises = 0
 
     def raise_to(self, cls: str, reason: str | None = None) -> None:
         rank = RANK[cls]
+        self.raises += rank > 0
         if rank > self.rank or (rank == self.rank and cls == "session-altering"):
             self.rank, self.cls = rank, cls
         if reason and reason not in self.reasons:
@@ -148,27 +153,55 @@ def _could_not_class(detail: str) -> Result:
 
 
 def classify(
-    command: str, *, origin: str = "typed", label: str | None = None, target_id: str | None = None
+    command: str,
+    *,
+    origin: str = "typed",
+    label: str | None = None,
+    target_id: str | None = None,
+    target: targets.Target | None = None,
 ) -> Result:
     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
-    any. Never raises: a failure is decision C."""
+    any. ``target_id`` names the target whose command policy applies. ``target`` is the
+    selected target itself: it adds that target's allowlist, and stands for ``target_id`` when
+    that is absent. Without it, or when the two name different targets, nothing is allowlisted.
+    Never raises: a failure is decision C."""
     try:
-        return _classify(command, origin, label, target_id)
+        return _classify(command, origin, label, target_id, target)
     except parse.GateFailure as exc:
         return _could_not_class(str(exc))
     except Exception as exc:  # decision C: any internal error fails closed
         return _could_not_class(f"internal error ({type(exc).__name__})")
 
 
-def _classify(command: str, origin: str, label: str | None, target_id: str | None) -> Result:
+def _classify(
+    command: str,
+    origin: str,
+    label: str | None,
+    target_id: str | None,
+    target: targets.Target | None,
+) -> Result:
     if not isinstance(command, str) or origin not in ORIGINS:
         raise parse.GateFailure("bad arguments")
     if label is not None and label not in CLASSES:
         raise parse.GateFailure("unknown model label")
+    if target is not None and not isinstance(target, targets.Target):
+        raise parse.GateFailure("bad arguments")
+    if target is not None and target_id is None:
+        target_id = target.id
     policy = rules.load(target_id)
+    same = target is not None and target.id == target_id
+    allowed = allowlist.load(target) if same else allowlist.EMPTY
     tally = _Tally()
-    _assess(command, origin == "proposal", policy, tally, parse.WalkBudget(), rules.CommandBudget())
+    _assess(
+        command,
+        origin == "proposal",
+        policy,
+        allowed,
+        tally,
+        parse.WalkBudget(),
+        rules.CommandBudget(),
+    )
 
     # §1.7: the model's label raises, never lowers.
     if label is not None and RANK[label] > RANK[tally.cls]:
@@ -180,6 +213,7 @@ def _assess(
     command: str,
     proposal: bool,
     policy: rules.Policy,
+    allowed: allowlist.Allowlist,
     tally: _Tally,
     walk_budget: parse.WalkBudget,
     command_budget: rules.CommandBudget,
@@ -192,6 +226,7 @@ def _assess(
 ) -> None:
     """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
     loader variable of the shell before it can have put other code into it."""
+    raises_before = tally.raises
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
         if proposal:
@@ -226,6 +261,7 @@ def _assess(
             text,
             proposal,
             policy,
+            allowed,
             tally,
             walk_budget,
             command_budget,
@@ -247,21 +283,27 @@ def _assess(
         if nested and feature not in {"syntax error", "missing token"}:
             tally.raise_to("destructive", rules.OPAQUE)
 
-    _redirects(tally, layer)
+    raised_redirects = _redirects(tally, layer)
     _assignments(tally, layer)
     for name in layer.functions:
         tally.raise_to("session-altering", f"function definition: {name}")
+    # What the rules so far hold against the input as a whole counts for every command in it. A
+    # process substitution or a device path counts for the command that holds it. The allowlist
+    # refuses the first by itself: it is no literal argument and no plain redirect.
+    line_clear = tally.raises == raises_before
     if layer.process_substitutions:
         tally.raise_to("mutating", "process substitution")
-    if any(parse.has_device_socket(w.text) for w in layer.words) or parse.has_device_socket(
-        command
-    ):
+    socket_placed = any(parse.has_device_socket(w.text) for w in layer.words)
+    if socket_placed or parse.has_device_socket(command):
         tally.raise_to("mutating", "uses /dev/tcp or /dev/udp")
+        # In a comment or a here-doc body, no command is known to hold it.
+        line_clear &= socket_placed or any(r.device_socket for r in layer.redirects)
 
     if proposal:
         word_verdict = words.check(layer)
         if word_verdict is not None:
             tally.verdict(word_verdict)
+            line_clear = False
 
     def read_text(text: str) -> parse.ShellLayer:
         return parse.shell_layer(text, walk_budget)
@@ -279,9 +321,21 @@ def _assess(
     def piped() -> list[bool]:
         return parse.piped_without_unproven(command, layer, walk_budget)
 
+    @cache
+    def skips_nothing() -> bool:
+        return parse.skips_nothing(command)
+
     in_full = parse.published_in_full(command, layer)
+    loose = allowlist.loose_here_input(layer)
     for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
+        raises_before = tally.raises
         _shell_rules(tally, invocation, policy.system_dirs)
+        clear = (
+            line_clear
+            and tally.raises == raises_before
+            and not any(id(r) in raised_redirects for r in invocation.redirects)
+            and not any(parse.has_device_socket(w.text) for w in invocation.words)
+        )
         verdict = rules.classify(
             invocation,
             policy,
@@ -296,6 +350,19 @@ def _assess(
             piped=lambda n=n: piped()[n],
         )
         script, moved = verdict.script, verdict.moves_cwd
+        verdict = allowlist.assess(
+            invocation,
+            verdict,
+            policy,
+            allowed,
+            clear=clear,
+            names_kept=names_kept,
+            shown=lambda full=all_words, inv=invocation: (
+                full or skips_nothing() and parse.redirects_hold_no_argument(inv)
+            ),
+            fed=fed,
+            loose=loose,
+        )
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
         extra = sensitive.check(invocation)
@@ -308,6 +375,7 @@ def _assess(
                 script,
                 proposal,
                 policy,
+                allowed,
                 tally,
                 walk_budget,
                 command_budget,
@@ -345,9 +413,16 @@ def _assess(
         tally.raise_to("mutating", "no simple command to class")
 
 
-def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+def _redirects(tally: _Tally, layer: parse.ShellLayer) -> set[int]:
+    """The §2, §5 and Rule 4 answers for each redirect. Returns those (by ``id``) that raise only
+    the simple command they stand on. One on a loop, on a group or on an ``exec``, which can leave
+    it on the shell, stays in ``tally.raises``: it counts for every command of the input."""
+    of_one = {
+        id(r) for i in layer.invocations if not parse.may_rewire_stdin(i) for r in i.redirects
+    }
+    raised = set()
     for record in layer.redirects:
-        shown = record.display
+        raises_before, shown = tally.raises, record.display
         if not record.accepted:
             tally.reject(f"redirection rejected ({record.why}): {shown}")
         if layer.untrusted and record.kind in ("file_redirect", "loose"):
@@ -359,6 +434,10 @@ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
             tally.raise_to("mutating", "uses /dev/tcp or /dev/udp")
         if record.accepted and record.output and not record.exempt:
             tally.raise_to("mutating", f"output redirection: {shown}")
+        if tally.raises > raises_before and id(record.fact) in of_one:
+            raised.add(id(record.fact))
+            tally.raises = raises_before
+    return raised
 
 
 def _assignments(tally: _Tally, layer: parse.ShellLayer) -> None:

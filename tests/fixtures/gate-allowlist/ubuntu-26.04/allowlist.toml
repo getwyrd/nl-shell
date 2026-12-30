@@ -1,0 +1,60 @@
+# Test policy, not reviewed for use. It is broader than targets/ubuntu-26.04/allowlist.toml on
+# purpose, to exercise every field of spec policy-gate/v1 §6.2.
+
+[ls]
+flags = ["-a", "--all", "-l"]
+options = ["-I", "--ignore"]
+
+[cat]
+flags = ["-n", "--number"]
+stdin = true
+
+[head]
+flags = ["-q"]
+options = ["-n", "--lines"]
+stdin = true
+
+[apt]
+flags = ["--installed"]
+subcommands = ["list", "show"]
+max_operands = 2
+
+[sort]
+flags = ["-r", "--reverse"]
+options = ["-k", "--key"]
+stdin = true
+
+[grep]
+flags = ["-i", "-n"]
+options = ["-e"]
+stdin = true
+
+[xxd]
+flags = ["-p"]
+options = ["-l"]
+max_operands = 1
+stdin = true
+
+[uniq]
+flags = ["-c"]
+max_operands = 1
+stdin = true
+
+[man]
+
+[which]
+flags = ["-a"]
+
+[env]
+max_operands = 0
+
+# Wrappers and an interpreter: the command layer's row must keep them out.
+[nice]
+options = ["-n"]
+
+[xargs]
+
+[bash]
+flags = ["--version"]
+options = ["-c"]
+stdin = true

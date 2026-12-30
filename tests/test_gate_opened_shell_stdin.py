@@ -13,6 +13,7 @@ TARGET = "ubuntu-26.04"
 FOLDER = Path(__file__).resolve().parents[1] / "targets" / TARGET
 OPAQUE = "runs code the gate cannot read"
 UNKNOWN = "not allowlisted"
+HERE = "here-input to non-allowlisted command"
 ELEVATES = "requests elevation"
 FEED = "forbidden stdin feed"
 SHELL = "opens a shell"
@@ -35,8 +36,10 @@ def classify(command, origin):
 
 
 def shown(command, origin):
+    """The verdict without ``HERE``, which every sample with here-input gets, and no other (§2)."""
     result = classify(command, origin)
-    return result.cls, result.rejected, set(result.reasons)
+    assert (HERE in result.reasons) == ("<<" in command)
+    return result.cls, result.rejected, set(result.reasons) - {HERE}
 
 
 # --- must be raised ---------------------------------------------------------------

@@ -135,7 +135,8 @@ _V_VARS = (
 #   the marker), prints the end-of-output marker, writes D and runs the user's
 #   PROMPT_COMMAND elements; then `__nls_snap` sets PS1/PS2 (plain or exported ones only;
 #   others show in H), writes the snapshot and E, and sets PS1/PS2 again. Output is what lies
-#   between readline's end of the paste and that marker.
+#   between readline's end of the paste and that marker. A command can print the marker too:
+#   that ends the capture, not the copy to the real terminal (`_Output`).
 # - only builtins and parameter expansion (no `PATH` lookup). Each `$( … )` is parsed
 #   again when it runs, so `__nls_snap` turns `expand_aliases` off first (back on after E
 #   if it was on) and PS0/PROMPT_COMMAND quote their command words (`\builtin`).
@@ -345,6 +346,17 @@ PROMPT_GRACE = 1.0
 # Bound on waiting for the prompt before a paste, or for the end marker after E.
 _SETTLE = 3.0
 
+# With a terminal, the PTY is read once more at the end of the run (§6.2), because the
+# command's last output may still be unread: first all that is waiting, however late nl-shell
+# comes to it, then what still arrives until nothing comes for _TAIL_QUIET s. That second
+# part ends after _TAIL_MAX s, and no read starts later.
+_TAIL_QUIET = 0.01
+_TAIL_MAX = 0.05
+# At most this much is read then, and at most this much text is held until a later marker
+# shows that it is the command's. The command's own bytes come first and fit: a PTY nobody
+# reads takes far less (15 to 22 KB, measured on Linux 7.3).
+_TAIL_LIMIT = 256 * 1024
+
 # System call numbers for reading `/proc/<pid>/syscall`. readline waits for a line in
 # `pselect6` with nfds 1 (fd 0 only); the `read` builtin reads fd 0 with `read`.
 _SYSCALLS = {
@@ -469,10 +481,17 @@ class CommandResult:
 
 
 class _Output:
-    """The command's share of the PTY stream, bounded: after readline's end of the paste,
-    before the end marker. Later bytes are dropped. Markers may be split across reads.
-    With a ``sink`` (the terminal side of §6), that share is passed to ``sink.mirror`` as
-    it arrives and only what ``sink.capture`` returns is kept."""
+    """The command's share of the PTY stream, for the capture and for the copy.
+
+    The capture (``data``, bounded) is what lies after readline's end of the paste and
+    before the first end marker. Markers may be split across reads.
+
+    With a ``sink`` (the terminal side of §6), the command's share is also passed to
+    ``sink.mirror`` as it arrives, and the capture keeps only what ``sink.capture``
+    returns. The copy does not end at a marker, which the command can print itself (§6.2):
+    text after one is copied at once if the command was not over when it was read. Later
+    text is held; what lies before another marker is copied, and the rest is dropped as the
+    prompt hook's. :meth:`finish` takes the last read, which is for the copy only."""
 
     def __init__(self, limit: int, end: bytes, sink=None) -> None:
         self.limit = limit
@@ -482,21 +501,27 @@ class _Output:
         self.truncated = False
         self._accepted = False
         self._ended = False
+        self._delimited = False
+        self._capturing = True
         self._skip_cr = False
         self._pending = b""  # bytes that may be the start of a marker split across reads
+        self._held = bytearray()  # copy only: read after a marker once the command was over
 
     @property
     def ended(self) -> bool:
-        """The end marker was seen: nothing more is the command's."""
+        """An end marker was seen: nothing more is captured."""
         return self._ended
 
     @property
     def delimited(self) -> bool:
-        """Both markers were seen, in order, so ``data`` is exactly the command's output."""
-        return self._accepted and self._ended
+        """Both markers were seen, in order, so ``data`` is what lies between them."""
+        return self._delimited
 
-    def feed(self, chunk: bytes) -> None:
-        if self._ended:
+    def feed(self, chunk: bytes, over: bool) -> None:
+        """Take one read of the PTY. ``over``: the control channel, checked after that read,
+        showed that the command is over (``ProtocolTracker.command_over``), so the text may
+        already be the prompt hook's."""
+        if self._ended and self.sink is None:
             return
         buf = self._pending + chunk
         self._pending = b""
@@ -504,8 +529,9 @@ class _Output:
             pos = buf.find(_LINE_ACCEPTED)
             end = buf.find(self.end)
             if end >= 0 and (pos < 0 or end < pos):
-                self._ended = True  # the command ended before readline ended the paste
-                return
+                # The command ended before readline ended the paste, or a background job
+                # printed the marker: no capture, but the copy still starts at the paste.
+                self._ended = True
             if pos < 0:
                 self._pending = buf[-(max(len(_LINE_ACCEPTED), len(self.end)) - 1) :]
                 return
@@ -517,24 +543,60 @@ class _Output:
             self._skip_cr = False
             if buf[:1] == b"\r":
                 buf = buf[1:]
-        pos = buf.find(self.end)
-        if pos >= 0:
-            self._ended = True
+        if not self._ended:
+            pos = buf.find(self.end)
+            if pos < 0:
+                self._append(self._hold_back(buf))
+                return
+            self._ended = self._delimited = True
             self._append(buf[:pos])
-            if self.sink is not None:
+            if self.sink is not None and self._capturing:
                 self._keep(self.sink.flush())
+            buf = buf[pos:]  # the filter takes the marker out, as a terminal would read it
+        if self.sink is None:
             return
-        # Hold back only what may be the start of the marker, so a program's prompt that
-        # ends a read ("Name: ") reaches the real terminal at once.
+        if over:
+            self._hold(buf)
+        else:
+            self.sink.mirror(self._hold_back(buf))  # that marker did not end the command
+
+    def _hold_back(self, buf: bytes) -> bytes:
+        """``buf`` without what may be the start of a marker at its end, which waits for the
+        next read. Only that is held back, so a program's prompt that ends a read
+        ("Name: ") reaches the real terminal at once."""
         keep = _marker_start(buf, self.end)
-        self._append(buf[: len(buf) - keep])
         self._pending = buf[len(buf) - keep :]
+        return buf[: len(buf) - keep]
+
+    def _hold(self, buf: bytes) -> None:
+        """Text after a marker, read when the command was over: the command's if another
+        marker follows it. The oldest ``_TAIL_LIMIT`` bytes are held."""
+        pos = buf.rfind(self.end)
+        if pos >= 0:
+            self._held += buf[:pos][: _TAIL_LIMIT - len(self._held)]
+            self.sink.mirror(bytes(self._held) + self.end)
+            self._held.clear()
+            buf = buf[pos + len(self.end) :]
+        self._held += self._hold_back(buf)[: _TAIL_LIMIT - len(self._held)]
+
+    def finish(self, tail: bytes, over: bool, done: bool) -> None:
+        """End the copy with ``tail``, the last read of the run. Nothing of it is captured:
+        after a healthy run the capture is complete, and a degraded one keeps what was read
+        before the session degraded. ``over`` is as in :meth:`feed`; ``done``: ``D`` was
+        read. What is still held then follows the last marker and is dropped."""
+        self._capturing = False
+        if done and not self._ended and self.end not in self._pending + tail:
+            return  # the real marker was lost (fd 1 moved, say), and this ends in the prompt
+        self.feed(tail, over)
+        self._held.clear()
 
     def _append(self, data: bytes) -> None:
         if self.sink is not None and data:
             self.sink.mirror(data)
-            data = self.sink.capture(data)
-        self._keep(data)
+            if self._capturing:
+                data = self.sink.capture(data)
+        if self._capturing:
+            self._keep(data)
 
     def _keep(self, data: bytes) -> None:
         self.data += data
@@ -898,8 +960,9 @@ class Session:
         ``run`` this holds too: what the interrupted command still prints, and the stdin
         drain before ``E``, come before that moment. Bytes before that moment
         are the prompt and the user's prompt hook and are dropped. Known limit: a
-        background byte written in that short time is dropped as well; so is one written
-        while bash never waits on the terminal (fd 0 redirected).
+        background byte written in that short time is dropped as well; so is one that the
+        last read of a run with a terminal takes (§6.2), and one written while bash never
+        waits on the terminal (fd 0 redirected).
         """
         return self._background.take()
 
@@ -1043,14 +1106,6 @@ class Session:
                         owner.stop()  # §6.1: forwarding ends at D
                 elif kind == "E":
                     finished = value  # type: ignore[assignment]
-                    # Before the output: with fd 1 redirected the end marker never
-                    # reaches the terminal.
-                    if not self._tracker.degraded:
-                        self._check_fds_after_e()
-                    if self._tracker.started and not self._tracker.degraded:
-                        self._await_output_end(output)
-            if finished is not None:
-                self._drain_control()  # a record after E degrades, checked below
 
         def forwarding_over() -> bool:
             """Read the control channel now, before a write to the PTY: True from D on."""
@@ -1072,12 +1127,32 @@ class Session:
                 ready, writable, _ = select.select(
                     watch + owner.read_fds(), owner.write_fds(), [], _POLL
                 )
-            if fd in ready:
-                output.feed(self._read_pty())
+            chunk = self._read_pty() if fd in ready else b""
             if self._ctl_open and self._ctl in ready:
                 control()
+            if owner is not None and chunk:
+                # Bash writes D before its prompt hook prints anything, so if `chunk` holds
+                # text of the hook, D is readable now, or the command broke the channel
+                # before (§6.2). One read takes every record the channel holds; if it was
+                # closed after them, only a second read shows that.
+                for _ in range(2):
+                    if self._ctl_open and _select([self._ctl], 0):
+                        control()
+            if chunk:
+                output.feed(chunk, self._tracker.command_over)
             if owner is not None and finished is None and not self._tracker.degraded:
                 owner.pump(ready, writable, forwarding_over)
+
+            if finished is not None:
+                # Before the output: with fd 1 redirected the end marker never reaches the
+                # terminal.
+                if not self._tracker.degraded:
+                    self._check_fds_after_e()
+                if self._tracker.started and not self._tracker.degraded:
+                    self._await_output_end(output)
+                self._drain_control()  # a record after E degrades, checked below
+            if owner is not None and (finished is not None or self._tracker.degraded):
+                self._finish_copy(output)
 
             if self._tracker.degraded:
                 result = None
@@ -1119,8 +1194,17 @@ class Session:
                 self._tracker.degrade("no done record within the caller's timeout")
                 raise SessionTimeout(f"command did not finish within {timeout} s")
 
+    def _finish_copy(self, output: _Output) -> None:
+        """At the end of a run with a terminal, healthy or not, also when bash is stopped or
+        gone: the last read of the PTY, for the copy only (§6.2)."""
+        tail = self._read_tail()
+        for _ in range(2):  # as in _wait_for_result: records, then the channel's end
+            if not self._tracker.command_over and self._ctl_open and _select([self._ctl], 0):
+                self._read_control()
+        output.finish(tail, self._tracker.command_over, self._tracker.done is not None)
+
     def _await_output_end(self, output: _Output) -> None:
-        """After ``E``: read the PTY up to the end marker; degrade if the output can't be
+        """After ``E``: read the PTY up to an end marker; degrade if the output can't be
         delimited (reporting partial output for a command that ran would lie)."""
         assert self._proc is not None
         deadline = time.monotonic() + _SETTLE
@@ -1128,7 +1212,7 @@ class Session:
             if time.monotonic() > deadline:
                 break
             if _select([self._proc.fd], _POLL):
-                output.feed(self._read_pty())
+                output.feed(self._read_pty(), True)
         if self._tracker.degraded:
             return
         if not output.delimited:
@@ -1136,6 +1220,35 @@ class Session:
                 "the command's output could not be delimited (readline did not end a"
                 " bracketed paste, or the end marker before D never reached the terminal)"
             )
+
+    def _read_tail(self) -> bytes:
+        """What the PTY still holds at the end of a run, at most ``_TAIL_LIMIT`` bytes: first
+        all that is waiting, with no time limit, so a pause of nl-shell loses nothing; then
+        what still comes, until nothing does for ``_TAIL_QUIET`` s or ``_TAIL_MAX`` s are
+        over. It leaves the session's state alone: if bash is gone, the next run finds out."""
+        assert self._proc is not None
+        fd = self._proc.fd
+        tail = bytearray()
+        deadline: float | None = None  # set once nothing more is waiting
+        while len(tail) < _TAIL_LIMIT:
+            if deadline is None:
+                if not _select([fd], 0):
+                    deadline = time.monotonic() + _TAIL_MAX
+                    continue
+            else:
+                left = deadline - time.monotonic()
+                if left <= 0 or not _select([fd], min(_TAIL_QUIET, left)):
+                    break
+                if time.monotonic() >= deadline:
+                    break  # this thread was held up: what waits now may have come too late
+            try:
+                chunk = os.read(fd, _TAIL_LIMIT - len(tail))
+            except OSError:
+                chunk = b""  # EIO: bash has exited and the slave side is gone
+            if not chunk:
+                break
+            tail += chunk
+        return bytes(tail)
 
     def _result(
         self, done: Done, snapshot: Snapshot, before: Snapshot, output: _Output, owner=None

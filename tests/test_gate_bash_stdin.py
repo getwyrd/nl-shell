@@ -232,6 +232,7 @@ def test_default_path_does_not_certify_an_env_chain(origin):
 FEED = "forbidden stdin feed"
 ELEVATES = "requests elevation"
 NOT_ALLOWLISTED = "not allowlisted"
+HERE = "here-input to non-allowlisted command"
 ARGV = "unreadable elevated argv"
 FINDS = "find executes a command"
 BUILTIN = "session builtin"
@@ -243,7 +244,8 @@ LONE_DOLLAR = "lone `$` the parser joined to the word after it"
 
 class Before(NamedTuple):
     """The verdict of one command as the gate gave it before it followed the feed inward. The
-    tables below hold what revision 4786094 returned, for each command and both origins."""
+    tables below hold what revision 4786094 returned, for each command and both origins. ``HERE``
+    came later (#198): a command that is not a full allowlist match also gets it for here-input."""
 
     cls: str
     reasons: tuple[str, ...]
@@ -404,7 +406,7 @@ REFUSED_SCRIPTS = [
         r"watch -n \  sudo ls",
     ),
     *cases(POSSIBLE.plus(BUILTIN), r"exec -a \  sudo which sudo"),
-    *cases(POSSIBLE_ARGV.unparsed(LONE_DOLLAR), "xargs <<<$ -a f sudo ls"),
+    *cases(POSSIBLE_ARGV.unparsed(LONE_DOLLAR).plus(HERE), "xargs <<<$ -a f sudo ls"),
     *cases(
         POSSIBLE.plus("indeterminate inner command", "unreadable command word"),
         "xargs --arg-f=f env $x ls",
@@ -651,7 +653,9 @@ REFUSED_SCRIPTS = [
         "echo sudo; sudo ls",
     ),
     *cases(
-        POSSIBLE.unparsed(LONE_DOLLAR).plus("unparseable: redirection in untrusted text: <&2"),
+        POSSIBLE.unparsed(LONE_DOLLAR).plus(
+            "unparseable: redirection in untrusted text: <&2", HERE
+        ),
         "man <<<$ -P sudo <&2",
     ),
     *cases(POSSIBLE.plus(FINDS), r"setsid find . -exec which sudo \;"),
@@ -746,23 +750,28 @@ REFUSED_COMMANDS = [
     *cases(
         POSSIBLE_ARGV,
         "echo y | bash -c 'sudo ls $x'",
+        "echo y | bash -c 'which sudo vim $x'",
+    ),
+    *cases(
+        POSSIBLE_ARGV.plus(HERE),
         "bash -c 'sudo ls $x' <<< y",
         "bash -c 'sudo ls $x' <<< \"$y\"",
         "bash -c 'sudo ls $x' <<EOF\n$y\nEOF",
-        "echo y | bash -c 'which sudo vim $x'",
         "bash -c 'env -u PATH xargs sudo ls $x' <<< y",
     ),
     *cases(
-        POSSIBLE_ARGV.plus("prefix assignment: PATH"),
+        POSSIBLE_ARGV.plus("prefix assignment: PATH", HERE),
         "PATH=/tmp bash -c 'xargs sudo ls $x' <<< y",
     ),
     *cases(
-        POSSIBLE_ARGV.plus("command word is a path outside the system directories: /tmp/bash"),
+        POSSIBLE_ARGV.plus(
+            "command word is a path outside the system directories: /tmp/bash", HERE
+        ),
         "/tmp/bash -c 'xargs sudo ls $x' <<< y",
     ),
     # Also where that text adds nothing else: past an end-of-options marker and for code.
     *cases(
-        UNSEEN,
+        UNSEEN.plus(HERE),
         "bash -c 'sudo rm -- -f $x' <<< y",
         "bash -c 'sudo -- -S $x' <<< y",
         "bash -c 'flock -- -f sudo ls $x' <<< y",
@@ -937,7 +946,8 @@ SAME_SCRIPTS = [
     *cases(UNSEEN.plus("indeterminate option"), "y=sudo; sh -c '$0 ls' \"$y\""),
     *cases(UNSEEN.plus(FIND_OPEN), r"y=sudo; find . -exec$z $y ls \;"),
     # The command has a feed of its own, which is refused as before.
-    *cases(REJECTED.plus(FEED), "echo x | sudo ls", "sudo ls <<< y"),
+    *cases(REJECTED.plus(FEED), "echo x | sudo ls"),
+    *cases(REJECTED.plus(FEED, HERE), "sudo ls <<< y"),
 ]
 
 @pytest.mark.parametrize(("before", "script"), SAME_SCRIPTS)
@@ -1162,17 +1172,17 @@ SAME_COMMANDS = [
         "systemd-run --pipe -p Environment=LD_PRELOAD=/x which sudo",
     ),
     # A feed to a wrapper that replaces it, or to text that is not read.
-    *cases(POSSIBLE_ARGV, "bash -c 'xargs sudo ls $x' <<< y"),
+    *cases(POSSIBLE_ARGV.plus(HERE), "bash -c 'xargs sudo ls $x' <<< y"),
     *cases(
-        UNSEEN,
+        UNSEEN.plus(HERE),
         'bash -c "sudo ls $x" <<< y',
         "bash -c 'sudo ls' <<< y",
         string("sudo ls") + " <<< x",
-        "echo x | " + string("sudo ls"),
     ),
+    *cases(UNSEEN, "echo x | " + string("sudo ls")),
     # Refused as before.
     *cases(
-        DIRECT.rejecting("typed", "proposal").plus(FEED),
+        DIRECT.rejecting("typed", "proposal").plus(FEED, HERE),
         "sudo ls <<< y",
         "which sudo <<< y",
         "flock bash sudo ls <<< y",
@@ -1181,7 +1191,7 @@ SAME_COMMANDS = [
     *cases(
         Before(
             "privileged",
-            (ELEVATES, "command word is not a literal: $x", "unreadable command word", FEED),
+            (ELEVATES, "command word is not a literal: $x", "unreadable command word", FEED, HERE),
             rejects=("typed", "proposal"),
         ),
         "$x ls <<< y",

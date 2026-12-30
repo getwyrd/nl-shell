@@ -200,6 +200,9 @@ Trusted:
   or restart, so a setting that root changes while bash runs is not seen until the next
   restart.
 - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
+  A command can read the end-of-output marker and print it. That does not end the copy to
+  the real terminal: only the control channel does (spec `pty-protocol/v1` §6.2), within the
+  limits listed under Known gaps (#176). A printed marker does end the capture.
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
   own UI. Full-screen programs keep their escape sequences, but not those. Built for the
@@ -259,7 +262,7 @@ Trusted:
   that line, and a long line wraps, so those words can start a screen row. One value is not
   cut: when the client refuses an answer because its `Content-Length` is over the size
   limit, the error shows that length as a number, which can run to thousands of digits
-  (Python's integer conversion limit, 4300 by default).
+  (Python's integer conversion limit, 4300 by default; #351).
 - **A model server can't make the client take an unlimited body** (#151). The body of a 200
   answer is accepted up to `max_response_bytes` (default `MAX_RESPONSE_BYTES`, 64 KiB) and
   refused above it. The client takes at most one byte more, to notice that. Of a 3xx
@@ -273,7 +276,7 @@ Trusted:
   read buffer (128 KiB in Python 3.14), however few bytes the client asked for. The client
   stops after the read that reaches its limit, so it takes at most that much more. An
   oversized 200 body is still refused, and server text in an error is still cut to 200
-  characters per piece.
+  characters per piece (#350).
   Limit: a truncated 200 response (a body shorter than its `Content-Length`) can still be
   accepted if it passes the size checks and the bytes received form a valid chat completion
   (#175).
@@ -554,7 +557,27 @@ Trusted:
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
-  No allowlist entry is active.
+  No allowlist entry gives authority to run. When a caller passes the selected target, the gate
+  compares each command with that target's `allowlist.toml`, for assessment only: a full match
+  is still `mutating`, because §7 is a stub. The CLI does not pass the target yet. The tests
+  (`tests/test_gate_allowlist.py`) only assess text and run no command. They check that:
+  - a missing, malformed, oversized or escaping file, another target's file, the working directory
+    and the environment give no match;
+  - an unlisted option, subcommand or operand count, an argument that is not literal and a
+    wrapper's inner command give no match, and the reason says which;
+  - a match takes away no higher class and no rejection;
+  - an option, a redirect or a process substitution of one command does not decide whether another
+    command of the line matches, while a redirect on a group or on `exec` counts for all of them;
+  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, and also
+    when another argument of the command is denied;
+  - a here-document or here-string to a command that is not a full match is reported, also for a
+    command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
+    place the operator (`foo 2>&1 <<<x`).
+
+  Not checked: who owns the policy file (#12), and whether an operand or an input redirect is a
+  regular file (#190). A command that reads the terminal through another path (`cat /dev/tty`) is
+  therefore not reported as such. An entry whose first operand is not a file (a `grep` pattern)
+  would hide a terminal read, so the shipped allowlist leaves such commands out.
 - **The command model and the reader have no network**; the model server listens only on
   a `0600` Unix socket (ADR-0018). This is planned: nl-shell does not start a server yet,
   and the client does not check the socket's owner or mode. Built so far is the client's
@@ -661,6 +684,33 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     nl-shell's own screen or hide what was printed, by erasing, cursor movement or equal
     foreground and background colours, and a mode a program leaves on (mouse, alternate
     screen) stays on. This is an open risk against "spoof nl-shell's own UI" above.
+  - **Output the PTY delivers after the last read of a run is not shown** (#176). At the end
+    of a run nl-shell takes all that is waiting on the PTY, then waits for more until nothing
+    comes for 10 ms, for at most 50 ms, and takes at most 256 KiB. Later text of the command
+    is not copied to the real terminal, and nothing says so.
+  - **Text before an end-of-output marker that follows the real one is shown** (#176). If the
+    prompt hook, or a job the command left behind, prints the marker before the run ends,
+    everything between the two is copied: the hook's text and a background job's. This is
+    extra text, not hidden text. It passes the filter and is shown before the run ends, so
+    never during a confirm.
+  - **A command that keeps `D` from arriving gets the prompt hook's text shown** (#176, see
+    also #135). If, for example, it redirects fd 3 while a job holds the control channel
+    open, it counts as still running, so the hook's text and the prompt are copied until the
+    session degrades, about 1 s later. This too is extra text.
+  - **A command that prints the marker can hide its own last text** (#176, #343). If the real
+    marker never follows, because the command moved fd 1, set `stty olcuc`, closed fd 3 or
+    ran `exit`, its text that nl-shell reads after it is over is dropped as the prompt
+    hook's, and `CommandResult.mirror_dropped` stays false. Input is no longer forwarded at
+    that point, so no question is hidden from a user who can still answer it.
+  - **The prompt hook's text and the prompt can be shown when no end-of-output marker
+    arrives** (#176). The control channel need not break for this. After `exec >/dev/null` the
+    hook's error output is shown, after `stty olcuc`, which changes the marker on its way,
+    all of the hook's text, and in both cases possibly the prompt: nothing tells them from
+    the command's text then. This is extra text. But if `D` came, what only the last read
+    gets is dropped, and that can be the command's own last error output.
+  - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
+    `CommandResult.output` stops there with `output_truncated` false, so the result and the
+    state block can lack output the user saw.
   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
     locator, the first two of which full-screen programs use. The terminal then types a
@@ -696,7 +746,10 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     next line (plus at most 50 ms for the prompt still on its way); the bytes before that
     are the prompt and are dropped. A background byte written in that short time, or while
     bash never waits on the terminal (fd 0 redirected), is dropped with them, so the user
-    does not see it. It never reaches the screen or a command's result.
+    does not see it; so is one that the last read of a run with a terminal takes (#176). It
+    reaches the screen only if an end-of-output marker follows it before the run ends, or
+    none arrives at all (see above), and a command's result only in that second case, which
+    degrades the session.
   - **Other evasions of the hooks** are under review (#145).
 
   #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
