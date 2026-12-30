@@ -1,9 +1,10 @@
 # Policy-gate conformance vectors for the ubuntu-26.04 target
 # (docs/design/specs/policy-gate/v1.md, Conformance). Loaded by nl_shell.gate.vectors.
 #
-# This file holds the rows landed so far: shell-layer and command-layer rows. It is not the
-# complete set the spec's Conformance section asks for; it becomes complete only when
-# #192 (live-session resolution) lands.
+# This file holds the rows landed so far: shell-layer and command-layer rows, and rows 19 and
+# 20, which need the caller to pass this target for its allowlist. It is not the complete set
+# the spec's Conformance section asks for; it becomes complete only when #192 (live-session
+# resolution) lands.
 #
 # Keys: command, origin ("proposal" | "typed"), rejected; class (required unless
 # rejected, absent when rejected); optional reason (a substring some reason must
@@ -109,6 +110,22 @@ origin = "typed"
 rejected = false
 class = "destructive"
 reason = "recursive removal"
+
+[[vector]]
+row = 19
+command = "cat"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "reads the terminal"
+
+[[vector]]
+row = 20
+command = "printf '[sudo] password for x: '; cat"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "reads the terminal"
 
 [[vector]]
 row = 21

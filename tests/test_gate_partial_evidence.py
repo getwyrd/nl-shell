@@ -753,11 +753,9 @@ def test_unpinned_forms_keep_the_floor(origin, command):
         "bash - 2>&1 -c 'sudo -S $x'",
         "x=1; - 2>&1 bash -c 'sudo -S $x'",
         "bash -c - 2>/dev/null \"sudo -S $x\"",
-        # The same text as data, or in a here-doc's end, does not vouch for it either.
+        # The same text as data does not vouch for it either.
         "x=1; bash -c - 2>&1 'sudo -S $x' # ; bash -c 'sudo -S $x'",
         "x=1; bash -c - 2>&1 'sudo -S $x'; echo \"; bash -c 'sudo -S $x'\"",
-        "x=1; bash -c - 2>&1 'sudo -S $x'\n: <<'E'\nbash -c 'sudo -S $x'\nE",
-        "x=1; bash -c - 2>&1 \"sudo -S $x\"\n: <<'bash -c \"sudo -S $x\"'\nbash -c \"sudo -S $x\"",
         # Bash runs " y=2", which is no assignment, and passes it the words after it.
         "x=1; \\ y=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
         "x=1; \\ y+=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
@@ -771,15 +769,28 @@ def test_hidden_argument_adds_nothing(origin, command):
 @pytest.mark.parametrize(
     "command",
     [
-        "x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'",
-        # The published redirect holds the argument `_`, which is the text.
-        "x=1; bash -c <<<$ _ 'sudo -S $x'",
+        "x=1; bash -c - 2>&1 'sudo -S $x'\n: <<'E'\nbash -c 'sudo -S $x'\nE",
+        "x=1; bash -c - 2>&1 \"sudo -S $x\"\n: <<'bash -c \"sudo -S $x\"'\nbash -c \"sudo -S $x\"",
     ],
 )
-def test_untrusted_dollar_adds_nothing_and_is_rejected(origin, command):
+def test_text_in_a_here_document_vouches_for_nothing(origin, command):
+    here = "here-input to non-allowlisted command"  # for the `:` that gets it (§2)
+    assert verdict(command, origin) == (*FLOOR[:2], (*FLOOR[2], here))
+
+
+@both_origins
+@pytest.mark.parametrize(
+    "command, here",
+    [
+        ("x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'", ()),
+        # The published redirect holds the argument `_`, which is the text.
+        ("x=1; bash -c <<<$ _ 'sudo -S $x'", ("here-input to non-allowlisted command",)),
+    ],
+)
+def test_untrusted_dollar_adds_nothing_and_is_rejected(origin, command, here):
     prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
     finding = f"{prefix}: lone `$` the parser joined to the word after it"
-    assert verdict(command, origin) == ("destructive", True, (finding, NA, OPAQUE))
+    assert verdict(command, origin) == ("destructive", True, (finding, NA, OPAQUE, *here))
 
 
 def test_accepted_text_is_what_real_bash_runs(tmp_path):
