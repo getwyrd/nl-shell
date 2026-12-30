@@ -295,11 +295,27 @@ def _assess(
             names_kept=names_kept,
             piped=lambda n=n: piped()[n],
         )
+        script, moved = verdict.script, verdict.moves_cwd
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
         extra = sensitive.check(invocation)
         if extra is not None:
             tally.verdict(extra)
+        if script is not None:
+            # A shell that this command opens runs these bytes. Which shell, and its start-up
+            # files, are not proven: the text only adds to the floor that the command has.
+            _assess(
+                script,
+                proposal,
+                policy,
+                tally,
+                walk_budget,
+                command_budget,
+                nested=True,
+                cwd_unplaced=layer.moves_cwd or moved,
+                fed=True,
+                launched=False,
+            )
     if not nested and not layer.untrusted:
         # Decision B′ only raises, so it needs no proof of the launch, just of the words.
         found = [
