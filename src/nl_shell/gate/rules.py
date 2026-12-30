@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from glob import escape
-from itertools import pairwise
+from itertools import pairwise, takewhile
 from typing import NamedTuple
 
 from bashwalker.core import DECLARATION_BUILTINS
@@ -28,6 +28,7 @@ from nl_shell.gate.parse import (
     make_word,
     may_keep_stdin,
     named_descriptor,
+    names_a_file,
     redirects_may_keep_stdin,
     text_end,
 )
@@ -35,6 +36,9 @@ from nl_shell.gate.parse import (
 NOT_ALLOWLISTED = "not allowlisted"
 OPAQUE = "runs code the gate cannot read"
 FEED = "forbidden stdin feed"
+UNREADABLE = "unreadable command word"
+INDETERMINATE = "indeterminate inner command"
+OPENS_SHELL = "opens a shell"
 MODES = {
     "operands",
     "argv",
@@ -76,6 +80,16 @@ EFFECTS = {
 # Reviewed split-string implementations a target row can select.
 SPLIT_GRAMMARS = {"uutils": uutils_env.expand}
 ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
+# What an option of a shell opener does.
+OPENER_EFFECTS = {
+    "query",  # the program starts nothing, whatever else it gets
+    "no-script",  # a mode that reads no script; the last mode counts
+    "stdin-script",  # a mode that reads one
+    "script-file",  # its value names the script; the last one counts
+    "text",  # its value is text for the shell
+    "starts-operands",  # the operands are a command
+    "moves-cwd",  # the shell starts in another directory
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +99,11 @@ class Verdict:
     rejected: bool = False
     # The command's here-input is a script, and these rules classed that script.
     stdin_classed: bool = False
+    # The text of the command's own feed, when a shell that it opens takes that for its script
+    # (§4.1).
+    script: str | None = None
+    # That shell may start in another working directory or root.
+    moves_cwd: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +116,27 @@ class Rule:
     subs: dict[str, Rule]
     reserved: Rule | None
     attrs: dict
+
+
+class Opener(NamedTuple):
+    """A program that opens a shell, or queues shell text, when it gets no command of its own.
+    These facts only add to the verdict that the program has without them."""
+
+    grammar: Rule
+    # The first word is an operand, unless it starts with `-`.
+    leading: bool
+    # The operands before the command. Options may follow them.
+    skip: int
+    # Whether the operands after that are a command, and whether it is a shell that starts.
+    command: bool
+    shell: bool
+    # The operands are a user, after an optional `-`, and then arguments of the shell.
+    login: bool
+    moves_cwd: bool
+    # The words after which all others are arguments of a shell. That is `/bin/bash`, unless the
+    # value of this option before them names another program.
+    shell_after: frozenset[str]
+    shell_option: str
 
 
 class FeedFacts(NamedTuple):
@@ -115,6 +155,7 @@ class Policy(NamedTuple):
     system_dirs: frozenset[str]
     loader_variables: frozenset[str]
     feed_facts: FeedFacts
+    openers: dict[str, Opener]
 
 
 def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
@@ -299,6 +340,42 @@ def _rule(data, system_dirs, parent_options=None):
     )
 
 
+def _opener(entry, system_dirs):
+    entry = dict(entry)
+    own = {"command": True, "shell": True, "leading": False, "login": False, "moves_cwd": False}
+    flags = {key: entry.pop(key, default) for key, default in own.items()}
+    if not all(isinstance(value, bool) for value in flags.values()):
+        raise ValueError("invalid shell opener")
+    skip = entry.pop("skip", 0)
+    if type(skip) is not int or skip < 0:
+        raise ValueError("invalid operand count")
+    shell_after = frozenset(_strings(entry.pop("shell_after", [])))
+    shell_option = entry.pop("shell_option", "")
+    effects = entry.pop("effects", {})
+    if entry.keys() - {"permute", "flags", "required", "optional"}:
+        raise ValueError("unknown shell opener field")
+    grammar = _rule({**entry, "mode": "operands"}, system_dirs)
+    if (
+        not isinstance(effects, dict)
+        or effects.keys() - grammar.options.keys()
+        or set(effects.values()) - OPENER_EFFECTS
+        or entry.get("permute") and (flags["command"] or skip)
+        or flags["login"] and (flags["command"] or skip)
+        or shell_after and (grammar.options or skip)
+        or not isinstance(shell_option, str)
+        or bool(shell_option) != bool(shell_after)
+        or shell_option and not re.fullmatch(r"--[a-z][a-z-]*", shell_option)
+    ):
+        raise ValueError("invalid shell opener")
+    return Opener(
+        replace(grammar, effects=effects),
+        skip=skip,
+        shell_after=shell_after,
+        shell_option=shell_option,
+        **flags,
+    )
+
+
 @lru_cache(maxsize=8)
 def _decode(contents):
     doc = tomllib.loads(contents.decode())
@@ -310,6 +387,7 @@ def _decode(contents):
         "system_dirs",
         "loader_variables",
         "inherited_feed",
+        "opens_shell",
     }
     if set(doc) != fields or doc["version"] != 1:
         raise ValueError("invalid command-policy schema")
@@ -340,6 +418,13 @@ def _decode(contents):
     facts = FeedFacts(**{k: frozenset(_strings(v)) for k, v in doc["inherited_feed"].items()})
     if rows.keys() & facts.starts_next_word:
         raise ValueError("a row already says how this command starts another")
+    openers = {}
+    for entry in doc["opens_shell"]:
+        entry = dict(entry)
+        names = _strings(entry.pop("names"))
+        if not names or openers.keys() & set(names) or len(set(names)) != len(names):
+            raise ValueError("duplicate or empty shell opener")
+        openers.update(dict.fromkeys(names, _opener(entry, directories)))
     return Policy(
         rows,
         dynamic,
@@ -347,6 +432,7 @@ def _decode(contents):
         directories,
         loader_variables,
         facts,
+        openers,
     )
 
 
@@ -433,6 +519,20 @@ def _signal(text):
     return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
 
 
+def _shell_named(opener, words):
+    """The command word that a program with ``shell_after`` starts, given the ``words`` before
+    that one. The last option counts. A value that is not literal gives a word that is not."""
+    shell = Word("/bin/bash", True, "/bin/bash")
+    for word in words:
+        if word.literal:
+            name, given, value = word.text.partition("=")
+            if given and name == opener.shell_option:
+                shell = Word(value, True, value)
+        elif _shortens(word, [opener.shell_option]):
+            shell = word
+    return shell
+
+
 class _Filled(Word):
     """An argument whose value ``find`` or ``xargs`` supplies: unknown, but exactly one."""
 
@@ -496,6 +596,37 @@ def _literal_prefix(word):
     return prefix if all(map(_ONE_WORD.fullmatch, prefix)) else None
 
 
+def _option_shown(word):
+    """This word as an option, when it surely is one although its end is not literal:
+    ``--user="$u"`` or ``-t"$p"``. No option is named `?`, so a name that is not complete stays
+    unlisted."""
+    text = _prefix(word)
+    if word.literal or not text.startswith("-"):
+        return word
+    return Word(f"{text}?", True, f"{text}?")
+
+
+def _shortens(word, options):
+    """Whether this may be one of these long options cut short, which getopt accepts."""
+    name = _prefix(word).partition("=")[0]
+    return len(name) > 2 and any(option.startswith(name) for option in options)
+
+
+def _reads_no_script(given):
+    """Whether these options, as pairs of an effect and a value, keep a shell opener from
+    starting anything or from reading a script. The last mode counts."""
+    effects = [effect for effect, _ in given]
+    modes = [effect for effect in effects if effect in {"no-script", "stdin-script"}]
+    return "query" in effects or modes[-1:] == ["no-script"]
+
+
+def _login_arguments(opener, effects, operands):
+    """Whether the operands hold arguments of the shell after the user that it is for."""
+    if not opener.login or "starts-operands" in effects or not operands:
+        return False
+    return len(operands) > (2 if operands[0].text == "-" else 1)
+
+
 def _one_field(word):
     """Whether the shell passes exactly one argument for this word."""
     return (
@@ -506,6 +637,30 @@ def _one_field(word):
             p.literal or p.quoting == "double" and _SCALAR.fullmatch(p.source) for p in word.parts
         )
     )
+
+
+def _one_argument(word):
+    """Whether the shell passes one argument for this word, whatever that holds: ``"$pid"``, or a
+    path below ``~``. Unlike ``_one_field`` this takes every named variable for an ordinary one,
+    not for a nameref to ``a[@]`` (§4.1, *Opened shells*, open gaps)."""
+    return (
+        word.literal
+        or isinstance(word, _Filled)
+        or _tilde(word)
+        or bool(word.parts)
+        and all(
+            p.literal or p.quoting == "double" and not re.search(r"@|\$\{!", p.source)
+            for p in word.parts
+        )
+    )
+
+
+def _as_argument(word):
+    """This word for a reading that takes it for the one thing that it looks like: an option if it
+    starts as one, else an operand or a value."""
+    if word.literal or _prefix(word).startswith("-"):
+        return _option_shown(word)
+    return Word("?", True, "?")
 
 
 def _forwarded_argv(text, layer, slots):
@@ -622,6 +777,17 @@ def _literal_stdin(inv):
     return inv.stdin.value if inv.stdin == inv.redirects[-1].feed else None
 
 
+def _shown_script(inv):
+    """The text a shell reads that gets the here-feed of this command, as far as the walk shows
+    it. It serves only to add to a floor, so unlike above no redirect has to be ruled out."""
+    if inv.stdin.kind == "literal":
+        return inv.stdin.value
+    feeds = [r.feed for r in inv.redirects if r.feed is not None]
+    if feeds and feeds[-1].kind == "literal" and _keeps_here_feed(inv):
+        return feeds[-1].value
+    return None
+
+
 def preserves_script_stdin(source, layer, spec):
     """Prove that every statement leaves the remaining script available to Bash."""
     # Match the entire source to the walker's literal argv. A list of invocation
@@ -727,6 +893,7 @@ class _Assessment:
     budget: CommandBudget
     loader_variables: frozenset[str]
     feed_facts: FeedFacts
+    openers: dict[str, Opener]
     launch: Launch | None
     stdin_script: str | None
     nested: bool
@@ -752,6 +919,18 @@ class _Assessment:
     # The `--` words (by ``id``) that need not end the options: a row's grammar reads, or may
     # read, them as an option's value, or `xargs` replaces them by input.
     not_markers: set[int] = field(default_factory=set)
+    # A shell runs in this command, one runs its feed as a script, and the working directory of
+    # a shell in it may be another one.
+    shell_seen: bool = False
+    reads_feed: bool = False
+    moves_cwd: bool = False
+    # A program that may open a shell starts in this command: a shell opener, or one that takes
+    # text for a shell.
+    opener_seen: bool = False
+    # The arguments of the commands without a row. One of these may be a wrapper.
+    unplaced: list[Word] = field(default_factory=list)
+    # Something elevates or is rejected, and not only because a command word is not readable.
+    refusal_seen: bool = False
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
@@ -767,17 +946,21 @@ class _Assessment:
         if reason not in self.reasons:
             self.reasons.append(reason)
         self.rejected |= reject
+        if (reject or cls == "privileged") and reason not in {UNREADABLE, INDETERMINATE}:
+            self.refusal_seen = True
 
     def lookup(self, name):
         return _lookup(self.rows, name)
 
-    def named(self, word):
-        """The row of the system command a whole word names, if it does."""
+    def system_name(self, word):
+        """The system command that a whole word names, if it can name one."""
         if not _text_known(word):
             return None
-        name = word.text
-        if "/" in name:
-            name = system_command_path(name, self.system_dirs)
+        return system_command_path(word.text, self.system_dirs) if "/" in word.text else word.text
+
+    def named(self, word):
+        """The row of the system command a whole word names, if it does."""
+        name = self.system_name(word)
         return name and self.lookup(name)
 
     def conservative(self, words, stdin, elevated):
@@ -810,8 +993,10 @@ class _Assessment:
                 return
 
     def unknown(self, words, stdin):
-        self.add("privileged", "unreadable command word", self.proposal)
+        seen = self.refusal_seen
+        self.add("privileged", UNREADABLE, self.proposal)
         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
+        self.refusal_seen = seen  # all of this rests on the unreadable word
 
     def established(self, name):
         """Whether the input leaves a literal name on its reviewed program: a system path as
@@ -956,6 +1141,7 @@ class _Assessment:
             self.add("destructive", OPAQUE, elevates and self.proposal)
         if rule is None:
             self.add("mutating", NOT_ALLOWLISTED)
+            self.unplaced.extend(args)
             if (
                 elevated
                 and self.proposal
@@ -983,6 +1169,257 @@ class _Assessment:
                 direct=direct,
                 splits=established,
             )
+        self.open_shell(word, args, stdin, elevated)
+
+    def open_shell(self, word, args, stdin, elevated):
+        """What a program adds that opens a shell, or queues shell text, unless the words prove a
+        command of its own. Only the words before the first that is not literal can prove one: that
+        word can be several arguments or none. What the words after it show still adds."""
+        opener = _lookup(self.openers, word.text)
+        if opener is None or self.partial:
+            return  # decision B′ reads a text that is behind the floor already
+        self.opener_seen = True
+        self.budget.spend(len(args))
+        fixed = list(takewhile(lambda w: w.literal, args))
+        whole = len(fixed) == len(args)
+        effects, unknown = set(), False
+        if opener.shell_after:
+            at = next((i for i, w in enumerate(fixed) if w.text in opener.shell_after), None)
+            if at is None and whole:
+                return  # it starts nothing
+            command = [] if at is None else [_shell_named(opener, fixed[:at]), *fixed[at + 1 :]]
+            own = len(command) > 1
+            if whole and not own:
+                self.shell_behind(command, stdin, elevated)  # `--shell` can name any program
+        else:
+            given, operands, unknown = self.opener_words(opener, fixed, stdin, elevated)
+            effects = {effect for effect, _ in given}
+            if not unknown and _reads_no_script(given):
+                return
+            if (unknown or not whole) and self.reads_no_script(opener, args, stdin, elevated):
+                return
+            starts = "starts-operands" in effects
+            command = operands if opener.command or starts else []
+            files = [value for effect, value in given if effect == "script-file"]
+            coded = "text" in effects or _login_arguments(opener, effects, operands)
+            if coded or files:
+                self.gives_code(elevated)
+            own = not unknown and (
+                coded
+                or bool(command and command[0].text)
+                # `runuser -u USER` alone starts nothing.
+                or whole and starts and not command
+                # The job comes from this file, unless that is stdin under another name.
+                or whole and bool(files) and names_a_file(files[-1])
+            )
+        self.moves_cwd |= (
+            opener.moves_cwd
+            or "moves-cwd" in effects
+            or not own
+            and (unknown or not whole)
+            and "moves-cwd" in opener.grammar.effects.values()
+        )
+        if own:
+            if command:
+                self.shell_behind(command + args[len(fixed) :], stdin, elevated)
+            return
+        before = self.reads_feed
+        if unknown or not whole:
+            self.possible_shell(opener, args, stdin, elevated)
+        if stdin.kind == "terminal" and not stdin.inherited:
+            if opener.shell and whole and not unknown and not command:
+                self.default("shell", elevated)
+            return
+        self.gives_code(elevated)
+        if stdin.kind in {"feed", "undecided"}:
+            # A command that shows gets the feed, whatever other places one could start at.
+            self.reads_feed = before or not self.shows_command(opener, args, stdin, elevated)
+
+    def opener_words(self, opener, words, stdin, elevated):
+        """The options of a shell opener, each as its effect and value, and its operands, or the
+        command they are, and whether a word left open what it is."""
+        grammar = opener.grammar
+        if opener.leading and words and not words[0].text.startswith("-"):
+            words = words[1:]
+        opts, operands, unknown = self.scan(grammar, words, stdin, elevated)
+        if opener.skip:
+            # uutils chroot still reads options between its operand and the command.
+            more, operands, unread = self.scan(grammar, operands[opener.skip :], stdin, elevated)
+            opts, unknown = opts + more, unknown or unread
+        return [(grammar.effects.get(o), value) for o, value in opts], operands, unknown
+
+    def reads_no_script(self, opener, words, stdin, elevated):
+        """Whether the options prove that no script is read, up to the first word that leaves
+        something open. A value that is one argument leaves nothing open, whatever it holds. An
+        option that is not listed, wherever it stands, leaves all of them open."""
+        grammar = opener.grammar
+        words = self.budget.with_list_words(words)
+        if self.scan(grammar, list(map(_as_argument, words)), stdin, elevated)[2]:
+            return False
+        sure = list(map(_option_shown, takewhile(_one_argument, words)))
+        opts, _, _ = self.scan(grammar, sure, stdin, elevated, completed=True)
+        return _reads_no_script([(grammar.effects.get(o), value) for o, value in opts])
+
+    def shows_command(self, opener, args, stdin, elevated):
+        """Whether the words show a command of this shell opener that is no shell and hides none.
+        A word before it that is not literal must be one argument. It then counts as the operand
+        or value that it looks like, although it could hold an option."""
+        if opener.shell_after:
+            return False  # what follows is for a shell
+        sure = list(takewhile(_one_argument, args))
+        plain = list(map(_as_argument, sure))
+        given, operands, unknown = self.opener_words(opener, plain, stdin, elevated)
+        effects = {effect for effect, _ in given}
+        if (
+            unknown
+            or not operands
+            or not (opener.command or "starts-operands" in effects)
+            or "text" in effects
+        ):
+            return False
+        written = {id(stand_in): word for stand_in, word in zip(plain, sure)}
+        word, *rest = [written[id(w)] for w in operands] + args[len(sure) :]
+        if not (word.literal or _tilde(word)) or not word.text:
+            return False
+        trial = self.behind([word, *rest], stdin, elevated)
+        return not (
+            trial.shell_seen
+            or trial.opener_seen
+            or {UNREADABLE, INDETERMINATE, OPENS_SHELL} & set(trial.reasons)
+            or any(map(self.names_shell, trial.unplaced))  # `ionice bash`
+        )
+
+    def names_shell(self, word):
+        """Whether a whole word names a shell, or a program that opens one or runs a command."""
+        name = self.system_name(word)
+        row, opener = name and self.lookup(name), name and _lookup(self.openers, name)
+        return bool(row and row.mode == "shell" or opener and opener.command)
+
+    def gives_code(self, elevated):
+        """A shell that a shell opener starts, or may start, gets code the gate does not read."""
+        self.add("destructive", OPAQUE, elevated and self.proposal)
+        self.shell_seen = True
+
+    def possible_shell(self, opener, words, stdin, elevated):
+        """What the words of a shell opener show when they prove no command. This only raises, so
+        a word counts for each thing that it may be."""
+        words = self.budget.with_list_words(words)
+        if opener.shell_after:
+            may_be = (i for i, w in enumerate(words) if _may_be(w, opener.shell_after))
+            surely = (i for i, w in enumerate(words) if _literal(w) in opener.shell_after)
+            for at in {next(may_be, None), next(surely, None)} - {None}:
+                shell = _shell_named(opener, words[:at])
+                self.shell_behind([shell, *words[at + 1 :]], stdin, elevated)
+            return
+        if opener.command:
+            starts = self.command_starts(opener, words)
+        else:
+            # Its options can follow its operands, so the scan reads all words.
+            shown = list(map(_option_shown, words))
+            opts, operands, unknown = self.scan(opener.grammar, shown, stdin, elevated)
+            given = [(opener.grammar.effects.get(o), value) for o, value in opts]
+            if not unknown and _reads_no_script(given):
+                return
+            effects = {effect for effect, _ in given}
+            texts = [o for o, effect in opener.grammar.effects.items() if effect == "text"]
+            if (
+                effects & {"text", "script-file"}
+                or _login_arguments(opener, effects, operands)
+                or unknown and any(_shortens(w, texts) for w in shown)
+            ):
+                self.gives_code(elevated)
+                return
+            if "starts-operands" not in effects:
+                return
+            # An option that is not listed can take the word that seems to be the command.
+            words = operands
+            starts = [(i, i == 0) for i in range(len(words) if unknown else 1)]
+        for at, shown in starts:
+            if at >= len(words):
+                continue
+            word = words[at]
+            if not word.literal and not _tilde(word):
+                if shown:
+                    self.gives_code(elevated)  # the command word itself
+            elif self.lookup(word.text) or _lookup(self.openers, word.text):
+                self.shell_behind(words[at:], stdin, elevated)
+
+    def command_starts(self, opener, words):
+        """Where the command of a shell opener may start, each with whether that is so when every
+        word is what it looks like: one that is not literal an operand or a value. It may also be
+        options, the last of which takes the next word, and unquoted it may be no word or several.
+        An option that is not listed may be a listed one cut short, with a value or without."""
+        grammar = opener.grammar
+        # An architecture is the first word, or there is none.
+        leading = opener.leading and bool(words) and _prefix(words[0])[:1] != "-"
+        states = [(0, opener.skip + leading, True)]
+        seen = set(states)
+        for at, skip, shown in states:  # it grows while it is read
+            if at >= len(words):
+                continue
+            self.budget.spend(1)
+            word = _option_shown(words[at])
+            name = _literal(word)
+            if name == "--":
+                yield at + 1 + skip, shown
+                continue
+            if name is not None and name.startswith("-") and name != "-":
+                opts, _, unknown = self.scan(grammar, [word], _Input("unknown"), False)
+                if not unknown:
+                    ahead = [(at + 1, skip, shown)]
+                elif opts and opts[-1][1] is None and grammar.options[opts[-1][0]] == "required":
+                    ahead = [(at + 2, skip, shown)]
+                    if not all(_one_field(w) or _tilde(w) for w in words[at + 1 : at + 2]):
+                        ahead.append((at + 3, skip, False))
+                        if skip:
+                            ahead.append((at + 2, skip - 1, False))
+                elif shown or _shortens(word, grammar.options):
+                    ahead = [(at + 1, skip, shown), (at + 2, skip, shown)]
+                else:
+                    ahead = []  # the program refuses it
+            else:
+                if skip:
+                    ahead = [(at + 1, skip - 1, shown)]
+                else:
+                    yield at, shown
+                    ahead = []
+                if name is None and not _tilde(word) and not _prefix(word):
+                    ahead += [(at + 1, skip, False), (at + 2, skip, False)]
+            for state in ahead:
+                if not seen & {state, (*state[:2], True)}:
+                    seen.add(state)
+                    states.append(state)
+
+    def behind(self, words, stdin, elevated):
+        """The assessment of ``words`` alone, as the command that a shell opener starts."""
+        trial = replace(
+            self,
+            cls="mutating",
+            reasons=[],
+            rejected=False,
+            not_markers=set(),
+            shell_seen=False,
+            opener_seen=False,
+            unplaced=[],
+            refusal_seen=False,
+        )
+        trial.command(words, stdin, elevated, splits=True)
+        return trial
+
+    def shell_behind(self, words, stdin, elevated):
+        """Add the verdict of the command that a shell opener starts when that is a shell, leads to
+        one, elevates or is rejected, and the floor when a wrapper hides what it leads to. Any
+        other command keeps the verdict of an unclassified wrapper."""
+        trial = self.behind(words, stdin, elevated)
+        if trial.shell_seen or trial.refusal_seen:
+            for reason in trial.reasons:
+                self.add(trial.cls, reason, trial.rejected)
+        if trial.shell_seen:
+            self.shell_seen = True
+            self.reads_feed |= trial.reads_feed
+            self.moves_cwd |= trial.moves_cwd
+        elif {UNREADABLE, INDETERMINATE} & set(trial.reasons):
+            self.gives_code(elevated)
 
     def code(self, words, stdin, elevated):
         self.add("destructive", OPAQUE, elevated and self.proposal)
@@ -1001,7 +1438,7 @@ class _Assessment:
         elif effect and effect.startswith("forbid-"):
             self.settle("privileged", f"forbidden {effect[7:]} option", True)
         elif effect == "shell":
-            self.settle("privileged", "opens a shell", self.proposal)
+            self.settle("privileged", OPENS_SHELL, self.proposal)
         elif effect == "assignment" and value:
             key, sep, _ = _prefix(value).partition("=")
             if sep and key in self.forbidden_names:
@@ -1082,9 +1519,9 @@ class _Assessment:
         if action == "code":
             self.add("destructive", OPAQUE, elevated and self.proposal)
         elif action == "shell" and elevated:
-            self.add("privileged", "opens a shell", self.proposal)
+            self.add("privileged", OPENS_SHELL, self.proposal)
         elif action == "unknown-command":
-            self.add("privileged", "unreadable command word", self.proposal)
+            self.add("privileged", UNREADABLE, self.proposal)
 
     def evaluate(
         self,
@@ -1104,6 +1541,7 @@ class _Assessment:
         self.budget.spend(1 + len(words))
         elevates = row.floor == "privileged"
         elevated |= elevates
+        self.opener_seen |= row.mode == "text" and not uncertain
         if self.partial and row.mode in _CODE_MODES:
             self.scan(row, words, stdin, elevated)  # only for the `--` words it takes as values
             self.add(row.floor, row.reason)
@@ -1172,7 +1610,7 @@ class _Assessment:
             if row.mode in {"argv", "replace-argv", "subcommands"}:
                 self.conservative(words, stdin, elevated)
             if row.mode in {"argv", "replace-argv"} and not dynamic:
-                self.add("privileged", "indeterminate inner command", self.proposal)
+                self.add("privileged", INDETERMINATE, self.proposal)
             if (
                 row.mode in {"shell", "interpreter", "signal", "refspec"}
                 or row.attrs.get("glob")
@@ -1324,6 +1762,7 @@ class _Assessment:
                         self.add("destructive", "indeterminate subcommand")
         elif row.mode in {"interpreter", "shell"}:
             if args or values or stdin.kind != "terminal":
+                self.shell_seen |= row.mode == "shell"
                 self.code(args, stdin, elevated)
             else:
                 self.default(row.attrs["terminal"], elevated)
@@ -1363,6 +1802,7 @@ class _Assessment:
         if not readable or self.launch.loader_written:
             self.add("destructive", OPAQUE, elevated and self.proposal)
         if not readable:
+            self.shell_seen = True  # as far as the gate can tell
             return False
         # The raise and the refusal that whole words of the unread string give still stand. The
         # decoded argv shows which of them gets the feed of the shell.
@@ -1737,6 +2177,7 @@ def classify(
         budget,
         policy.loader_variables,
         policy.feed_facts,
+        policy.openers,
         launch,
         script,
         nested,
@@ -1771,7 +2212,9 @@ def classify(
         state.cls,
         tuple(state.reasons) or (NOT_ALLOWLISTED,),
         state.rejected,
-        state.stdin_classed,
+        stdin_classed=state.stdin_classed,
+        script=_shown_script(invocation) if state.reads_feed else None,
+        moves_cwd=state.moves_cwd,
     )
 
 
@@ -1798,6 +2241,7 @@ def read_shape(
         CommandBudget(),
         policy.loader_variables,
         policy.feed_facts,
+        policy.openers,
         launch=None,
         stdin_script=None,
         nested=False,
@@ -1864,6 +2308,7 @@ def partial_evidence(
         budget,
         policy.loader_variables,
         policy.feed_facts,
+        policy.openers,
         launch=None,
         stdin_script=None,
         nested=False,

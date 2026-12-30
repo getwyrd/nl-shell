@@ -101,6 +101,18 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+Some programs open a shell when they get no command of their own, such as `unshare`, `chroot /mnt` or
+`script`, and `at` queues text for one. The gate treats what they read from stdin as code:
+`echo ls | unshare` is destructive. It also reads the text of a here-string or here-document, so
+`unshare <<<'sudo -i'` and `at now <<<'sudo rm -rf /'` are rejected. This only raises the result,
+because the gate cannot prove which shell runs. The target lists these programs and their options in
+the table `opens_shell` of `commands.toml`. If the gate is not sure that such a program has a command
+of its own, it assumes the shell. A word it cannot read does not hide the code after it:
+`runuser "$u" -c '…'` and `chroot "$dir" bash -c '…'` are destructive, whatever stdin is. When a
+quoted word comes before a visible command that is not a shell, as in
+`nsenter -t "$pid" -n nft -f - <<'EOF'`, the command stays destructive, but the gate does not read
+its text as a script.
+
 Such code can still show something. When `bash -c '…'` holds one simple command that ends in a
 variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
 proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the

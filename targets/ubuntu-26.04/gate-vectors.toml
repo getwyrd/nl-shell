@@ -450,3 +450,195 @@ origin = "proposal"
 rejected = false
 class = "destructive"
 reason = "runs code the gate cannot read"
+
+# Opened shells: without a command of its own, the program gives its stdin to a shell (#339).
+[[vector]]
+command = "unshare <<<'sudo -i'"
+origin = "typed"
+rejected = true
+reason = "requests elevation"
+
+[[vector]]
+command = "unshare <<<'sudo -i'"
+origin = "proposal"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "chroot / <<<'sudo -i'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "chroot / <<<'sudo -i'"
+origin = "proposal"
+rejected = true
+reason = "requests elevation"
+
+[[vector]]
+command = "echo 'rm -rf ~' | unshare"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "echo 'rm -rf ~' | unshare"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "at now <<<'sudo rm -rf /'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "at now <<<'sudo rm -rf /'"
+origin = "proposal"
+rejected = true
+reason = "requests elevation"
+
+[[vector]]
+command = "echo 'sudo rm -rf /' | at now"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "unshare <<<'ls'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "chroot /mnt ls <<<'x'"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "sudo unshare -r ls"
+origin = "proposal"
+rejected = true
+reason = "undeclared elevated option"
+
+[[vector]]
+command = "at -f /dev/null now <<<'sudo ls'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "at -f /dev/null now <<<'sudo ls'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "at -f /dev/stdin now <<<'sudo ls'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "at -b -l <<<'sudo ls'"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "runuser -c bash <<<'sudo -i'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "runuser \"$u\" -c 'rm -rf ~'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "chroot \"$dir\" bash -c 'rm -rf ~'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "at -q \"$q\" -f job now"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "runuser bob --comm='rm -rf ~'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "nsenter -t \"$pid\" -n ip addr"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "nsenter -t \"$pid\" -n tee f <<<'sudo ls'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "chroot \"$dir\" ls <<<'sudo x'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "chroot \"$dir\" <<<'sudo -i'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "chroot \"$dir\" bash <<<'sudo -i'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "at -q \"$q\" -l <<<'sudo ls'"
+origin = "proposal"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
+command = "unshare env -S 'sudo -s' <<<'rm -rf /'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "capsh --shell=/usr/bin/sudo -- -i"
+origin = "proposal"
+rejected = true
+reason = "opens a shell"

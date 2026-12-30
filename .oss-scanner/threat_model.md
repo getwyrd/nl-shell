@@ -471,6 +471,34 @@ Trusted:
     `run0` in `y=sudo; flock run{-10..10} $y ls` or in `flock run{-10..10}{,$y} ls`;
   - the expanding-text form of B′ (`bash -c "sudo ls $x" <<< y`), where only completed options count.
 
+  Some programs open a shell, or queue text for one, when they get no command of their own
+  (`unshare`, `nsenter`, `chroot`, `setarch` and its aliases, `script`, `fakeroot`, `runuser`,
+  `capsh --`, `at`, `batch`). Text on their stdin is then code. The target lists them in
+  `opens_shell`, and the gate keeps the unreadable-code floor for that text. Literal text of a
+  here-string or here-document is assessed as well, so `unshare <<<'sudo -i'` and
+  `at now <<<'sudo rm -rf /'` are rejected. The floor never goes away, because `$SHELL` and its
+  start-up files are not proven. An option that the target does not list, or a word that is not
+  literal, never proves that the program has a command of its own. Text for the shell in an option
+  (`runuser -c`, `script -c`) and the job file of `at -f` keep the floor too. When literal words prove
+  it, stdin does not count as the script then, unless the job file may be stdin itself
+  (`at -f /dev/stdin`). The verdict of the command behind such a program is added when that is a
+  shell, elevates or is rejected (`unshare env -S 'sudo -s'`, `capsh --shell=/usr/bin/sudo -- -i`).
+  A word that the gate cannot read does not hide code in the words after it, also at the terminal:
+  `runuser "$u" -c 'rm -rf ~'` and `chroot "$dir" bash -c 'rm -rf ~'` have the floor. The gate looks
+  at each place where the command can start, and a command word that is not literal has the floor.
+  Behind a quoted word, a visible command that is no shell gets the feed, so the gate does not assess
+  the text: `chroot "$dir" tee f <<<'sudo ls'` has only the floor.
+  Residual gaps, where such text runs without the floor: a listed program behind a wrapper without
+  a row (`ionice unshare <<<'sudo -i'`); `systemd-nspawn --pipe`; `ssh HOST`, whose shell runs on
+  another machine; and, at the terminal, a word whose value is itself the option or the shell that
+  makes code of the others (`at "$x" job now` with `x=-f`, `chroot $d` with `d='/ sh x.sh'`).
+  Residual gaps, where the floor applies, but the gate does not show the elevation and does not reject
+  the feed: `echo 'sudo -i' | unshare` and `runuser -c bash <<<'sudo -i'`; a quoted word that is
+  itself an option, or a nameref that gives several arguments (`chroot "$o" /srv <<<'sudo -i'` with
+  `o=--skip-chdir`); a shell without a row behind a quoted word (`chroot "$dir" csh <<<'sudo -i'`);
+  and a job file that is a symlink to stdin (`at -f job now <<<'sudo -i'`, with `job` pointing to
+  `/dev/stdin`), because the gate judges the path as text and does not look at the disk.
+
   For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
   arguments, is classed by the argv it runs. The gate must first prove which argument is the
   command. A discarded word that may be several arguments or none, a loader variable or a
@@ -508,8 +536,9 @@ Trusted:
   installed one. A loader variable that `env` sets for its command, inside the string or beside
   it, can load code into that command. It does not raise the class, as in the direct form
   (`env LD_PRELOAD=/x true` is `mutating`).
-  A wrapper without such a row (for example `ionice`, `stdbuf`, `setsid`, `flock` or `unshare`)
-  is classed as an ordinary unknown command, as in the direct form. Whoever controls a variable
+  A wrapper without such a row (for example `ionice`, `stdbuf`, `setsid` or `flock`)
+  is classed as an ordinary unknown command, as in the direct form. So is `unshare`, apart from what
+  is said about opened shells above. Whoever controls a variable
   in its arguments can replace the command it runs: `env -S 'ionice -c' 3 -c $Y printf x` with
   `Y='2 rm f'` runs `rm` and is `mutating`. The same holds for a `~` word or a leading `-` in its
   arguments. Only a word that `env` reaches in its own split pass keeps the floor there. An

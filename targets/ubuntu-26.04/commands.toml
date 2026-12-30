@@ -44,6 +44,94 @@ data_without_long_options = ["dpkg"]
 # These have no row, but start their first operand. A wrapper that directly follows is started.
 starts_next_word = ["setsid"]
 
+# Programs that open a shell, or queue shell text, when they get no command of their own. The
+# shell then reads its script from stdin (policy-gate/v1 §4.1, "Opened shells"). These entries
+# only add to a verdict: each program keeps the one it has as an unclassified command, or from its
+# row below. An option that is not listed, or a word that is not literal, proves no command.
+[[opens_shell]]
+names = ["unshare"]
+flags = ["--fork", "--help", "--keep-caps", "--map-auto", "--map-current-user", "--map-root-user", "--version", "-C", "-T", "-U", "-V", "-c", "-f", "-h", "-i", "-m", "-n", "-p", "-r", "-u"]
+required = ["--boottime", "--load-interp", "--map-group", "--map-groups", "--map-user", "--map-users", "--monotonic", "--owner", "--propagation", "--root", "--setgid", "--setgroups", "--setuid", "--wd", "-G", "-R", "-S", "-l", "-w"]
+optional = ["--cgroup", "--ipc", "--kill-child", "--mount", "--mount-binfmt", "--mount-proc", "--net", "--pid", "--time", "--user", "--uts"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-R" = "moves-cwd", "--root" = "moves-cwd", "-w" = "moves-cwd", "--wd" = "moves-cwd" }
+
+[[opens_shell]]
+names = ["nsenter"]
+flags = ["--all", "--env", "--follow-context", "--help", "--join-cgroup", "--keep-caps", "--no-fork", "--preserve-credentials", "--user-parent", "--version", "-F", "-V", "-Z", "-a", "-c", "-e", "-h"]
+required = ["--net-socket", "--target", "--wdns", "-G", "-N", "-S", "-W", "-t"]
+optional = ["--cgroup", "--ipc", "--mount", "--net", "--pid", "--root", "--setgid", "--setuid", "--time", "--user", "--uts", "--wd", "-C", "-T", "-U", "-i", "-m", "-n", "-p", "-r", "-u", "-w"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+moves_cwd = true
+
+# uutils and GNU. The operand before the command is the new root.
+[[opens_shell]]
+names = ["chroot", "gnuchroot"]
+flags = ["--help", "--skip-chdir", "--version", "-V", "-h"]
+required = ["--groups", "--userspec"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+skip = 1
+moves_cwd = true
+
+# An architecture may come first, and only first. The aliases take none.
+[[opens_shell]]
+names = ["setarch"]
+flags = ["--32bit", "--3gb", "--4gb", "--addr-compat-layout", "--addr-no-randomize", "--fdpic-funcptrs", "--help", "--list", "--mmap-page-zero", "--read-implies-exec", "--short-inode", "--sticky-timeouts", "--uname-2.6", "--verbose", "--version", "--whole-seconds", "-3", "-B", "-F", "-I", "-L", "-R", "-S", "-T", "-V", "-X", "-Z", "-h", "-v"]
+optional = ["--show"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "--list" = "query", "--show" = "query" }
+leading = true
+
+[[opens_shell]]
+names = ["linux32", "linux64", "i386", "x86_64"]
+flags = ["--32bit", "--3gb", "--4gb", "--addr-compat-layout", "--addr-no-randomize", "--fdpic-funcptrs", "--help", "--mmap-page-zero", "--read-implies-exec", "--short-inode", "--sticky-timeouts", "--uname-2.6", "--verbose", "--version", "--whole-seconds", "-3", "-B", "-F", "-I", "-L", "-R", "-S", "-T", "-V", "-X", "-Z", "-h", "-v"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query" }
+
+# Its operand is the log file. It also has a row below.
+[[opens_shell]]
+names = ["script"]
+flags = ["--append", "--flush", "--force", "--help", "--quiet", "--return", "--version", "-V", "-a", "-e", "-f", "-h", "-q"]
+required = ["--command", "--echo", "--log-in", "--log-io", "--log-out", "--log-timing", "--logging-format", "--output-limit", "-B", "-E", "-I", "-O", "-T", "-c", "-m", "-o"]
+optional = ["--timing", "-t"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-c" = "text", "--command" = "text" }
+command = false
+permute = true
+
+# at(1) 3.2.5, universe. The operands are the time. at accepts one of `-l`, `-r`, `-d`, `-c` and
+# `-b`, and ends with a usage error at a second one. The gate takes the last.
+[[opens_shell]]
+names = ["at", "batch"]
+flags = ["-M", "-V", "-b", "-c", "-d", "-h", "-k", "-l", "-m", "-r", "-v"]
+required = ["-f", "-o", "-q", "-t", "-u"]
+effects = { "-V" = "query", "-h" = "query", "-c" = "no-script", "-d" = "no-script", "-l" = "no-script", "-r" = "no-script", "-b" = "stdin-script", "-f" = "script-file" }
+command = false
+shell = false
+permute = true
+
+# Its operands are a user and arguments of the shell (`login`), or a command with `-u USER`.
+[[opens_shell]]
+names = ["runuser"]
+flags = ["--fast", "--help", "--login", "--no-pty", "--preserve-environment", "--pty", "--version", "-P", "-T", "-V", "-f", "-h", "-l", "-m", "-p"]
+required = ["--command", "--group", "--session-command", "--shell", "--supp-group", "--user", "--whitelist-environment", "-G", "-c", "-g", "-s", "-u", "-w"]
+effects = { "-h" = "query", "--help" = "query", "-V" = "query", "--version" = "query", "-c" = "text", "--command" = "text", "--session-command" = "text", "-u" = "starts-operands", "--user" = "starts-operands" }
+command = false
+login = true
+moves_cwd = true
+permute = true
+
+# `fakeroot` is a link to one of the other two, which the package installs.
+[[opens_shell]]
+names = ["fakeroot", "fakeroot-sysv", "fakeroot-tcp"]
+flags = ["--help", "--unknown-is-real", "--version", "-h", "-u", "-v"]
+required = ["--faked", "--fd-base", "--lib", "-b", "-f", "-i", "-l", "-s"]
+effects = { "-h" = "query", "--help" = "query", "-v" = "query", "--version" = "query" }
+
+# Without one of these words it starts nothing. After it come the arguments of `/bin/bash`, or of
+# the program that this option names. The option takes its value only after a `=`.
+[[opens_shell]]
+names = ["capsh"]
+shell_after = ["--", "-+"]
+shell_option = "--shell"
+moves_cwd = true
+
 [[command]]
 names = ["sudo"]
 mode = "argv"

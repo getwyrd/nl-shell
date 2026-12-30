@@ -163,7 +163,7 @@ def _may_be_descriptor(path: str) -> bool:
     return len(parts) == 1 or parts[-2] == "fd"
 
 
-def _names_a_file(target: Word | None) -> bool:
+def names_a_file(target: Word | None) -> bool:
     """Whether a literal input target names something other than the stdin of the shell. The
     system trees hold names for it: ``/dev/stdin``, ``/dev/fd/0``, and after ``2<&0`` also
     ``/dev/stderr``. A relative target can be one of them too (``stderr`` with the cwd at
@@ -191,7 +191,7 @@ def named_descriptor(redirect: Redirect) -> str | None:
         return None
     if redirect.operator in ("<&", ">&"):
         return target.text.removesuffix("-")
-    if _names_a_file(target):
+    if names_a_file(target):
         return None
     name = _normal_path(target.text)[0].rpartition("/")[2]
     return _STREAMS.get(name, name)
@@ -218,7 +218,7 @@ def redirects_may_keep_stdin(redirects: Iterable[Redirect]) -> bool:
             if source != "0":
                 kept = source != "-"
         else:
-            kept = redirect.kind != "file_redirect" or not _names_a_file(target)
+            kept = redirect.kind != "file_redirect" or not names_a_file(target)
     return kept
 
 
