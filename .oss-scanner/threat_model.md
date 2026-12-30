@@ -528,7 +528,27 @@ Trusted:
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
-  No allowlist entry is active.
+  No allowlist entry gives authority to run. When a caller passes the selected target, the gate
+  compares each command with that target's `allowlist.toml`, for assessment only: a full match
+  is still `mutating`, because §7 is a stub. The CLI does not pass the target yet. The tests
+  (`tests/test_gate_allowlist.py`) only assess text and run no command. They check that:
+  - a missing, malformed, oversized or escaping file, another target's file, the working directory
+    and the environment give no match;
+  - an unlisted option, subcommand or operand count, an argument that is not literal and a
+    wrapper's inner command give no match, and the reason says which;
+  - a match takes away no higher class and no rejection;
+  - an option, a redirect or a process substitution of one command does not decide whether another
+    command of the line matches, while a redirect on a group or on `exec` counts for all of them;
+  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, and also
+    when another argument of the command is denied;
+  - a here-document or here-string to a command that is not a full match is reported, also for a
+    command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
+    place the operator (`foo 2>&1 <<<x`).
+
+  Not checked: who owns the policy file (#12), and whether an operand or an input redirect is a
+  regular file (#190). A command that reads the terminal through another path (`cat /dev/tty`) is
+  therefore not reported as such. An entry whose first operand is not a file (a `grep` pattern)
+  would hide a terminal read, so the shipped allowlist leaves such commands out.
 - **The command model and the reader have no network**; the model server listens only on
   a `0600` Unix socket (ADR-0018). This is planned: nl-shell does not start a server yet,
   and the client does not check the socket's owner or mode. Built so far is the client's

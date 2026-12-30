@@ -1,0 +1,14 @@
+# A stand-in for the shipped target, so that tests can use policy the shipped allowlist does
+# not grant. Only tests load it. The command policy is still the shipped commands.toml.
+id = "ubuntu-26.04"
+display_name = "Allowlist test fixture"
+shell = "bash"
+package_owner_query = ["dpkg", "-S"]
+
+[os_release]
+ID = "ubuntu"
+VERSION_ID = "26.04"
+
+[sudo]
+implementation = "sudo-rs"
+version = "0.2.13"

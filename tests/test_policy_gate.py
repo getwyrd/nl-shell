@@ -9,6 +9,7 @@ Rule 6 runs on every result: ``classify`` below checks every reason it returns.
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from dataclasses import dataclass
@@ -53,8 +54,10 @@ def assert_clean(reasons) -> None:
             assert not render.is_hidden(char), (reason, hex(code))
 
 
-def classify(command, origin="typed", label=None):
-    result = gate().classify(command, target_id="ubuntu-26.04", origin=origin, label=label)
+def classify(command, origin="typed", label=None, **kwargs):
+    result = gate().classify(
+        command, target_id="ubuntu-26.04", origin=origin, label=label, **kwargs
+    )
     assert_clean(result.reasons)
     return result
 
@@ -74,8 +77,8 @@ class Case:
     decision_c: bool = False
 
 
-def check(case: Case):
-    result = classify(case.command, case.origin, case.label)
+def check(case: Case, **kwargs):
+    result = classify(case.command, case.origin, case.label, **kwargs)
     assert result.rejected is case.rejected, (case, result)
     if case.cls is not None:
         assert result.cls == case.cls, (case, result)
@@ -110,6 +113,7 @@ TYPED_REJECTED = {"U15"}
 
 U = "unparseable"
 NA = "not allowlisted"
+HERE = "here-input to non-allowlisted command"
 OUT = "output redirection"
 REJ = "redirection rejected"
 UNTRUSTED_REDIRECT = "unparseable: redirection in untrusted text"
@@ -396,10 +400,10 @@ BACKTICK_UNCHANGED = [
     ("echo `date`", "mutating", (), (NA,)),
     ("echo $(id) `pwd`", "mutating", (), (NA,)),
     ("echo $(echo $(date))", "mutating", (), (NA,)),
-    ("cat <<E\n$(date)\nE", "mutating", (), (NA,)),
+    ("cat <<E\n$(date)\nE", "mutating", (), (NA, HERE)),
     # Backticks that are only text, which the walker does not report.
-    ("cat <<'E'\n`date`\nE", "mutating", (), (NA,)),
-    ('cat <<"E"\n`date`\nE', "mutating", (), (NA,)),
+    ("cat <<'E'\n`date`\nE", "mutating", (), (NA, HERE)),
+    ('cat <<"E"\n`date`\nE', "mutating", (), (NA, HERE)),
     ("echo '`echo \\`x\\``'", "mutating", (), (NA,)),
     ("ls # `echo \\`x\\``", "mutating", (), (NA,)),
     # The inner command is already shown.
@@ -421,7 +425,7 @@ BACKTICK_UNCHANGED = [
         (NA,),
     ),
     ("ls ?(a)", "mutating", ("syntax error", "extglob pattern"), (NA,)),
-    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA,)),
+    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA, HERE)),
 ]
 
 # The two findings of #321, in the same form as BACKTICK_REJECTED.
@@ -491,9 +495,9 @@ HIDDEN_UNCHANGED = [
     ("echo ${x#$y}", "mutating", (), (NA,)),
     ("echo $ x", "mutating", (), (NA,)),
     ('echo "$ a"', "mutating", (), (NA,)),
-    ("<<<a$ echo ran", "mutating", (), (NA,)),
-    ('<<<"$" echo ran', "mutating", (), (NA,)),
-    ("<<<\\$ echo ran", "mutating", (), (NA,)),
+    ("<<<a$ echo ran", "mutating", (), (NA, HERE)),
+    ('<<<"$" echo ran', "mutating", (), (NA, HERE)),
+    ("<<<\\$ echo ran", "mutating", (), (NA, HERE)),
     ("echo ${x:-$(sudo id)}", "privileged", (), ("requests elevation", NA)),
     # What spec §5 says to write instead of a form it rejects.
     ("cp $(which a) $(which b)", "mutating", (), (NA,)),
@@ -501,17 +505,17 @@ HIDDEN_UNCHANGED = [
     ('now=$(date); echo "$USER $now"', "mutating", (), (NA,)),
     # A here-doc body line that is not indented. Backticks there are rejected all the same
     # (BACKTICK_REJECTED), so they need `$(…)` as well.
-    ("cat <<E\na\n$(date)\nE", "mutating", (), (NA,)),
-    ("cat <<E\n$((1+2))\n${x:1}\nE", "mutating", (), (NA,)),
-    ("cat <<'E'\n$(date)\nE", "mutating", (), (NA,)),
+    ("cat <<E\na\n$(date)\nE", "mutating", (), (NA, HERE)),
+    ("cat <<E\n$((1+2))\n${x:1}\nE", "mutating", (), (NA, HERE)),
+    ("cat <<'E'\n$(date)\nE", "mutating", (), (NA, HERE)),
     ('s=$(basename y); basename "${x%$s}"', "mutating", (), (NA,)),
     ('basename "${x%"$(basename y)"}"', "mutating", (), (NA,)),
     ("echo ${x#a\\$\\(id\\)}", "mutating", (), (NA,)),
     ("echo ${x:-$(date)}", "mutating", (), (NA,)),
     ("y=${x:1}; [[ a =~ $y ]]", "mutating", (), ("no simple command to class",)),
-    ("cat <<<'$' x", "mutating", (), (NA,)),
+    ("cat <<<'$' x", "mutating", (), (NA, HERE)),
     ("echo '$ x'", "mutating", (), (NA,)),
-    ("cat <<'E'\n$ ls\nE", "mutating", (), (NA,)),
+    ("cat <<'E'\n$ ls\nE", "mutating", (), (NA, HERE)),
     # Quoting helps here only when typed.
     (
         "x='$'",
@@ -536,7 +540,7 @@ HIDDEN_UNCHANGED = [
         "0<<<w B=2 rm -rf x",
         "destructive",
         ("assignment after a descriptor the parser took for the command",),
-        (NA, "recursive removal"),
+        (NA, "recursive removal", HERE),
     ),
     (
         "A=(x)y >/dev/null B=1 rm -rf x",
@@ -957,18 +961,10 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
                 "echo hi | sudo tee /etc/y </dev/null",
                 "echo hi | sudo tee /etc/y <&-",
                 "echo hi | { sudo tee /etc/y; } </etc/hostname",
-                # A copy of a descriptor that is not the feed.
-                "sudo true 0<&2 2<<EOF\ndata\nEOF",
-                # A here-document on descriptor 2, and descriptor 0 stays what it was.
-                "sudo true 2<<E </dev/stdin\nhi\nE",
-                "sudo true 2<<E <&0\nhi\nE",
                 # The feed goes to another command.
                 "echo hi | cat </dev/stdin; sudo ls </dev/stdin",
                 "echo hi | cat; sudo ls </dev/stdin",
                 "echo hi | cat; sudo ls 0<&0",
-                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
-                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
-                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
             )
         ),
         *(
@@ -981,8 +977,6 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
                 "echo hi | cat; e\\xec sudo ls </dev/stdin",
                 'echo hi | cat; "exec" sudo ls </dev/stdin',
                 "echo hi | cat; ex''ec sudo ls 2>/dev/null",
-                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
-                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
                 # A lone `exec` puts its redirects on the shell, also when it has options.
                 "echo hi | { exec </etc/hostname; sudo ls; }",
                 "echo hi | { exec -- </etc/hostname; sudo ls; }",
@@ -998,6 +992,27 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
                 'echo hi | { exec -a "${n@Q}$(id -un)@h!" </dev/null; sudo ls; }',
                 "echo hi | { exec -a $'job@1!' </dev/null; sudo ls; }",
                 "echo hi | (exec -a x </etc/hostname; sudo ls </dev/stdin)",
+            )
+        ),
+        *(
+            (command, "privileged", False, {NA, ELEVATES, HERE})
+            for command in (
+                # A copy of a descriptor that is not the feed.
+                "sudo true 0<&2 2<<EOF\ndata\nEOF",
+                # A here-document on descriptor 2, and descriptor 0 stays what it was.
+                "sudo true 2<<E </dev/stdin\nhi\nE",
+                "sudo true 2<<E <&0\nhi\nE",
+                # The here-document feeds `cat`, not `sudo`.
+                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
+                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
+                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
+            )
+        ),
+        *(
+            (command, "privileged", False, {NA, ELEVATES, HERE, "session builtin"})
+            for command in (
+                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
+                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
             )
         ),
         ("echo hi | cat </dev/stdin", "mutating", False, {NA}),
@@ -1385,8 +1400,14 @@ def test_regression_table(case):
 def test_regression_table_from_vectors():
     cases = vector_cases()
     assert len(cases) >= 9
+    from nl_shell import targets
+
+    # The vectors describe the shipped target, with its allowlist.
+    selected = {"target": targets.load("ubuntu-26.04")}
+    if "target" not in inspect.signature(gate().classify).parameters:
+        selected = {}  # a gate without the allowlist must fail on the reason, not the keyword
     for case in cases:
-        check(case)
+        check(case, **selected)
 
 
 def test_nothing_is_read_only():
@@ -1488,7 +1509,7 @@ def test_vectors_file_loads():
 
     loaded = vectors.load_target("ubuntu-26.04")
     assert loaded == vectors.load(VECTORS)
-    assert {v.row for v in loaded} >= {7, 13, 14, 15, 16, 23, 25, 30, 31}
+    assert {v.row for v in loaded} >= {7, 13, 14, 15, 16, 19, 20, 23, 25, 30, 31}
     text = VECTORS.read_text(encoding="utf-8")
     assert "#192" in text and "landed so far" in text
 
