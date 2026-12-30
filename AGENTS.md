@@ -24,6 +24,9 @@ agent-specific discipline.
   conventional-prefix subject (`fix:`, `feat:`, `docs:`, `ci:`, `chore:`) and a
   body that explains the why.
 - Keep the test suite green (the command is in [CONTRIBUTING.md](CONTRIBUTING.md)).
+- Put a draft or scratch test under `tests/`, or load the suite's `conftest.py` for it
+  (`PYTHONPATH=src:tests python3 -m pytest -p conftest <file>`, from the repo root): without
+  it, the test runs with your real home, bash history, XDG directories and `sudo`.
 
 ## Workflows
 
