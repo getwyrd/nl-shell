@@ -1659,3 +1659,616 @@ def test_nothing_held_is_kept_when_the_terminal_goes_away(stand_in):
     found: list[str] = []
     _holds(owned, (b"31;47;1", "31;47;1"), set(), "owned", found)
     assert found == [], found
+
+
+# ---- the copy does not end at a printed end-of-output marker (#176) --
+
+# What a command needs to print the session's own marker, read from the prompt hook.
+_READ_MARKER = "t=$(declare -f __nls_done | grep -o '7700;[0-9a-f]*'); "
+_FORGE = r"""printf '\033]%s\007' "$t"; """
+_HOOK = "PROMPT_COMMAND='echo HOOK-TEXT'\n"
+_forge = pytest.mark.parametrize(
+    "forge", ["", _READ_MARKER + _FORGE], ids=["plain", "marker"])
+_times = pytest.mark.parametrize("times", [1, 2], ids=["once", "twice"])
+
+
+@pytest.fixture
+def gate(tmp_path):
+    """Holds a command where it runs ``wait``, until the test calls ``open``. So the test,
+    not the load of the machine, says what nl-shell has read by then. A wait that nothing
+    ends within 5 s shows on the terminal."""
+    path = tmp_path / "gate"
+    os.mkfifo(path)
+    fd = os.open(path, os.O_RDWR)
+    yield types.SimpleNamespace(
+        wait="read -r -t 5 -u 9 go 9<>gate || echo NEVER-OPENED; ",
+        open=lambda: os.write(fd, b"\n"))
+    os.close(fd)
+
+
+def test_the_helper_prints_the_real_marker(start_session, tmp_path):
+    session = start_session()
+    session.run(_READ_MARKER + "{ " + _FORGE + "} > printed", timeout=RUN_TIMEOUT)
+    assert (tmp_path / "printed").read_bytes() == session._end
+
+
+def _whole_screen(screen) -> bytes:
+    """All that nl-shell wrote so far: what is there once a NUL written after it is. The NULs
+    of earlier calls are left out; no command here prints one."""
+    marks = screen.screen().count(b"\x00") + 1
+    os.write(screen.fd, b"\x00")
+    deadline = time.monotonic() + 3.0
+    while screen.screen().count(b"\x00") < marks:
+        assert time.monotonic() < deadline, "the stand-in terminal stopped reading"
+        time.sleep(0.005)
+    return screen.screen().replace(b"\x00", b"")
+
+
+def _next_command_is_complete(session, screen) -> None:
+    assert not session.degraded, session.degraded_reason
+    seen = len(_whole_screen(screen))
+    result = _run(session, "printf 'n%s\\n' 1 2 3", _terminal_module().Terminal(screen.fd))
+    assert result.text == "n1\nn2\nn3\n"
+    assert _whole_screen(screen)[seen:] == b"n1\r\nn2\r\nn3\r\n"
+
+
+@_times
+def test_text_after_a_printed_marker_reaches_the_terminal(
+        start_session, stand_in, gate, times):
+    _write_bashrc(_HOOK)
+    session = start_session()
+    screen = stand_in()
+    # AFTER must be on the terminal while the command still runs; LAST comes right before D.
+    shown = _Later(0.0, lambda: (screen.wait_for_screen(b"AFTER\r\n"), gate.open()))
+    result = _run(
+        session,
+        _READ_MARKER + "printf 'before\\n'; " + _FORGE * times
+        + "printf 'AFTER\\n'; " + gate.wait + _FORGE + "printf LAST",
+        _terminal_module().Terminal(screen.fd))
+    assert result.ran and result.status == 0
+    assert not result.mirror_dropped
+    # Exactly the command's text: no marker, nothing of the prompt hook, no prompt.
+    assert _whole_screen(screen) == b"before\r\nAFTER\r\nLAST"
+    shown.join()
+    _next_command_is_complete(session, screen)
+
+
+@_times
+def test_a_question_after_a_printed_marker_shows_while_the_command_waits(
+        start_session, stand_in, times):
+    session = start_session()
+    screen = stand_in()
+
+    def answer() -> None:
+        screen.wait_for_screen(b"Really? ")  # nothing has been typed yet
+        screen.type(b"yes\n")
+
+    typed = _Later(0.0, answer)
+    result = _run(
+        session,
+        _READ_MARKER + _FORGE * times + "read -r -t 5 -p 'Really? ' a; [ \"$a\" = yes ]",
+        _terminal_module().Terminal(screen.fd))
+    typed.join()
+    assert result.status == 0, "the question was not shown in time"
+    assert result.input_forwarded and not result.mirror_dropped
+    _next_command_is_complete(session, screen)
+
+
+def _hold_the_pty_until_e(monkeypatch, forged: bytes | None):
+    """Control the order of the reads: the PTY is read up to and including ``forged`` (not
+    at all if None), then not until ``E`` has been handled. Returns the ``on_record`` for
+    the session, the event that starts the hold, to be set once the session is up, and what
+    was read before ``E``."""
+    session_mod = _session_module()
+    real = session_mod.Session._read_pty
+    active, ended = threading.Event(), threading.Event()
+    seen = bytearray()
+
+    def read_pty(self):
+        if active.is_set() and not ended.is_set():
+            if forged is None or forged in seen:
+                time.sleep(0.001)
+                return b""
+            chunk = real(self)
+            seen.extend(chunk)
+            return chunk
+        return real(self)
+
+    def on_record(line: bytes) -> None:
+        if active.is_set() and line == b"E\n":
+            ended.set()
+
+    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
+    return on_record, active, seen
+
+
+@_times
+@pytest.mark.parametrize("change", ["", "PROMPT_COMMAND=:; "], ids=["healthy", "degraded"])
+def test_text_read_after_the_end_record_reaches_the_terminal(
+        start_session, stand_in, gate, monkeypatch, times, change):
+    # D carries no position in the PTY stream: the command's last output can still be
+    # unread when E is handled, behind a marker that was already consumed.
+    _write_bashrc(_HOOK)
+    forged = b"FORGED\r\n"  # as printed, not as the echo of the command shows it
+    on_record, active, seen = _hold_the_pty_until_e(monkeypatch, forged)
+    session = start_session(on_record=on_record)
+    screen = stand_in()
+    command = (
+        change + _READ_MARKER + "printf 'before\\n'; " + _FORGE * times
+        + "printf 'FORGED\\n'; " + gate.wait + "printf 'AFTER\\n'"
+    )
+    # bash prints AFTER only once FORGED is on the terminal: the marker before it has been
+    # consumed then, with the command still running.
+    shown = _Later(0.0, lambda: (screen.wait_for_screen(forged), gate.open()))
+    active.set()
+    terminal = _terminal_module().Terminal(screen.fd)
+    if change:  # the command's own snapshot degrades the session (H)
+        with pytest.raises(_session_module().SessionDegraded) as caught:
+            _run(session, command, terminal)
+        result = caught.value.result
+    else:
+        result = _run(session, command, terminal)
+    assert result.ran and result.status == 0
+    assert not result.mirror_dropped
+    assert _whole_screen(screen) == b"before\r\nFORGED\r\nAFTER\r\n"
+    shown.join()
+    assert seen.endswith(forged)  # AFTER and all that follows it was read after E
+    if not change:
+        _next_command_is_complete(session, screen)
+
+
+def test_all_output_read_after_the_end_record_is_shown_without_the_hook(
+        start_session, stand_in, monkeypatch):
+    _write_bashrc(_HOOK)
+    on_record, active, _ = _hold_the_pty_until_e(monkeypatch, None)
+    session = start_session(on_record=on_record)
+    screen = stand_in()
+    active.set()
+    result = _run(session, _READ_MARKER + "printf 'a\\n'; " + _FORGE + "printf 'b\\n'; "
+                  + _FORGE + "printf 'c\\n'", _terminal_module().Terminal(screen.fd))
+    assert not result.mirror_dropped
+    assert _whole_screen(screen) == b"a\r\nb\r\nc\r\n"
+    _next_command_is_complete(session, screen)
+
+
+def test_the_last_read_is_shown_but_not_captured(start_session, stand_in, monkeypatch):
+    # The session degrades at E with all of the output unread: the result keeps what was read
+    # before that (nothing), and the terminal still gets the text.
+    _write_bashrc(_HOOK)
+    on_record, active, _ = _hold_the_pty_until_e(monkeypatch, None)
+    session = start_session(on_record=on_record)
+    screen = stand_in()
+    active.set()
+    with pytest.raises(_session_module().SessionDegraded, match="hooks changed") as caught:
+        _run(session, "printf 'TEXT\\n'; PS0=", _terminal_module().Terminal(screen.fd))
+    result = caught.value.result
+    assert result.ran and result.output == b"" and not result.output_truncated
+    assert _whole_screen(screen) == b"TEXT\r\n"
+
+
+def test_the_last_read_is_not_shown_when_d_came_but_no_marker(
+        start_session, stand_in, monkeypatch):
+    # fd 1 is moved, so no marker comes; the hook's error output and the prompt still do. Only
+    # the last read gets them here: what is read before it would be shown (§6.2, limits).
+    _write_bashrc("PROMPT_COMMAND='echo HOOK-TEXT >&2'\n")
+    on_record, active, _ = _hold_the_pty_until_e(monkeypatch, None)
+    session = start_session(on_record=on_record)
+    screen = stand_in()
+    active.set()
+    with pytest.raises(_session_module().SessionDegraded, match="fd 1"):
+        _run(session, "exec >/dev/null", _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b""
+
+
+# ---- the end of a run without a done record --
+
+
+def _hold_the_pty_until_the_run_ends(monkeypatch, after: int) -> None:
+    """Once ``after`` bytes were read from the PTY in this run, nothing more is read until the
+    session degrades."""
+    session_mod = _session_module()
+    real = session_mod.Session._read_pty
+    count = 0
+
+    def read_pty(self):
+        nonlocal count
+        running = self._tracker.phase in (session_mod.Phase.SENT, session_mod.Phase.RUNNING)
+        if running and count >= after:
+            time.sleep(0.001)
+            return b""
+        chunk = real(self)
+        count += len(chunk) if running else 0
+        return chunk
+
+    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
+
+
+@pytest.mark.parametrize("last, reason, after", [
+    ("exit", None, b"exit\r\n"),  # bash prints this itself
+    ("kill -STOP $$", "stopped", b""),
+], ids=["exit", "stop"])
+def test_all_output_is_shown_when_the_shell_exits_or_stops(
+        start_session, stand_in, monkeypatch, last, reason, after):
+    # About 17 KB. The first 8 to 12 KB are read as usual, because on a busy machine a writer
+    # can stall once 15 KB are unread. The rest is more than one read returns (4 KB).
+    session = start_session()
+    screen = stand_in()
+    _hold_the_pty_until_the_run_ends(monkeypatch, after=8000)
+    with pytest.raises(_session_module().SessionDegraded, match=reason):
+        _run(session, f"seq 1 3000; {last}", _terminal_module().Terminal(screen.fd))
+    lines = b"".join(b"%d\r\n" % n for n in range(1, 3001))
+    assert _whole_screen(screen) == lines + after
+
+
+def _state(session) -> str:
+    """bash's process state, as in ``/proc/<pid>/stat``."""
+    with open(f"/proc/{session.pid}/stat", encoding="ascii", errors="replace") as fh:
+        return fh.read().rpartition(")")[2].split()[0]
+
+
+def _see_the_stop_first(session, monkeypatch, gate) -> None:
+    """In the next run, nl-shell looks at bash's state once and stays there until bash has
+    stopped; the gate opens only then. So it finds the stop with all that bash wrote after
+    the gate, output and records, still unread."""
+    real_sent, real_check = session._tracker.command_sent, session._check_stopped
+    running = threading.Event()
+
+    def sent() -> None:
+        real_sent()
+        running.set()
+
+    def check() -> bool:
+        if running.is_set():
+            gate.open()
+            deadline = time.monotonic() + 5.0
+            while _state(session) != "T" and time.monotonic() < deadline:
+                time.sleep(0.002)
+        return real_check()
+
+    monkeypatch.setattr(session._tracker, "command_sent", sent)
+    monkeypatch.setattr(session, "_check_stopped", check)
+
+
+def test_text_after_a_marker_is_shown_when_the_shell_stops(
+        start_session, stand_in, monkeypatch, gate):
+    # No D, and the channel is intact, so the command is not over. The start record of its
+    # second line is still unread when nl-shell finds bash stopped; it changes nothing.
+    _write_bashrc(_HOOK)
+    session = start_session()
+    screen = stand_in()
+    _see_the_stop_first(session, monkeypatch, gate)
+    with pytest.raises(_session_module().SessionDegraded, match="stopped"):
+        _run(session, gate.wait + "\n" + _READ_MARKER + _FORGE
+             + "printf 'AFTER\\n'; kill -STOP $$", _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b"AFTER\r\n"
+
+
+@_forge
+def test_the_hook_is_not_shown_when_it_stops_the_shell(
+        start_session, stand_in, monkeypatch, gate, forge):
+    # D is still unread when nl-shell finds bash stopped, but it is there: the hook has run.
+    _write_bashrc("PROMPT_COMMAND='[[ -z $leave ]] || { echo HOOK-TEXT; kill -STOP $$; }'\n")
+    session = start_session()
+    screen = stand_in()
+    _see_the_stop_first(session, monkeypatch, gate)
+    with pytest.raises(_session_module().SessionDegraded, match="stopped"):
+        _run(session, gate.wait + "leave=1; " + forge + "printf 'mine\\n'",
+             _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b"mine\r\n"
+
+
+def test_the_hook_is_not_shown_when_the_command_ends_during_the_last_read(
+        start_session, stand_in, monkeypatch):
+    # nl-shell finds bash stopped, with the command not over, but something lets bash go on.
+    # D then comes with the last read, so only the check after that read can see it.
+    session_mod = _session_module()
+    _write_bashrc(_HOOK)
+    session = start_session()
+    screen = stand_in()
+    real = session_mod.Session._read_tail
+
+    def read_tail(self) -> bytes:
+        os.kill(self.pid, signal.SIGCONT)
+        tail = b""
+        deadline = time.monotonic() + 5.0
+        while b"HOOK-TEXT" not in tail:
+            assert time.monotonic() < deadline, "bash did not go on"
+            tail += real(self)
+        return tail
+
+    monkeypatch.setattr(session_mod.Session, "_read_tail", read_tail)
+    with pytest.raises(session_mod.SessionDegraded, match="stopped"):
+        _run(session, _READ_MARKER + _FORGE + "printf 'mine\\n'; kill -STOP $$; "
+             "printf 'AFTER\\n'", _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b"mine\r\nAFTER\r\n"
+
+
+# ---- the prompt hook's text and the prompt are not copied --
+
+
+def _read_the_pty_late(monkeypatch) -> None:
+    """nl-shell sees PTY bytes waiting but reads them only once bash waits for a key at its
+    prompt or has exited. It does neither between the command and the prompt, so one read
+    holds the text of the command and of the prompt hook, and the prompt."""
+    session_mod = _session_module()
+    real = session_mod.Session._read_pty
+
+    def read_pty(self):
+        deadline = time.monotonic() + 5.0
+        while _state(self) != "Z" and not self._waiting_for_key():
+            assert time.monotonic() < deadline, "bash neither waits for a key nor exited"
+            time.sleep(0.002)
+        return real(self)
+
+    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
+
+
+@_forge
+@pytest.mark.parametrize("late", [False, True], ids=["in-time", "late"])
+def test_the_hook_is_not_shown(start_session, stand_in, monkeypatch, forge, late):
+    _write_bashrc(_HOOK)
+    session = start_session()
+    screen = stand_in()
+    if late:
+        _read_the_pty_late(monkeypatch)
+    result = _run(session, forge + "printf 'mine\\n'", _terminal_module().Terminal(screen.fd))
+    assert not result.mirror_dropped
+    assert _whole_screen(screen) == b"mine\r\n"
+    _next_command_is_complete(session, screen)
+
+
+@_forge
+@pytest.mark.parametrize("spoil", ["echo junk >&3", "exec 3>&-"], ids=["spoiled", "closed"])
+@pytest.mark.parametrize("hook", [
+    _HOOK,
+    "PROMPT_COMMAND='if [[ -n $leave ]]; then echo HOOK-TEXT; exit; fi'\n",
+], ids=["hook", "hook-exits"])
+def test_the_hook_is_not_shown_when_the_command_breaks_the_control_channel(
+        start_session, stand_in, monkeypatch, forge, spoil, hook):
+    # No D is ever read then, but the prompt hook still writes to the PTY, also if it ends
+    # bash itself.
+    _write_bashrc(hook)
+    session = start_session()
+    screen = stand_in()
+    _read_the_pty_late(monkeypatch)
+    with pytest.raises(_session_module().SessionDegraded):
+        _run(session, f"leave=1; {forge}printf 'mine\\n'; {spoil}",
+             _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b"mine\r\n"
+
+
+@_forge
+def test_a_flood_from_the_prompt_hook_is_not_shown(start_session, stand_in, forge):
+    # More than is held after a marker, in a hook that takes a while.
+    _write_bashrc("PROMPT_COMMAND='printf \"HOOK%.0s\" {1..100000}'\n")
+    session = start_session()
+    screen = stand_in()
+    result = _run(session, forge + "printf 'mine\\n'", _terminal_module().Terminal(screen.fd))
+    assert _whole_screen(screen) == b"mine\r\n"
+    assert not result.mirror_dropped
+    _next_command_is_complete(session, screen)
+
+
+def test_a_hook_whose_text_changes_is_no_loss(start_session, stand_in):
+    _write_bashrc("PROMPT_COMMAND='echo in $PWD'\n")
+    session = start_session()
+    screen = stand_in()
+    result = _run(session, "cd /", _terminal_module().Terminal(screen.fd))
+    assert result.status == 0 and result.output == b""
+    assert _whole_screen(screen) == b""
+    assert not result.mirror_dropped
+
+
+def test_a_marker_from_a_background_job_does_not_hide_the_next_command(
+        start_session, stand_in, monkeypatch):
+    # The marker is the same for the whole session, so a job left behind can print it
+    # between the paste and readline's end of the paste. Put it exactly there.
+    session_mod = _session_module()
+    real = session_mod.Session._read_pty
+    session = start_session()
+    screen = stand_in()
+    marker = [b""]
+
+    def read_pty(self):
+        first, marker[0] = marker[0], b""
+        return first + real(self)
+
+    real_sent = session._tracker.command_sent
+
+    def sent() -> None:
+        real_sent()
+        marker[0] = session._end
+
+    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
+    monkeypatch.setattr(session._tracker, "command_sent", sent)
+    typed = _Later(0.0, lambda: (screen.wait_for_screen(b"Really? "), screen.type(b"y\n")))
+    # The capture could not be delimited, so the session degrades, as before.
+    with pytest.raises(session_mod.SessionDegraded, match="delimited") as caught:
+        _run(session, "read -r -t 5 -p 'Really? ' a; [ \"$a\" = y ]",
+             _terminal_module().Terminal(screen.fd))
+    typed.join()
+    assert caught.value.result.status == 0
+
+
+def test_a_command_that_prints_no_marker_is_captured_and_shown_as_before(
+        start_session, stand_in):
+    _write_bashrc(_HOOK)
+    session = start_session()
+    screen = stand_in()
+    # Part of the marker is ordinary output for the capture.
+    command = r"printf 'one\n\033[31mtwo\033[0m\n\033]7700;0\007three\n\033]7700;'"
+    expected = b"one\r\n\x1b[31mtwo\x1b[0m\r\n\x1b]7700;0\x07three\r\n\x1b]7700;"
+    result = _run(session, command, _terminal_module().Terminal(screen.fd))
+    assert result.output == expected
+    assert not result.output_truncated and not result.mirror_dropped
+    assert _whole_screen(screen) == b"one\r\n\x1b[31mtwo\x1b[0m\r\nthree\r\n"
+    assert session.run(command, timeout=RUN_TIMEOUT).output == expected
+    _next_command_is_complete(session, screen)
+
+
+# ---- the text held after a marker, and the last read of a run --
+
+
+def test_the_oldest_text_after_a_marker_is_held_up_to_a_limit(owner, pipe, monkeypatch):
+    session_mod = _session_module()
+    monkeypatch.setattr(session_mod, "_TAIL_LIMIT", 10)
+    end = session_mod._end_marker("0" * 32)
+    output = session_mod._Output(1000, end, owner)
+    output.feed(session_mod._LINE_ACCEPTED + b"\rmine " + end, True)
+    for chunk in (b"0123", b"4567", b"89ab", b"cd"):
+        output.feed(chunk, True)
+        assert len(output._held) <= 10
+    output.feed(end[:7], True)  # found across reads and past the limit
+    output.feed(end[7:] + b"hook", True)
+    output.finish(b" more" + b"hook" * 9, True, True)
+    assert output.data == b"mine "
+    assert _read_again(owner, pipe) == b"mine 0123456789"
+    assert not owner.mirror_dropped
+
+
+def test_a_marker_split_between_two_reads_is_found(stand_in, pipe):
+    # The first read ends inside the real marker, before D; the last read follows D.
+    session_mod = _session_module()
+    end = session_mod._end_marker("0" * 32)
+    screen = stand_in()
+    for at in range(1, len(end)):
+        master, slave = os.openpty()
+        owned = _terminal_module().Terminal(screen.fd, pipe.fd).own(master)
+        owned.begin()
+        try:
+            output = session_mod._Output(1000, end, owned)
+            output.feed(session_mod._LINE_ACCEPTED + b"\rmine" + end + b"more" + end[:at], False)
+            output.finish(end[at:] + b"HOOK\r\n$ ", True, True)
+            assert _read_again(owned, pipe) == b"minemore", at
+            assert output.data == b"mine"
+            assert not owned.mirror_dropped
+        finally:
+            owned.end()
+            os.close(master)
+            os.close(slave)
+
+
+@pytest.fixture
+def idle_pty(start_session):
+    """A session whose PTY only the test reads, and the slave side to write to it."""
+    session = start_session()
+    session._stop_background()
+    session._drain_pty()
+    slave = os.open(f"/proc/{session.pid}/fd/0", os.O_WRONLY | os.O_NOCTTY)
+    yield session, slave
+    os.close(slave)
+
+
+def _left_on_the_pty(session, size: int) -> bytes:
+    left = b""
+    while len(left) < size and _session_module()._select([session._proc.fd], 1.0):
+        left += session._read_pty()
+    return left
+
+
+def test_a_pause_before_the_last_read_of_a_run_loses_nothing(idle_pty, monkeypatch):
+    # nl-shell is held up after it learns that text is waiting, for longer than the whole time
+    # it may wait for more.
+    session_mod = _session_module()
+    session, slave = idle_pty
+    real = session_mod._select
+
+    def select_then_pause(fds, timeout):
+        ready = real(fds, timeout)
+        if ready and timeout == 0:
+            time.sleep(session_mod._TAIL_MAX + 0.03)
+        return ready
+
+    text = b"x" * 9000  # more than one read
+    os.write(slave, text)
+    assert real([session._proc.fd], 5.0)
+    monkeypatch.setattr(session_mod, "_select", select_then_pause)
+    assert session._read_tail() == text
+
+
+def test_the_last_read_of_a_run_starts_no_read_after_its_deadline(idle_pty, monkeypatch):
+    # Nothing waits at first. Text comes in time, but nl-shell is held up past the deadline
+    # before it can read it: by then it may be anyone's, so it stays for the reader thread.
+    session_mod = _session_module()
+    session, slave = idle_pty
+    real = session_mod._select
+    waits: list[float] = []
+
+    def write_then_pause(fds, timeout):
+        if timeout == 0:
+            return real(fds, timeout)
+        waits.append(timeout)
+        os.write(slave, b"late")
+        ready = real(fds, 5.0)
+        time.sleep(session_mod._TAIL_MAX + 0.01)
+        return ready
+
+    monkeypatch.setattr(session_mod, "_select", write_then_pause)
+    assert session._read_tail() == b""
+    assert len(waits) == 1 and 0 < waits[0] <= session_mod._TAIL_QUIET
+    monkeypatch.setattr(session_mod, "_select", real)
+    assert _left_on_the_pty(session, 4) == b"late"
+
+
+def test_the_last_read_of_a_run_waits_for_text_on_its_way_but_not_for_ever(
+        idle_pty, monkeypatch):
+    # Nothing waits at first. A byte arrives in each wait, which then lasts 20 ms.
+    session_mod = _session_module()
+    session, slave = idle_pty
+    real = session_mod._select
+    coming = 3
+    waits = 0
+
+    def write_during_the_wait(fds, timeout):
+        nonlocal waits
+        if timeout == 0:
+            return real(fds, 0)
+        waits += 1
+        if waits > coming:
+            return []  # nothing came
+        os.write(slave, b"x")
+        ready = real(fds, 5.0)
+        time.sleep(0.02)
+        return ready
+
+    monkeypatch.setattr(session_mod, "_select", write_during_the_wait)
+    with monkeypatch.context() as patch:
+        patch.setattr(session_mod, "_TAIL_MAX", 5.0)  # time enough on a slow machine
+        assert session._read_tail() == b"xxx"
+    coming, waits = 1000, 0
+    assert len(session._read_tail()) <= 2  # the third wait ends after the 50 ms
+    assert waits <= 3
+
+
+def test_the_last_read_of_a_run_stops_at_its_limit(idle_pty, monkeypatch):
+    # More is waiting than may be read, and no read ends exactly at the limit.
+    session_mod = _session_module()
+    session, slave = idle_pty
+    for _ in range(3):
+        os.write(slave, b"x" * 3000)
+    monkeypatch.setattr(session_mod, "_TAIL_LIMIT", 7000)
+    for name in ("_TAIL_QUIET", "_TAIL_MAX"):  # only the limit may end the read
+        monkeypatch.setattr(session_mod, name, 5.0)
+    assert session._read_tail() == b"x" * 7000
+    assert _left_on_the_pty(session, 2000) == b"x" * 2000  # still there for the reader thread
+
+
+def test_the_last_read_leaves_the_session_as_it_is_when_the_shell_is_gone(start_session):
+    # The PTY ends during the read. The run's result stands; the next run finds out.
+    session = start_session()
+    session._stop_background()
+    session._drain_pty()
+    slave = os.open(f"/proc/{session.pid}/fd/0", os.O_WRONLY | os.O_NOCTTY)
+    try:
+        os.write(slave, b"last")
+        os.kill(session.pid, signal.SIGKILL)
+    finally:
+        os.close(slave)
+    poll = select.poll()
+    poll.register(session._proc.fd, select.POLLIN)
+    deadline = time.monotonic() + 5.0
+    while not any(event & select.POLLHUP for _, event in poll.poll(100)):
+        assert time.monotonic() < deadline, "the PTY did not end"
+        time.sleep(0.005)
+    assert session._read_tail() == b"last"
+    assert not session.degraded

@@ -180,6 +180,9 @@ Trusted:
   or restart, so a setting that root changes while bash runs is not seen until the next
   restart.
 - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
+  A command can read the end-of-output marker and print it. That does not end the copy to
+  the real terminal: only the control channel does (spec `pty-protocol/v1` §6.2), within the
+  limits listed under Known gaps (#176). A printed marker does end the capture.
 - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
   own UI. Full-screen programs keep their escape sequences, but not those. Built for the
@@ -568,6 +571,33 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     nl-shell's own screen or hide what was printed, by erasing, cursor movement or equal
     foreground and background colours, and a mode a program leaves on (mouse, alternate
     screen) stays on. This is an open risk against "spoof nl-shell's own UI" above.
+  - **Output the PTY delivers after the last read of a run is not shown** (#176). At the end
+    of a run nl-shell takes all that is waiting on the PTY, then waits for more until nothing
+    comes for 10 ms, for at most 50 ms, and takes at most 256 KiB. Later text of the command
+    is not copied to the real terminal, and nothing says so.
+  - **Text before an end-of-output marker that follows the real one is shown** (#176). If the
+    prompt hook, or a job the command left behind, prints the marker before the run ends,
+    everything between the two is copied: the hook's text and a background job's. This is
+    extra text, not hidden text. It passes the filter and is shown before the run ends, so
+    never during a confirm.
+  - **A command that keeps `D` from arriving gets the prompt hook's text shown** (#176, see
+    also #135). If, for example, it redirects fd 3 while a job holds the control channel
+    open, it counts as still running, so the hook's text and the prompt are copied until the
+    session degrades, about 1 s later. This too is extra text.
+  - **A command that prints the marker can hide its own last text** (#176, #343). If the real
+    marker never follows, because the command moved fd 1, set `stty olcuc`, closed fd 3 or
+    ran `exit`, its text that nl-shell reads after it is over is dropped as the prompt
+    hook's, and `CommandResult.mirror_dropped` stays false. Input is no longer forwarded at
+    that point, so no question is hidden from a user who can still answer it.
+  - **The prompt hook's text and the prompt can be shown when no end-of-output marker
+    arrives** (#176). The control channel need not break for this. After `exec >/dev/null` the
+    hook's error output is shown, after `stty olcuc`, which changes the marker on its way,
+    all of the hook's text, and in both cases possibly the prompt: nothing tells them from
+    the command's text then. This is extra text. But if `D` came, what only the last read
+    gets is dropped, and that can be the command's own last error output.
+  - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
+    `CommandResult.output` stops there with `output_truncated` false, so the result and the
+    state block can lack output the user saw.
   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
     locator, the first two of which full-screen programs use. The terminal then types a
@@ -603,7 +633,10 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     next line (plus at most 50 ms for the prompt still on its way); the bytes before that
     are the prompt and are dropped. A background byte written in that short time, or while
     bash never waits on the terminal (fd 0 redirected), is dropped with them, so the user
-    does not see it. It never reaches the screen or a command's result.
+    does not see it; so is one that the last read of a run with a terminal takes (#176). It
+    reaches the screen only if an end-of-output marker follows it before the run ends, or
+    none arrives at all (see above), and a command's result only in that second case, which
+    degrades the session.
   - **Other evasions of the hooks** are under review (#145).
 
   #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
