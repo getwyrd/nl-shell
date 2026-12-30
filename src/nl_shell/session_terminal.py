@@ -475,9 +475,9 @@ class Terminal:
 class _Ownership:
     """The terminal side of one ``Session.run``. The session's loop drives it: it calls
     :meth:`begin` before the paste, :meth:`read_fds` / :meth:`write_fds` /
-    :meth:`pump` at each turn of its loop, :meth:`stop` at the ``D`` record, passes every
-    byte of the command's output through :meth:`mirror` and :meth:`capture`, and calls
-    :meth:`end` on every way out."""
+    :meth:`pump` at each turn of its loop, :meth:`stop` at the ``D`` record, passes the
+    command's output through :meth:`mirror`, and through :meth:`capture` up to the first
+    end-of-output marker (§6.2), and calls :meth:`end` on every way out."""
 
     def __init__(self, terminal: Terminal, master_fd: int) -> None:
         self._terminal = terminal

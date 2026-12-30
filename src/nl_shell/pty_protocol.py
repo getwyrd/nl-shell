@@ -152,7 +152,12 @@ class ProtocolTracker:
     """The §4 state machine. ``feed`` takes raw pipe bytes and returns the events they
     completed: ``("S", n)``, ``("D", Done)``, ``("E", Snapshot)``. Degraded mode is sticky
     and keeps the first reason and its code (``degraded_code``, spec §4.2: which check
-    fired). Unknown record types are ignored (§Versioning)."""
+    fired). Unknown record types are ignored (§Versioning).
+
+    ``command_over`` answers what §6.2 asks about the command in flight: its ``D`` came, or
+    the channel broke (closed, or a malformed or out-of-order record), so that a ``D`` can no
+    longer be recognised. It is kept up to date in degraded mode too, as a session can
+    degrade for a reason outside the channel while the command still runs."""
 
     def __init__(self, on_record: Callable[[bytes], None] | None = None):
         self.phase = Phase.BASELINE
@@ -161,11 +166,13 @@ class ProtocolTracker:
         self.snapshot: Snapshot | None = None
         self.done: Done | None = None
         self.started = False  # an `S` came for the command in flight
+        self.command_over = False
         self.degraded_reason: str | None = None
         self.degraded_code: str | None = None
         self._on_record = on_record
         self._buf = bytearray()
         self._fields: dict[str, str] = {}
+        self._degraded_in = self.phase  # the phase it degraded in: _watch goes on from there
 
     @property
     def degraded(self) -> bool:
@@ -173,6 +180,7 @@ class ProtocolTracker:
 
     def degrade(self, reason: str, code: str = "other") -> None:
         if self.phase is not Phase.DEGRADED:
+            self._degraded_in = self.phase
             self.phase = Phase.DEGRADED
             self.degraded_reason = reason
             self.degraded_code = code
@@ -182,14 +190,18 @@ class ProtocolTracker:
             raise RuntimeError(f"cannot send a command while {self.phase.value}")
         self.done = None
         self.started = False
+        self.command_over = False
         self.phase = Phase.SENT
 
     def eof(self) -> None:
+        self.command_over = True
         self.degrade("the control channel closed")
 
     def feed(self, data: bytes) -> list[tuple[str, object]]:
         events: list[tuple[str, object]] = []
         if self.degraded:
+            if not self.command_over:
+                self._watch(data)
             return events
         self._buf += data
         while not self.degraded:
@@ -205,7 +217,17 @@ class ProtocolTracker:
             event = self._handle(line[:-1])
             if event is not None:
                 events.append(event)
+        if self.degraded:
+            self.command_over = True  # by a record: the channel can't be followed any more
         return events
+
+    def _watch(self, data: bytes) -> None:
+        """The session degraded for a reason outside the channel. Follow the records on, by
+        the same rules, only to learn whether the command is over."""
+        rest = ProtocolTracker()
+        rest.seq, rest.phase, rest._buf = self.seq, self._degraded_in, self._buf
+        rest.feed(data)
+        self._degraded_in, self.done, self.command_over = rest.phase, rest.done, rest.command_over
 
     def _handle(self, line: bytes) -> tuple[str, object] | None:
         try:
@@ -257,6 +279,7 @@ class ProtocolTracker:
         if done.seq != nxt:
             return self._out_of_order("D", f"with sequence number {done.seq}, expected {nxt}")
         self.done = done
+        self.command_over = True
         self.phase = Phase.SNAPSHOT
         return ("D", done)
 

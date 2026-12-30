@@ -157,8 +157,12 @@ through the output filter, for full-screen programs too: it takes out clipboard,
 other control strings, requests the terminal would answer, window operations, printing and
 concealed text, and keeps colours, cursor movement and modes (all but in-band resize
 reports, which a terminal may answer at once). A program that asks the terminal a question
-therefore gets no answer. The capture stays raw. Both rules assume that the real terminal
-decodes UTF-8: a lone byte `0x9b` is text to it, not a control (pty-protocol v1 §6.2).
+therefore gets no answer. The capture stays raw. The copy goes on until the control channel
+says that the command is over; an end-of-output marker the command prints ends the capture,
+not the copy. A last short read at the end of the run fetches output still on its way, and
+what the prompt hook and the prompt print is left out; pty-protocol v1 §6.2 has the rules and
+their limits. The filter and the capture both assume that the real terminal decodes UTF-8: a
+lone byte `0x9b` is text to it, not a control (same section).
 
 **Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
 starts only when the gate classed the running command privileged *and* the session's own
