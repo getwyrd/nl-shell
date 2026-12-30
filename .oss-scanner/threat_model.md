@@ -89,8 +89,20 @@ Treat all of the following as attacker-controlled:
    back looking clean.
 7. **Quarantined-reader output.** It is derived from attacker text, even though its shape
    is fixed (ADR-0017).
-8. **The local model socket** (`$XDG_RUNTIME_DIR/nl-shell/model.sock`, ADR-0018): reachable
-   by processes of the same user only.
+8. **The local model socket** (`$XDG_RUNTIME_DIR/nl-shell/model.sock`, ADR-0018): meant to be
+   reachable by processes of the same user only. The client does not check that: it looks at
+   the owner and mode of neither the socket nor its directory. The same client
+   (`src/nl_shell/teacher_client.py`) talks to this socket and to the dev teacher (item 11),
+   and whoever answers controls everything it reads: the status line, the reason phrase,
+   the headers, the body, and the text of any exception that quotes them. That input takes
+   two paths:
+   - `message.content` of a 200 answer is model output (item 5) and goes to a strict parser;
+   - anything else is dropped or becomes text in a backend error. What happens to that
+     text depends on the caller. The REPL's proposal path shows it as an error line on the
+     user's terminal; this is the only path the shipped CLI has. The `@@` loop shows it too
+     (and its parser also accepts a stop verdict), but the loop needs a session and the
+     shipped CLI starts none. The quarantined reader drops it and gives "no diagnosis";
+     the reader is not wired into the REPL yet.
 9. **Downloaded artifacts at install time:** model weights and helper binaries. A
    malformed GGUF can attack llama.cpp's parser at load time, not only be "a model the
    attacker chose".
@@ -98,8 +110,16 @@ Treat all of the following as attacker-controlled:
     session logs. A poisoned pair can plant a targeted trigger that aggregate evals don't
     detect.
 11. **The dev teacher endpoint** (development only, behind `--dev-teacher`, ADR-0020):
-    plaintext and unauthenticated on the LAN unless tunnelled. Its answers are model
-    output (item 5), and the state block is sent to it.
+    `http://` is plaintext and unauthenticated on the LAN unless tunnelled, and gives a
+    start-up warning when the host is not loopback; `https://` checks the certificate and
+    the host name. The client sends no API key or other credential. What comes back takes
+    the two paths in item 8. With either scheme the server gets the whole model input: the
+    prompts (the user's own `prompts.yaml` included), the user's request and the state block.
+    Today the state block holds the last exit status at most. On the proposal path it is
+    empty until a command has run. Every `@@` loop starts with an empty one, whatever ran
+    before it, and each later step sends the status of the step before. The shipped CLI runs
+    no command, so there it stays empty. The richer state block described at the top of this
+    file is not built yet.
 
 Trusted:
 - what the user types and their confirm and edit decisions;
@@ -230,6 +250,48 @@ Trusted:
   `https://` endpoint's TLS handshake the connection stays open until the handshake ends or
   the request's deadline (`model.timeout_s`) passes. A name lookup in progress also runs
   on, for as long as the resolver takes. In both cases the request itself is never sent.
+- **Server text can't control the terminal through a backend error** (#151). Each piece of
+  server text in an error (the reason phrase, the body excerpt, the text of an exception)
+  is folded to one line, cut to 200 characters (`EXCERPT_CHARS`) and only then has its
+  hidden characters escaped. It carries no terminal escape sequence and no line break.
+  The limit is per piece and before escaping: one error line can hold a reason and a body
+  excerpt, and escapes make it longer. The text can still mislead with the words it puts in
+  that line, and a long line wraps, so those words can start a screen row. One value is not
+  cut: when the client refuses an answer because its `Content-Length` is over the size
+  limit, the error shows that length as a number, which can run to thousands of digits
+  (Python's integer conversion limit, 4300 by default; #351).
+- **A model server can't make the client take an unlimited body** (#151). The body of a 200
+  answer is accepted up to `max_response_bytes` (default `MAX_RESPONSE_BYTES`, 64 KiB) and
+  refused above it. The client takes at most one byte more, to notice that. Of a 3xx
+  answer's body it takes nothing, and of any other answer's body up to 800 bytes
+  (`EXCERPT_CHARS * 4`). These limits count the body bytes the client takes from
+  `http.client`, which can already hold more in its fixed-size read buffer. The status
+  line, the headers and the chunk framing have only `http.client`'s own limits and the
+  deadline below.
+  Limit: the "one byte more" and the 800 bytes hold for well-formed framing only.
+  `http.client` accepts a negative chunk size, and one read can then return up to a whole
+  read buffer (128 KiB in Python 3.14), however few bytes the client asked for. The client
+  stops after the read that reaches its limit, so it takes at most that much more. An
+  oversized 200 body is still refused, and server text in an error is still cut to 200
+  characters per piece (#350).
+  Limit: a truncated 200 response (a body shorter than its `Content-Length`) can still be
+  accepted if it passes the size checks and the bytes received form a valid chat completion
+  (#175).
+- **The REPL waits for a model server no longer than the request's deadline** (#151, #152).
+  Each request has one deadline (`model.timeout_s`, 10 seconds by default) that covers the
+  name lookup, connecting, the TLS handshake, sending and reading. When a server hangs or
+  sends slowly, the request fails at the deadline; a late answer is refused. What can stay
+  open after the prompt returns is in the Ctrl-C entry above.
+  Limit: a name lookup that never returns leaves its thread behind, so threads can pile up
+  although every request ends on time (#174).
+- **A request goes only to the endpoint chosen for the session** (#151). An `https://`
+  endpoint never falls back to plain HTTP, no redirect is followed (a 3xx answer is an
+  error), and no proxy variable is read.
+- **Only `--dev-teacher` moves a session off the default socket** (#152, ADR-0020 §3).
+  Without the flag, a `teacher_url` in `config.toml`, a loopback one included, is refused
+  with a message. When `XDG_RUNTIME_DIR` is unset, empty or not an absolute path, the
+  default socket has no path and no other path is tried: a session that uses it gets
+  "isn't running" for every request.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
@@ -465,7 +527,9 @@ Trusted:
   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
   No allowlist entry is active.
 - **The command model and the reader have no network**; the model server listens only on
-  a `0600` Unix socket (ADR-0018).
+  a `0600` Unix socket (ADR-0018). This is planned: nl-shell does not start a server yet,
+  and the client does not check the socket's owner or mode. Built so far is the client's
+  side: without `--dev-teacher` it connects only to the default socket.
 - **Locally complete**: no telemetry and no outbound connection in the default config.
 
 ## Components that matter most
