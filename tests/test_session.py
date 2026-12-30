@@ -18,6 +18,8 @@ import time
 
 import pytest
 
+from suite_home import write_bashrc as _write_bashrc
+
 START_TIMEOUT = 5.0  # starting bash and reading its baseline snapshot
 RUN_TIMEOUT = 5.0  # one command
 
@@ -129,12 +131,6 @@ def _pairs(records: list[bytes]) -> tuple[int, int]:
     starts = {line for line in records if line.startswith(b"S ")}
     dones = sum(1 for line in records if line.startswith(b"D "))
     return len(starts), dones
-
-
-def _write_bashrc(text: str) -> None:
-    home = os.environ["HOME"]  # the suite's temporary HOME (tests/conftest.py)
-    with open(os.path.join(home, ".bashrc"), "w", encoding="utf-8") as fh:
-        fh.write(text)
 
 
 def _assert_refused_unsent(session, writes, command, marker=None):

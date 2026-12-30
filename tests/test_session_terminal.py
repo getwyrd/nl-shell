@@ -26,6 +26,8 @@ import weakref
 
 import pytest
 
+from suite_home import write_bashrc as _write_bashrc
+
 START_TIMEOUT = 5.0
 RUN_TIMEOUT = 10.0
 
@@ -158,11 +160,6 @@ def stand_in():
     yield make
     for terminal in made:
         terminal.close()
-
-
-def _write_bashrc(text: str) -> None:
-    with open(os.path.join(os.environ["HOME"], ".bashrc"), "w", encoding="utf-8") as fh:
-        fh.write(text)
 
 
 def _run(session, command, terminal, timeout=RUN_TIMEOUT):
