@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
@@ -83,6 +83,8 @@ class Verdict:
     cls: str
     reasons: tuple[str, ...] = ()
     rejected: bool = False
+    # The command's here-input is a script, and these rules classed that script.
+    stdin_classed: bool = False
 
 
 @dataclass(frozen=True)
@@ -753,6 +755,7 @@ class _Assessment:
     cls: str = "mutating"
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
+    stdin_classed: bool = False
 
     def add(self, cls, reason, reject=False):
         if not self.settled_only:
@@ -1451,6 +1454,7 @@ class _Assessment:
                     self.add("destructive", OPAQUE)
                 self.add(row.floor, row.reason)
                 self.run_forwarded(forwarded, stdin, False, True)
+                self.stdin_classed = True
                 return True
             if not spec or argv != spec["argv"]:
                 return False
@@ -1469,6 +1473,7 @@ class _Assessment:
         self.budget.spend(len(words))
         self.add(row.floor, row.reason)
         self.launch.assess_text(text, spec, self.stdin_script is not None or stdin.inherited)
+        self.stdin_classed = self.stdin_script is not None
         return True
 
     def fills_plus(self, word):
@@ -1598,10 +1603,12 @@ class _Assessment:
                 placed = False  # the row does not say how many values it takes
             i += 1
 
-    def scan(self, row, words, stdin, elevated, completed=False):
+    def scan(self, row, words, stdin, elevated, completed=False, faults=None):
         """``completed``: unknown text follows ``words``. End before the first option they leave
         open: undeclared, without its value, or before a word that may be its value or the
-        command."""
+        command. ``faults`` gets what the row does not fit: the place in ``words`` of each such
+        option, and why."""
+        faults = {} if faults is None else faults
         opts, operands = [], []
         unknown = False
         i = 0
@@ -1643,6 +1650,7 @@ class _Assessment:
                 arity = row.options.get(opt)
                 if not arity:
                     unknown = True
+                    faults[i - 1] = f"option {opt} in {name} is not listed"
                     break
                 attached = (
                     (name.partition("=")[2] if "=" in name else None)
@@ -1652,6 +1660,7 @@ class _Assessment:
                 if arity == "flags":
                     if long and attached is not None:
                         unknown = True
+                        faults[i - 1] = f"option {opt} in {name} takes no value"
                         if completed:
                             break
                     opts.append((opt, None))
@@ -1684,6 +1693,7 @@ class _Assessment:
                         unknown = True
                 elif arity == "required":
                     unknown = True
+                    faults[i - 1] = f"option {opt} in {name} has no value"
                 if arity == "two":
                     if i >= len(words):
                         unknown = True
@@ -1757,7 +1767,64 @@ def classify(
         reviewed=reviewed,
         direct=direct,
     )
-    return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+    return Verdict(
+        state.cls,
+        tuple(state.reasons) or (NOT_ALLOWLISTED,),
+        state.rejected,
+        state.stdin_classed,
+    )
+
+
+def stdin_kind(invocation: Invocation) -> str:
+    """The stdin of ``invocation``: ``feed`` (a pipe or here-input), ``terminal`` or
+    ``unknown``."""
+    return _stdin(invocation)
+
+
+def read_shape(
+    invocation: Invocation, policy: Policy, options: Mapping[str, str]
+) -> tuple[list, list[Word], dict[int, str]]:
+    """The options and operands of an argv under the reviewed ``options``, and what does not
+    fit them (``scan``, by the place in ``invocation.words[1:]``). An option counts wherever it
+    stands before `--`, also after an operand."""
+    attrs = {"permute": True}
+    row = Rule("operands", "mutating", NOT_ALLOWLISTED, dict(options), {}, {}, None, attrs)
+    state = _Assessment(
+        policy.rows,
+        policy.dynamic,
+        policy.forbidden_names,
+        policy.system_dirs,
+        False,
+        CommandBudget(),
+        policy.loader_variables,
+        policy.feed_facts,
+        launch=None,
+        stdin_script=None,
+        nested=False,
+        path_changed=False,
+        in_full=True,
+    )
+    faults: dict[int, str] = {}
+    words = invocation.words[1:]
+    opts, operands, unknown = state.scan(row, words, _Input("unknown"), False, faults=faults)
+    if unknown and not faults:
+        faults[len(words)] = "its options cannot be read"
+    return opts, operands, faults
+
+
+_QUERIES = {"query", "query-names"}
+
+
+def starts_command(policy: Policy, name: str, opts: list, operands: list[Word]) -> bool:
+    """Whether the target's row for ``name`` lets this argv start another command (§4), or does
+    not show that it cannot. A command without a row has no such grammar."""
+    row = _lookup(policy.rows, name)
+    if row is None:
+        return False
+    effects = {row.effects.get(opt) for opt, _ in opts} - {None}
+    if effects:
+        return not effects <= _QUERIES
+    return not (row.mode in {"operands", "subcommands"} or row.mode == "argv" and not operands)
 
 
 def partial_text(invocation: Invocation, policy: Policy) -> Word | None:

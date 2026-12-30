@@ -422,6 +422,13 @@ def _exec_of_command(invocation: Invocation) -> bool:
     return False
 
 
+def on_groups(layer: ShellLayer) -> list[JudgedRedirect]:
+    """The redirects that stand on no simple command but on a loop, a group or a function body, and
+    those of text the grammar could not read. The walk does not say which commands they hold for."""
+    owned = {id(r) for i in layer.invocations for r in i.redirects}
+    return [r for r in layer.redirects if id(r.fact) not in owned]
+
+
 def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]] | None:
     """The changes to ``source`` that put on descriptor 1 every redirect that proves no other stdin
     (``redirects_may_keep_stdin``) for its command or its group: which bytes to replace, and by
@@ -438,14 +445,9 @@ def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]]
         for i in layer.invocations
         if i.words and i.stdin.kind == "unknown"
     ]
-    owned = {id(r) for i in layer.invocations for r in i.redirects}
     of_groups = _of_groups(
         source,
-        [
-            (places[id(r.fact)], r.fact)
-            for r in layer.redirects
-            if id(r.fact) in places and id(r.fact) not in owned
-        ],
+        [(places[id(r.fact)], r.fact) for r in on_groups(layer) if id(r.fact) in places],
     )
     changes = []
     for redirects in (*of_commands, *of_groups):
@@ -640,7 +642,17 @@ def shows_every_argument(source: str, invocation: Invocation) -> bool:
     """Whether the published words of a command leave out no argument that bash passes, wherever
     the command stands in ``source``: the grammar skipped nothing there, and no redirect holds
     one. An argument taken into a word leaves that word not literal."""
-    return not _SKIPPED.search(source) and all(map(_one_redirect, invocation.redirects))
+    return skips_nothing(source) and redirects_hold_no_argument(invocation)
+
+
+def skips_nothing(source: str) -> bool:
+    """The part of ``shows_every_argument`` that is the same for every command of ``source``."""
+    return not _SKIPPED.search(source)
+
+
+def redirects_hold_no_argument(invocation: Invocation) -> bool:
+    """The part of ``shows_every_argument`` that is about one command."""
+    return all(map(_one_redirect, invocation.redirects))
 
 
 def _own_words(invocation: Invocation) -> tuple[str, ...] | None:
