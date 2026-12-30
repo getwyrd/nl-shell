@@ -1,0 +1,114 @@
+# Privilege prompts of the ubuntu-26.04 target, as captured on the reference VM on
+# 2026-12-29 (issue #24). How they were captured, and what else was observed:
+# docs/research/sudo-rs-ubuntu-26.04.md. Checked by tests/test_sudo_pty_vectors.py; no
+# runtime code reads this file.
+#
+# Every byte here was observed. Replace a case only with a new capture, never by hand.
+#
+# schema_version = 1, then one [[case]] per id. Keys:
+#   id              the case, as listed in the findings
+#   outcome         one of
+#                     pty-prompt      the prompt was written to the PTY
+#                     no-pty-prompt   no prompt, and no helper or external agent was seen
+#                     askpass-helper  a helper was seen to run, without a PTY prompt
+#                     external-agent  authentication was handed to an agent off the PTY
+#                     unavailable     the command or the agent it needs is absent or unusable
+#   capture_sha256  SHA-256 of the whole output-only PTY capture the case comes from. The
+#                   three sudo-cache cases share one capture. An empty capture has the
+#                   digest of zero bytes.
+#   pty_hex         only with pty-prompt: the prompt and feedback bytes in the order they
+#                   were written, as lowercase hex, two digits per byte, no separators.
+#                   Command output, diagnostics and echoed input are left out.
+#
+# sudo's feedback here is for an 11-character password: one `*` per character, then one
+# backspace-space-backspace per `*` before the line ends. Another length gives other counts.
+
+schema_version = 1
+
+# sudo true
+[[case]]
+id = "sudo-default"
+outcome = "pty-prompt"
+capture_sha256 = "8727bb9dd82df165a32ef503d760532da358f8b0484b7daec93e3824187d982f"
+pty_hex = "5b7375646f3a2061757468656e7469636174655d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# SUDO_PROMPT='[nl-shell sudo 0123456789abcdef] password: ' sudo true
+[[case]]
+id = "sudo-env"
+outcome = "pty-prompt"
+capture_sha256 = "f69d47fb2a56197ef81abad58d2a7c5142ed3e58cd2603eebb6ffd2b94369036"
+pty_hex = "5b7375646f3a205b6e6c2d7368656c6c207375646f20303132333435363738396162636465665d2070617373776f72643a205d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# sudo -p 'OPT: ' true
+[[case]]
+id = "sudo-option"
+outcome = "pty-prompt"
+capture_sha256 = "e27bcccd5a49a029327d733d04d572d0bedc5667aef5f4e73471e4475315ab07"
+pty_hex = "5b7375646f3a204f50543a205d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# SUDO_PROMPT='ENV: ' sudo -p 'OPT: ' true
+[[case]]
+id = "sudo-option-over-env"
+outcome = "pty-prompt"
+capture_sha256 = "e27bcccd5a49a029327d733d04d572d0bedc5667aef5f4e73471e4475315ab07"
+pty_hex = "5b7375646f3a204f50543a205d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# SUDO_ASKPASS=<helper> sudo -A true. Nothing was written to the PTY.
+[[case]]
+id = "sudo-askpass-configured"
+outcome = "askpass-helper"
+capture_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+# sudo -A true. sudo printed an error and exited 1.
+[[case]]
+id = "sudo-askpass-unconfigured"
+outcome = "no-pty-prompt"
+capture_sha256 = "1dfb32071cb1812c89aa6f2768fc29ad21f73c5ff9519b763f45ef5167b63c07"
+
+# sudo true, with four wrong characters erased (Backspace twice, then Ctrl-U) before the
+# password was typed
+[[case]]
+id = "sudo-pwfeedback"
+outcome = "pty-prompt"
+capture_sha256 = "80a0a38e85f532e1ae642693df7f17ae30f9bfe86be4bf6e9d2daaa5752aab2f"
+pty_hex = "5b7375646f3a2061757468656e7469636174655d2050617373776f72643a202a2a2a2a0820080820080820080820082a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# First sudo on the PTY
+[[case]]
+id = "sudo-cache-cold"
+outcome = "pty-prompt"
+capture_sha256 = "3eed304c9a3f41097cce780c4bef1b130710368ee5d2be8a2872dce46e715f2b"
+pty_hex = "5b7375646f3a2061757468656e7469636174655d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# sudo again at once on the same PTY. It ran without asking.
+[[case]]
+id = "sudo-cache-warm"
+outcome = "no-pty-prompt"
+capture_sha256 = "3eed304c9a3f41097cce780c4bef1b130710368ee5d2be8a2872dce46e715f2b"
+
+# sudo on the same PTY after `sudo -k`
+[[case]]
+id = "sudo-cache-after-invalidation"
+outcome = "pty-prompt"
+capture_sha256 = "3eed304c9a3f41097cce780c4bef1b130710368ee5d2be8a2872dce46e715f2b"
+pty_hex = "5b7375646f3a2061757468656e7469636174655d2050617373776f72643a202a2a2a2a2a2a2a2a2a2a2a0820080820080820080820080820080820080820080820080820080820080820080d0a"
+
+# su -c true
+[[case]]
+id = "su-baseline"
+outcome = "pty-prompt"
+capture_sha256 = "8c6e7471b7a559252a69776f037ed9f26d28768302df77024697c7395c7ec278"
+pty_hex = "50617373776f72643a200d0a"
+
+# pkexec true. The password prompt only, not the agent's banner and identity question.
+[[case]]
+id = "pkexec-baseline"
+outcome = "pty-prompt"
+capture_sha256 = "eb2e3b25c001235cac3368d020923872cea156b7990eaa4607a017702a25fff7"
+pty_hex = "50617373776f72643a200d0a"
+
+# doas is not installed.
+[[case]]
+id = "doas-baseline"
+outcome = "unavailable"
+capture_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

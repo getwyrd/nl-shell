@@ -66,7 +66,9 @@ graph TB
 procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate/v1.md)).
 `ubuntu-26.04` is the first and currently only target; bash remains the only shell.
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
-`sensitive.toml`, `gate-vectors.toml` and `prompts/`. Targets are not packaged yet (#48, #50).
+`sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus `sudo-pty-vectors.toml`, the
+privilege prompts captured on the reference VM (#24), which only tests read. Targets are
+not packaged yet (#48, #50).
 
 - **REPL start-up (built):** Loads `target.toml` and command `prompts/`; selects by
   exact os-release `ID` and `VERSION_ID`, never `ID_LIKE` or a nearby version. With
