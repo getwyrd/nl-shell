@@ -259,7 +259,7 @@ Trusted:
   that line, and a long line wraps, so those words can start a screen row. One value is not
   cut: when the client refuses an answer because its `Content-Length` is over the size
   limit, the error shows that length as a number, which can run to thousands of digits
-  (Python's integer conversion limit, 4300 by default).
+  (Python's integer conversion limit, 4300 by default; #351).
 - **A model server can't make the client take an unlimited body** (#151). The body of a 200
   answer is accepted up to `max_response_bytes` (default `MAX_RESPONSE_BYTES`, 64 KiB) and
   refused above it. The client takes at most one byte more, to notice that. Of a 3xx
@@ -273,7 +273,7 @@ Trusted:
   read buffer (128 KiB in Python 3.14), however few bytes the client asked for. The client
   stops after the read that reaches its limit, so it takes at most that much more. An
   oversized 200 body is still refused, and server text in an error is still cut to 200
-  characters per piece.
+  characters per piece (#350).
   Limit: a truncated 200 response (a body shorter than its `Content-Length`) can still be
   accepted if it passes the size checks and the bytes received form a valid chat completion
   (#175).
