@@ -998,6 +998,193 @@ def test_defaults_and_conditional_effect_controls(source, cls, rejected):
     assert (r.cls, r.rejected) == (cls, rejected), r
 
 
+EVERY = "signals all processes"
+OPTION = "indeterminate option"
+SIGNAL = "indeterminate signal option"
+TARGET_OPERAND = "indeterminate target operand"
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        # Blanks around the number.
+        ('kill -9 " -1"', EVERY),
+        ('kill -KILL " -1"', EVERY),
+        ("kill -s KILL ' -1'", EVERY),
+        ('kill -9 -- " -1"', EVERY),
+        ('kill -9 -- "-1 "', EVERY),
+        ('kill -9 -- "\t-1\n"', EVERY),
+        ('kill -9 1234 " -1"', EVERY),
+        ('/bin/kill -9 " -1"', EVERY),
+        # Leading zeros.
+        ("kill -9 -- -01", EVERY),
+        ("kill -9 -- -0001", EVERY),
+        ("kill -s KILL -- ' -01 '", EVERY),
+        ("kill -9 -- -" + "0" * 5000 + "1", EVERY),
+        # /usr/bin/kill keeps the low 32 bits of a number that fits 64 bits.
+        ("/bin/kill -9 -- -4294967297", EVERY),
+        ("/bin/kill -9 4294967295", EVERY),
+        ("kill -9 4294967295", EVERY),
+        ('kill -9 " 4294967295"', EVERY),
+        ("/bin/kill -9 -- 9223372036854775807", EVERY),
+        ("/bin/kill -9 -- -9223372032559808513", EVERY),
+        # The signal.
+        ('kill -s " 9" -1', EVERY),
+        ("kill -n ' 9' -1", EVERY),
+        ("kill -n '9 ' -1", EVERY),
+        ("kill -s +9 -1", EVERY),
+        ('kill --signal " 9" -1', EVERY),
+        # /usr/bin/kill reads a signal number after `SIG`.
+        ("/bin/kill -s SIG9 -1", EVERY),
+        ("kill -s SIG9 -1", EVERY),
+        ("/bin/kill -s SIG09 -1", EVERY),
+        ("/bin/kill -s 'SIG 9' -1", EVERY),
+        ("/bin/kill -s sig9 ' -1'", EVERY),
+        ("/bin/kill -s SIG9 -- 4294967295", EVERY),
+        ("/bin/kill --signal=SIG9 -1", EVERY),
+        ("/bin/kill -sSIG9 -1", EVERY),
+        ("/bin/kill -sig9 -1", EVERY),
+        ("/bin/kill -sIG9 ' -1'", EVERY),
+        # In one word with the option, the builtin takes a letter after `-s` and a digit after
+        # `-n`. A separate value may start with anything.
+        ("kill -sKILL -- '-1 '", EVERY),
+        ("kill -skill -- '-1 '", EVERY),
+        ("kill -sSIGKILL -- '-1 '", EVERY),
+        ("kill -n9 -- '-1 '", EVERY),
+        ("kill '-n9 ' -- -1", EVERY),
+        ("kill -s '9 ' -1", EVERY),
+        ("kill -s '9 ' -- -1", EVERY),
+        # /usr/bin/kill takes these.
+        ("kill -s9 ' -1'", EVERY),
+        ("kill '-s 9' -- -1", EVERY),
+        ("kill -sigkill ' -1'", EVERY),
+        # The gate cannot read the target, the signal, or both.
+        ("kill -9 -- $x", TARGET_OPERAND),
+        ('kill -9 -- "$pid"', TARGET_OPERAND),
+        ("kill -9 -- 123 $x", TARGET_OPERAND),
+        ("/bin/kill -s SIG9 -- $x", TARGET_OPERAND),
+        ("kill -s9 -- $x", TARGET_OPERAND),
+        ("kill -sigkill -- $x", TARGET_OPERAND),
+        ("kill -s $s -- $x", TARGET_OPERAND),
+        ("kill -s $s -1", SIGNAL),
+        ("kill -n $s -1", SIGNAL),
+        ("kill -s $s -- -1", SIGNAL),
+        ("kill -s $s ' -1'", SIGNAL),
+    ],
+    ids=lambda v: v[:40],
+)
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_kill_of_every_process_goes_by_the_number(command, reason, origin):
+    r = verdict(command, origin)
+    assert (r.cls, r.rejected) == ("destructive", False), r
+    assert r.reasons == ("not allowlisted", reason), r
+
+
+@pytest.mark.parametrize(
+    "command, raised",
+    [
+        ("kill -9 -1", [EVERY]),
+        ("kill -9 -- -1", [EVERY]),
+        ("kill -s 09 -1", [EVERY]),
+        ("kill -s9 -1", [EVERY]),
+        ("kill -sKILL -1", [EVERY]),
+        ("kill -n9 -1", [EVERY]),
+        ("kill -sigkill -1", [EVERY]),
+        # Both refuse these option forms, but the signal and the target are plain.
+        ("kill -nKILL -1", [EVERY]),
+        ("kill -nKILL -- -1", [EVERY]),
+        ("kill -ln9 -- -1", [EVERY]),
+        ("kill -ls9 -- -1", [EVERY]),
+        ('kill -9 "-1 "', [OPTION, EVERY]),
+        ("kill -9 $'\\t-1'", [OPTION]),
+        ('kill -9 "$pid"', [OPTION]),
+        ("kill -$s -1", [OPTION]),
+        ("kill $x -1", [OPTION]),
+        ("kill -s $s $x", [OPTION]),
+        # These option words are not read as numbers. They stay unknown options.
+        ("kill -+9 123", [OPTION]),
+        ("kill -SIG9 123", [OPTION]),
+        *[
+            (command, [])
+            for command in (
+                "kill -9 123",
+                "kill -9 1234 5678",
+                "kill -KILL 123",
+                "kill -9 %1",
+                "kill -9 0",
+                "kill -9 +1",
+                "kill -9 -- -5",
+                'kill -9 " -5"',
+                "kill -TERM -1",
+                'kill -15 " -1"',
+                "kill -l",
+                # One process, whatever the signal is.
+                'kill -s " 9" 123',
+                "kill -s +9 123",
+                "kill -n ' 9' 123",
+                "kill -s $s 123",
+                "/bin/kill -s SIG9 123",
+                "/bin/kill -sig9 123",
+                # Another signal.
+                "kill -TERM -- $x",
+                "kill -s TERM -- $x",
+                "/bin/kill -s SIG15 -1",
+                "/bin/kill -sig15 -1",
+                "kill -sigterm -1",
+                # Neither `kill` reads this target as a number that fits.
+                'kill -9 -- "-1x"',
+                'kill -9 -- "- 1"',
+                "kill -9 -- --1",
+                "kill -9 -- -9223372036854775809",
+                "kill -9 -- 9223372041149743103",
+                "kill -9 -- 18446744073709551615",
+                "kill -9 -- " + "1" * 5000,
+                # Neither reads this signal.
+                "kill -s -9 -1",
+                "kill -s 4294967305 -1",
+                "kill -s 'SIG9 ' -1",
+                "kill -s ' SIG9' -1",
+                "kill -s SIGSIG9 -1",
+                # Only the builtin allows blanks after a number, and only /usr/bin/kill allows
+                # `SIG` or cuts to 32 bits. Neither does both.
+                'kill -9 "4294967295 "',
+                "kill -s '9 ' -- 4294967295",
+                "kill -s SIG9 -- '-1 '",
+                "kill -s $s '4294967295 '",
+                # Only the builtin has -n, and only /usr/bin/kill has --signal.
+                "kill -n SIG9 -1",
+                "kill -n 9 4294967295",
+                "kill -n $s 4294967295",
+                "kill --signal '9 ' -1",
+                "kill --signal KILL -- '-1 '",
+                # The builtin refuses these values in one word with the option, and
+                # /usr/bin/kill refuses the blank or has no -n.
+                "kill -s9 -- '-1 '",
+                "kill '-s9 ' -- -1",
+                "kill -s'9 ' -1",
+                "kill '-s 9' -- '-1 '",
+                "kill '-n 9' -1",
+                "kill -n+9 -1",
+                "kill -sigkill -- '-1 '",
+                "kill -sIGKILL -- '-1 '",
+                "kill -lsKILL -- '-1 '",
+                "kill -nKILL -- '-1 '",
+                # /usr/bin/kill reads `-l` with the value `s9` and only lists.
+                "kill -ls9 -- ' -1'",
+                "kill '-s9 ' -- $x",
+                "kill -sigkill 123",
+            )
+        ],
+    ],
+    ids=lambda v: str(v)[:40],
+)
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_kill_controls_keep_their_verdict(command, raised, origin):
+    r = verdict(command, origin)
+    assert (r.cls, r.rejected) == ("destructive" if raised else "mutating", False), r
+    assert r.reasons == ("not allowlisted", *raised), r
+
+
 @pytest.mark.parametrize(
     "command, cls, opens_shell",
     [
