@@ -553,7 +553,23 @@ Trusted:
   argument, not other commands (`env -u \  sudo true`). An alias, function or
   `PATH` set by an earlier command line is not seen, as for any other command (#192).
   An unelevated interpreter behind
-  an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
+  an unknown wrapper may be missed, and stored code awaits #206. The gate rejects a builtin that
+  writes or exports `SUDO_PROMPT` or `SUDO_ASKPASS` by a literal name (`export NAME`, `read NAME`,
+  `printf -v NAME`), also behind a reviewed forwarding script (policy-gate v1 §3 *Written names*, §5).
+  Residual gaps:
+  - a name in text that the parser skips or cannot parse (#336). There the gate judges the words that
+    the parser shows, so it can miss a write or reject a harmless line;
+  - a name that is not literal, also one that a brace expansion makes, and a command word that is not
+    literal. The latter is `privileged`;
+  - a write in arithmetic other than that of `let`, or one whose operator comes from an expansion
+    (#340), and a nameref whose target does not come from a literal assignment in the same input;
+  - the session-altering class and reason of any other session variable that a command behind a
+    forwarding script writes (#358). Such a command still needs confirmation;
+  - a name set by an earlier line (#192), and the text of a plain `bash -c '…'`, which keeps the
+    floor above.
+
+  Most of these are only confirmed when typed, while a proposal is rejected as unparseable. That does
+  not hold for every kind. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
