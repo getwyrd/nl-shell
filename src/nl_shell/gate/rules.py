@@ -8,7 +8,7 @@ import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
-from functools import lru_cache
+from functools import cache, lru_cache
 from glob import escape
 from itertools import pairwise, takewhile
 from typing import NamedTuple
@@ -153,6 +153,7 @@ class Policy(NamedTuple):
     dynamic: Rule
     forbidden_names: frozenset[str]
     system_dirs: frozenset[str]
+    system_dir_links: dict[str, str]
     loader_variables: frozenset[str]
     feed_facts: FeedFacts
     openers: dict[str, Opener]
@@ -165,6 +166,23 @@ def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
         if posixpath.dirname(normalized) in system_dirs:
             return normalized
     return None
+
+
+def resolve_links(path: str, links: Mapping[str, str]) -> str:
+    """The absolute ``path`` as the kernel walks it, when ``links`` (link to resolved directory)
+    are all the symlinks there are: it follows a link before it applies the ``..`` behind it."""
+    deepest = max((link.count("/") for link in links), default=0)
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part == "..":
+            del parts[-1:]
+        elif part not in {"", "."}:
+            parts.append(part)
+            # A long path is not joined again for each of its components.
+            target = links.get("/" + "/".join(parts)) if len(parts) <= deepest else None
+            if target is not None:
+                parts = target.strip("/").split("/")
+    return "/" + "/".join(parts)
 
 
 def command_path_reason(name: str, system_dirs: frozenset[str]) -> str | None:
@@ -376,6 +394,27 @@ def _opener(entry, system_dirs):
     )
 
 
+def _system_dir_links(links, directories):
+    """The links the target ships, each with the directory it resolves to in the end."""
+    if not isinstance(links, dict) or not all(isinstance(t, str) for t in links.values()):
+        raise ValueError("expected a table of system directory links")
+    for link, target in links.items():
+        if link == target or any(
+            path == "/" or "\0" in path or posixpath.normpath("/" + path.lstrip("/")) != path
+            for path in (link, target)
+        ):
+            raise ValueError("expected normalized absolute system directory links")
+        # A target behind another link is not resolved, and a link behind one is never met.
+        parent, name = posixpath.split(link)
+        if resolve_links(target, links) != target or (
+            posixpath.join(resolve_links(parent, links), name) != link
+        ):
+            raise ValueError("expected resolved system directory links")
+        if not any(f"{path}/".startswith(f"{target}/") for path in directories):
+            raise ValueError("a link leads to no system directory")
+    return links
+
+
 @lru_cache(maxsize=8)
 def _decode(contents):
     doc = tomllib.loads(contents.decode())
@@ -385,6 +424,7 @@ def _decode(contents):
         "dynamic",
         "forbidden_names",
         "system_dirs",
+        "system_dir_links",
         "loader_variables",
         "inherited_feed",
         "opens_shell",
@@ -397,6 +437,7 @@ def _decode(contents):
         for path in directories
     ):
         raise ValueError("expected normalized absolute system directories")
+    links = _system_dir_links(doc["system_dir_links"], directories)
     loader_variables = frozenset(_strings(doc["loader_variables"]))
     if not loader_variables or not all(
         re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\*?", name) for name in loader_variables
@@ -430,6 +471,7 @@ def _decode(contents):
         dynamic,
         frozenset(_strings(doc["forbidden_names"])),
         directories,
+        links,
         loader_variables,
         facts,
         openers,
@@ -876,6 +918,16 @@ class Launch:
     path_changed: bool
 
 
+@dataclass
+class _Links:
+    """The directory links of the target, shared by all trials of one reading."""
+
+    targets: Mapping[str, str]
+    followed: bool = False
+    # A path names a system command only through one of them.
+    met: bool = False
+
+
 def _lookup(rows, name):
     base = posixpath.basename(name)
     return rows.get(base) or next(
@@ -889,6 +941,7 @@ class _Assessment:
     dynamic: Rule
     forbidden_names: frozenset
     system_dirs: frozenset[str]
+    links: _Links
     proposal: bool
     budget: CommandBudget
     loader_variables: frozenset[str]
@@ -953,10 +1006,58 @@ class _Assessment:
         return _lookup(self.rows, name)
 
     def system_name(self, word):
-        """The system command that a whole word names, if it can name one."""
+        """The system command that a whole word names, if it can name one. This only raises, so
+        unlike ``established`` it may follow the directory links of the target."""
         if not _text_known(word):
             return None
-        return system_command_path(word.text, self.system_dirs) if "/" in word.text else word.text
+        if "/" not in word.text:
+            return word.text
+        path = system_command_path(word.text, self.system_dirs)
+        if path is None and word.text.startswith("/"):
+            resolved = resolve_links(word.text, self.links.targets)
+            path = system_command_path(resolved, self.system_dirs)
+            if path is not None:
+                self.links.met = True
+                return path if self.links.followed else None
+        return path
+
+    def with_links(self, assess):
+        """Run ``assess``, a reading of one command. When that meets a path that names a system
+        command only through a directory link, read the command once more with such paths
+        recognized, and add what this shows. A recognized name can hide what follows it, so the
+        second reading alone could lose a finding of the first. Both spend the one command
+        allowance and use the brace lists read so far."""
+        launch = self.launch
+        if launch is not None:
+            # Both readings meet the same texts. The first walks them and assesses the nested ones.
+            walk, layers = launch.read_text, {}
+
+            def read_text(text):
+                layers[text] = walk(text)
+                return layers[text]
+
+            self.launch = replace(launch, read_text=read_text)
+            launch = replace(
+                launch,
+                assess_text=lambda *_: None,
+                read_text=lambda text: layers[text] if text in layers else walk(text),
+            )
+        second = replace(
+            self,
+            links=_Links(self.links.targets, followed=True),
+            launch=launch,
+            reasons=[],
+            not_markers=set(),
+            unplaced=[],
+        )
+        assess(self)
+        if not self.links.met:
+            return
+        assess(second)
+        for reason in second.reasons:
+            self.settle(second.cls, reason, second.rejected)
+        self.reads_feed |= second.reads_feed
+        self.moves_cwd |= second.moves_cwd
 
     def named(self, word):
         """The row of the system command a whole word names, if it does."""
@@ -2173,6 +2274,7 @@ def classify(
         policy.dynamic,
         policy.forbidden_names,
         policy.system_dirs,
+        _Links(policy.system_dir_links),
         proposal,
         budget,
         policy.loader_variables,
@@ -2201,12 +2303,14 @@ def classify(
     direct = reviewed and (
         script is not None or (stdin.kind == "terminal" and not invocation.redirects)
     )
-    state.command(
-        invocation.words,
-        stdin,
-        reserved=invocation.time_reserved,
-        reviewed=reviewed,
-        direct=direct,
+    state.with_links(
+        lambda reading: reading.command(
+            invocation.words,
+            stdin,
+            reserved=invocation.time_reserved,
+            reviewed=reviewed,
+            direct=direct,
+        )
     )
     return Verdict(
         state.cls,
@@ -2237,6 +2341,7 @@ def read_shape(
         policy.dynamic,
         policy.forbidden_names,
         policy.system_dirs,
+        _Links(policy.system_dir_links),
         False,
         CommandBudget(),
         policy.loader_variables,
@@ -2304,6 +2409,7 @@ def partial_evidence(
         policy.dynamic,
         policy.forbidden_names,
         policy.system_dirs,
+        _Links(policy.system_dir_links),
         proposal,
         budget,
         policy.loader_variables,
@@ -2319,7 +2425,12 @@ def partial_evidence(
     text = partial_text(invocation, policy)
     if text is not None and text.literal:
         names_kept = names_kept and state.established(invocation.words[0].text)
-        state.complete_text(text.text, _stdin(invocation), read_text, names_kept)
+        read_once = cache(read_text)
+        state.with_links(
+            lambda reading: reading.complete_text(
+                text.text, _stdin(invocation), read_once, names_kept
+            )
+        )
     elif text is not None:
         state.completed_options(_literal_prefix(text))
     return Verdict(state.cls, tuple(state.reasons), state.rejected)

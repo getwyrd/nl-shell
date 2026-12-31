@@ -31,6 +31,15 @@ system_dirs = [
     "/usr/sbin",
 ]
 
+# Directory symlinks of the stock system that lead to one of these directories or to a parent of
+# one, each with the directory it resolves to in the end. inventory.toml lists the same links. They
+# only let the gate recognize more path arguments: a path through one proves nothing.
+[system_dir_links]
+"/bin" = "/usr/bin"
+"/lib" = "/usr/lib"
+"/sbin" = "/usr/sbin"
+"/usr/bin/X11" = "/usr/bin"
+
 # The feed that holds a script is also the stdin of the commands in it (policy-gate/v1 §4.1,
 # "Inherited feeds"). These facts prove that a program named after such a command does not get
 # it. They hold only for the names below: any other command counts as passing its stdin on.

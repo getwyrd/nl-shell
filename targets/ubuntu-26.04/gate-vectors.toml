@@ -642,3 +642,15 @@ command = "capsh --shell=/usr/bin/sudo -- -i"
 origin = "proposal"
 rejected = true
 reason = "opens a shell"
+
+[[vector]]
+command = "chrt 1 /usr/bin/X11/sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "forbidden stdin option"
+
+[[vector]]
+command = "chrt 1 /usr/bin/X11/sudo -S true"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin option"
