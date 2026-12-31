@@ -115,7 +115,14 @@ quoted word comes before a visible command that is not a shell, as in
 `nsenter -t "$pid" -n nft -f - <<'EOF'`, the command stays destructive, but the gate does not read
 its text as a script.
 
-Such code can still show something. When `bash -c '…'` holds one simple command that ends in a
+Some commands store code that bash runs later: `trap`, `alias`, `complete -C`, `mapfile -C`, `bind -x`,
+`PROMPT_COMMAND`, prompt strings, `BASH_ENV` and exported functions. The gate judges that code when it is
+stored, as if it ran then. So `trap 'sudo -i' EXIT` is privileged, `alias ls='sudo -S true'` is rejected,
+and `alias ll='ls -l'` stays session-altering. Stored code that the gate cannot read, such as
+`trap "$x" EXIT` or the file of `BASH_ENV`, is at least destructive. The builtins and their options are
+the table `stores_code` of `commands.toml`.
+
+Code the gate cannot read can still show something. When `bash -c '…'` holds one simple command that ends in a
 variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
 proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the
 command also stays marked as code the gate cannot read.

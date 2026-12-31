@@ -706,3 +706,63 @@ command = "read SUDO_PROMPT <<<x"
 origin = "typed"
 rejected = true
 reason = "write or export of SUDO_PROMPT is rejected"
+
+# Stored code: judged when it is stored, as if it ran then (#342).
+[[vector]]
+command = "trap 'sudo -i' EXIT"
+origin = "typed"
+rejected = false
+class = "privileged"
+reason = "requests elevation"
+
+[[vector]]
+command = "trap 'sudo -i' EXIT"
+origin = "proposal"
+rejected = true
+reason = "opens a shell"
+
+[[vector]]
+command = "alias ls='sudo -i'"
+origin = "typed"
+rejected = false
+class = "privileged"
+reason = "requests elevation"
+
+[[vector]]
+command = "alias ls='sudo -i'"
+origin = "proposal"
+rejected = true
+reason = "opens a shell"
+
+[[vector]]
+command = "PROMPT_COMMAND='sudo -S true'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin option"
+
+[[vector]]
+command = "unshare <<<'trap \"sudo -i\" EXIT'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "BASH_ENV=/tmp/x"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
+
+[[vector]]
+command = "env 'BASH_FUNC_ls%%=() { sudo -i; }' bash"
+origin = "typed"
+rejected = false
+class = "privileged"
+reason = "requests elevation"
+
+[[vector]]
+command = "trap 'echo hi' EXIT"
+origin = "proposal"
+rejected = false
+class = "session-altering"
+reason = "session builtin"
