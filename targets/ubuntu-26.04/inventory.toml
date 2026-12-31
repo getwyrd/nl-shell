@@ -1,5 +1,25 @@
 version = "26.04.1 LTS (Resolute Raccoon)"
 
+[[directory_link]]
+path = "/bin"
+target = "usr/bin"
+realpath = "/usr/bin"
+
+[[directory_link]]
+path = "/lib"
+target = "usr/lib"
+realpath = "/usr/lib"
+
+[[directory_link]]
+path = "/sbin"
+target = "usr/sbin"
+realpath = "/usr/sbin"
+
+[[directory_link]]
+path = "/usr/bin/X11"
+target = "."
+realpath = "/usr/bin"
+
 [[program]]
 path = "/bin/awk"
 realpath = "/usr/bin/mawk"

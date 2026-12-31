@@ -433,6 +433,16 @@ def test_unreadable_operand_keeps_child():
         "missing-loader-variables",
         "empty-loader-variables",
         "invalid-loader-variable",
+        "missing-directory-links",
+        "no-table-of-directory-links",
+        "directory-link-to-a-number",
+        "relative-directory-link",
+        "unnormalized-directory-link",
+        "directory-link-to-itself",
+        "directory-link-behind-a-link",
+        "directory-link-to-a-link",
+        "directory-link-loop",
+        "directory-link-elsewhere",
         "escape-file",
         "escape-folder",
         "traversal",
@@ -468,6 +478,29 @@ def test_decision_c(bad, monkeypatch, tmp_path):
             "invalid-loader-variable": 'loader_variables = ["*"]\n',
         }[bad]
         policy.write_text(POLICY.read_text().replace(reviewed, spelling, 1))
+    if "directory-link" in bad:
+        text = POLICY.read_text()
+        head, table, rest = text.partition("[system_dir_links]\n")
+        links, _, rest = rest.partition("\n\n")
+        assert table and links
+        added = {
+            "directory-link-to-a-number": '"/x" = 1',
+            "relative-directory-link": '"/x" = "usr/bin"',
+            "unnormalized-directory-link": '"/x/" = "/usr/bin"',
+            "directory-link-to-itself": '"/usr/sbin" = "/usr/sbin"',
+            "directory-link-behind-a-link": '"/bin/x" = "/usr/bin"',
+            "directory-link-to-a-link": '"/x" = "/bin"',
+            "directory-link-loop": '"/x" = "/y"\n"/y" = "/x"',
+            "directory-link-elsewhere": '"/x" = "/usr/share"',
+        }
+        if bad == "missing-directory-links":
+            text = head + rest
+        elif bad == "no-table-of-directory-links":
+            text = "system_dir_links = []\n" + head + rest
+        else:
+            text = f"{head}{table}{links}\n{added[bad]}\n\n{rest}"
+        tomllib.loads(text)
+        policy.write_text(text)
     if bad == "escape-file":
         policy.symlink_to(outside / "commands.toml")
     if bad == "escape-folder":
@@ -1023,3 +1056,308 @@ def test_find_in_uncertain_argv(command, cls, reject_typed, reject_proposal, rea
     rejected = reject_typed if origin == "typed" else reject_proposal
     assert (result.cls, result.rejected) == (cls, rejected), result
     assert reason in result.reasons, result
+
+
+# --- paths through the directory symlinks of the target ---------------------------------
+
+ELEVATES = "requests elevation"
+STDIN, FED = "forbidden stdin option", "forbidden stdin feed"
+OPAQUE, NO_ROW = "runs code the gate cannot read", "not allowlisted"
+CLEAN_BASH = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "path, direct, arguments, cls, reject_typed, reject_proposal, reasons",
+    [
+        *[
+            (path, "/usr/bin/sudo", "-S true", "privileged", True, True, {ELEVATES, STDIN})
+            for path in (
+                "/usr/bin/X11/sudo",
+                "/bin/X11/sudo",
+                "/usr/sbin/../bin/X11/X11/sudo",
+                "/usr/bin/X11/../bin/sudo",
+                "/bin/X11/../bin/sudo",
+                "//usr/./bin//X11/sudo",
+            )
+        ],
+        (
+            "/usr/bin/X11/rm", "/usr/bin/rm", "-rf x",
+            "destructive", False, False, {"recursive removal"},
+        ),
+        *[
+            (
+                f"{link}/../libexec/camel-lock-helper-1.2",
+                "/usr/libexec/camel-lock-helper-1.2", "", "privileged", False, True, {ELEVATES},
+            )
+            for link in ("/bin", "/sbin", "/lib")
+        ],
+    ],
+)
+def test_path_through_a_directory_link_is_the_direct_path(
+    path, direct, arguments, cls, reject_typed, reject_proposal, reasons, origin
+):
+    result = verdict(f"chrt 1 {path} {arguments}", origin)
+    rejected = reject_typed if origin == "typed" else reject_proposal
+    assert (result.cls, result.rejected) == (cls, rejected), result
+    assert reasons <= set(result.reasons), result
+    known = verdict(f"chrt 1 {direct} {arguments}", origin)
+    assert (known.cls, known.rejected) == (cls, rejected), known
+    assert set(known.reasons) <= set(result.reasons), result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "command, reasons",
+    [
+        ("chrt 1 /usr/bin/X11/sg x sudo -S true", {ELEVATES, STDIN, OPAQUE}),
+        ("chrt 1 /usr/bin/X11/systemd-run -u sudo -S true", {ELEVATES, STDIN, "opens a shell"}),
+        ("chrt 1 /usr/bin/X11/su rm -rf x", {ELEVATES, "recursive removal"}),
+    ],
+)
+def test_a_directory_link_hides_nothing_behind_it(command, reasons, origin):
+    # The recognized name alone gives a weaker verdict in one point: it ends the reading there.
+    result = verdict(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert reasons <= set(result.reasons), result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize("arguments", ["-S true", "x sudo -S true", "-u rm -rf x"])
+def test_no_directory_link_hides_a_step_of_any_listed_command(arguments, origin):
+    # The threat model's rule that wrappers do not hide a privileged step, for the whole table.
+    from nl_shell.gate import RANK
+
+    policy = tomllib.loads(POLICY.read_text())
+    rows = policy["command"] + policy["opens_shell"]
+    names = {name.replace("*", "x") for row in rows for name in row["names"]}
+    assert names >= {"sudo", "su", "sg", "rm", "find", "bash", "unshare"}
+    for name in sorted(names):
+        # The verdict of the direct path, and that of a path the gate does not know.
+        direct = verdict(f"chrt 1 /usr/libexec/{name} {arguments}", origin)
+        unknown = verdict(f"chrt 1 /opt/{name} {arguments}", origin)
+        for link in ("/bin", "/lib", "/sbin", "/usr/bin/X11"):
+            result = verdict(f"chrt 1 {link}/../libexec/{name} {arguments}", origin)
+            for part in (direct, unknown):
+                assert RANK[result.cls] >= RANK[part.cls], (link, name, result, part)
+                assert result.rejected >= part.rejected, (link, name, result, part)
+                assert set(part.reasons) <= set(result.reasons), (link, name, result, part)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        # Text of `bash -c`, a brace list and a script on stdin reach the same reading.
+        ("bash -c 'chrt 1 /usr/bin/X11/sudo -S $x'", STDIN),
+        (f"{CLEAN_BASH} -c 'chrt 1 /usr/bin/X11/sudo -S true'", STDIN),
+        ("unshare <<<'chrt {1,/usr/bin/X11/sudo}'", FED),
+        ("echo pw | chrt 1 /usr/bin/X11/sudo x", FED),
+        # `ionice` may start this shell, so its script is judged too.
+        ("unshare -w \"$d\" ionice /usr/bin/X11/bash <<<'sudo -S x'", STDIN),
+    ],
+)
+def test_directory_links_in_other_readings(command, reason, origin):
+    result = verdict(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert reason in result.reasons, result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_a_shell_behind_a_directory_link_may_start_elsewhere(origin):
+    # Only the reading that knows this `find` meets the shell and its other working directory.
+    script = "<<< 'true > out'"
+    result = verdict(f"chrt 1 /usr/bin/X11/find . -exec unshare -w /tmp \\; {script}", origin)
+    assert (result.cls, result.rejected) == ("destructive", True), result
+    assert any("relative to a cwd" in reason for reason in result.reasons), result
+
+
+def exhausted(result):
+    return result.reasons == ("could not class", "command work budget exhausted")
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "chrt 1 {}/ls",
+        f"{CLEAN_BASH} -c 'chrt 1 {{}}/ls'",
+        "bash -c 'chrt 1 {}/ls $x'",
+        "unshare <<<'chrt 1 {}/ls'",
+    ],
+)
+def test_the_readings_with_and_without_links_share_the_allowance(monkeypatch, command, origin):
+    from functools import partial
+
+    from nl_shell import gate
+    from nl_shell.gate import rules
+
+    real = rules.CommandBudget
+
+    def run(folder, allowance):
+        monkeypatch.setattr(rules, "CommandBudget", partial(real, allowance))
+        return gate.classify(command.format(folder), target_id=TARGET, origin=origin)
+
+    def needs(folder):
+        return next(n for n in range(200) if not exhausted(run(folder, n)))
+
+    # The words are the same, but only the second path needs a second reading.
+    one, both = needs("/tmp/X11"), needs("/usr/bin/X11")
+    assert one < both
+    assert run("/usr/bin/X11", both) == run("/tmp/X11", one)
+    short = run("/usr/bin/X11", both - 1)
+    assert (short.cls, short.rejected) == ("privileged", True) and exhausted(short), short
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_directory_links_can_exhaust_the_real_allowance(origin):
+    from nl_shell import gate
+
+    def nested(count):
+        command = "chrt 1 rm -rf x" + " /usr/bin/X11/find . -exec unshare" * count
+        return gate.classify(command, target_id=TARGET, origin=origin)
+
+    assert "recursive removal" in nested(8).reasons
+    result = nested(9)
+    assert (result.cls, result.rejected) == ("privileged", True) and exhausted(result), result
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "command, texts, lists",
+    [
+        (
+            "unshare <<<'chrt {1,/usr/bin/X11/sudo}'",
+            ["chrt {1,/usr/bin/X11/sudo}\n"], ["{1,/usr/bin/X11/sudo}"],
+        ),
+        ("sh -c '\"$@\"' -- chrt 1 /usr/bin/X11/sudo -S true", ['"$@"'], []),
+        (
+            "bash -c 'chrt 1 /usr/bin/X11/sudo -S $x'",
+            ["chrt 1 /usr/bin/X11/sudo -S $x"], [],
+        ),
+        # The text is also a path for the `env` before it, so that command is read twice too.
+        (
+            f"/usr/bin/env -S '{CLEAN_BASH.removeprefix('/usr/bin/env ')}' -c /usr/bin/X11/sudo",
+            ["/usr/bin/X11/sudo"], [],
+        ),
+    ],
+)
+def test_two_readings_walk_a_text_and_expand_a_list_once(
+    monkeypatch, command, texts, lists, origin
+):
+    from nl_shell.gate import braces, parse
+
+    walked, expanded = [], []
+    walk, expand = parse.shell_layer, braces.expand
+
+    def shell_layer(source, *args, **kwargs):
+        walked.append(source)
+        return walk(source, *args, **kwargs)
+
+    def expand_list(source, *args):
+        expanded.append(source)
+        return expand(source, *args)
+
+    monkeypatch.setattr(parse, "shell_layer", shell_layer)
+    monkeypatch.setattr(braces, "expand", expand_list)
+    assert verdict(command, origin).cls == "privileged"
+    assert (walked, expanded) == ([command, *texts], lists)
+
+
+PATH_WORD = "command word is a path outside the system directories: "
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+@pytest.mark.parametrize(
+    "command, cls, rejected, reasons",
+    [
+        *[
+            (command, "privileged", True, (NO_ROW, ELEVATES, STDIN))
+            for command in (
+                "chrt 1 /usr/bin/sudo -S true",
+                "chrt 1 /bin/../sbin/sudo -S true",
+                "env /usr/bin/X11/sudo -S true",
+            )
+        ],
+        (
+            "/usr/bin/X11/sudo -S true", "privileged", True,
+            (f"{PATH_WORD}/usr/bin/X11/sudo", ELEVATES, STDIN, NO_ROW),
+        ),
+        ("/usr/bin/X11/ls", "mutating", False, (f"{PATH_WORD}/usr/bin/X11/ls", NO_ROW)),
+        *[
+            (f"chrt 1 {arguments}", "mutating", False, (NO_ROW,))
+            for arguments in (
+                "/usr/bin/X11/ls",
+                "/tmp/X11/sudo -S true",
+                "/usr/lib/X11/sudo -S true",
+                "usr/bin/X11/sudo -S true",
+            )
+        ],
+        # A path through a link proves no program: not this shell, and not a command that takes
+        # the name for data or gives its child another stdin.
+        (
+            CLEAN_BASH.replace("/usr/bin/bash", "/usr/bin/X11/bash") + " -c 'true'",
+            "destructive", False, (NO_ROW, OPAQUE),
+        ),
+        (
+            f"{CLEAN_BASH} <<< '/usr/bin/X11/which sudo'", "privileged", True,
+            (OPAQUE, f"{PATH_WORD}/usr/bin/X11/which", NO_ROW, FED, ELEVATES),
+        ),
+    ],
+)
+def test_directory_links_change_nothing_else(command, cls, rejected, reasons, origin):
+    result = verdict(command, origin)
+    assert (result.cls, result.rejected, result.reasons) == (cls, rejected, reasons)
+
+
+@pytest.mark.parametrize("origin", ["typed", "proposal"])
+def test_a_link_to_xargs_does_not_prove_its_child_another_stdin(origin):
+    result = verdict(f"{CLEAN_BASH} <<< '/usr/bin/X11/xargs sudo ls'", origin)
+    elevated = ("unreadable elevated argv",) if origin == "proposal" else ()
+    assert (result.cls, result.rejected) == ("privileged", True), result
+    assert result.reasons == (
+        OPAQUE, f"{PATH_WORD}/usr/bin/X11/xargs", NO_ROW, ELEVATES, FED, *elevated,
+    )
+
+
+def test_harvester_reports_links_to_system_directories(tmp_path):
+    import runpy
+
+    script = Path(__file__).parents[1] / "scripts" / "harvest_inventory.py"
+    directory_links = runpy.run_path(str(script))["directory_links"]
+    for folder in ("usr/bin", "usr/lib/tools", "usr/share/doc", "etc"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "usr/bin/tool").touch()
+    for link, target in {
+        "bin": "usr/bin",
+        "lib": "usr/lib",
+        "usr/bin/X11": ".",
+        "usr/share/doc/bin": "../../../bin",
+        # These lead elsewhere, to a file, nowhere or in a circle.
+        "doc": "usr/share",
+        "usr/bin/doc": "../share/doc",
+        "usr/bin/alias": "tool",
+        "usr/bin/gone": "missing",
+        "usr/bin/loop": "loop",
+        "usr/bin/out": str(tmp_path.parent),
+    }.items():
+        (tmp_path / link).symlink_to(target)
+    found = directory_links({"/bin", "/usr/bin", "/lib/tools", "/usr/lib/tools"}, tmp_path)
+    assert [(row["path"], row["target"], row["realpath"]) for row in found] == [
+        ("/bin", "usr/bin", "/usr/bin"),
+        ("/lib", "usr/lib", "/usr/lib"),
+        ("/usr/bin/X11", ".", "/usr/bin"),
+        ("/usr/share/doc/bin", "../../../bin", "/usr/bin"),
+    ]
+
+
+def test_policy_states_the_harvested_directory_links():
+    harvested = tomllib.loads(INVENTORY.read_text())["directory_link"]
+    assert [(row["path"], row["target"]) for row in harvested] == [
+        ("/bin", "usr/bin"),
+        ("/lib", "usr/lib"),
+        ("/sbin", "usr/sbin"),
+        ("/usr/bin/X11", "."),
+    ]
+    policy = tomllib.loads(POLICY.read_text())
+    assert policy["system_dir_links"] == {row["path"]: row["realpath"] for row in harvested}
