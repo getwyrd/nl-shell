@@ -60,7 +60,7 @@ use `ubuntu-26.04`), in [`specs/policy-gate/v1.md`](../specs/policy-gate/v1.md) 
 | read-only | `ls`, `du`, `systemctl status` — only what the allowlist names | runs directly |
 | mutating | `mkdir`, `apt install`, `git status` (repository config can run commands) | shown, then confirmed |
 | session-altering | `alias`, `source`, `export PATH=…`, function definitions | confirmed, with a warning that later commands are classed differently |
-| destructive | `rm -r`, `dd`, `mkfs`, `chmod -R` | explicit confirm |
+| destructive | `rm -r`, `dd`, `mkfs`, `chmod -R`, `kill -9 -1` | explicit confirm |
 | privileged | `sudo`, `pkexec`, `su`, `doas` | always confirm |
 
 Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix assignment,
