@@ -71,10 +71,10 @@ def assert_candidate(command, target=FIXTURE, **kwargs):
     assert not {NA, TERMINAL, HERE} & set(result.reasons), (command, result)
 
 
-def assert_denied(command, *reasons, target=FIXTURE):
+def assert_denied(command, *reasons, target=FIXTURE, cls="mutating"):
     """No command of the line is a candidate, for these reasons among others."""
     found, _, result = candidates(command, target)
-    assert (found, result.cls, result.rejected) == ([], "mutating", False), (command, result)
+    assert (found, result.cls, result.rejected) == ([], cls, False), (command, result)
     for reason in reasons:
         assert reason in result.reasons, (reason, result)
     return result
@@ -169,7 +169,7 @@ def test_an_argument_the_parser_hides_is_no_match():
 
 def test_a_name_the_input_may_redefine_is_no_match():
     changed = "ls: the input may change which program this name finds"
-    assert_denied("read PATH; ls -a", NA, changed)
+    assert_denied("read PATH; ls -a", NA, changed, cls="session-altering")
 
 
 def test_a_command_without_an_entry_only_says_so():

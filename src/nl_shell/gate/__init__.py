@@ -285,6 +285,7 @@ def _assess(
 
     raised_redirects = _redirects(tally, layer)
     _assignments(tally, layer)
+    _builtin_writes(tally, layer)
     for name in layer.functions:
         tally.raise_to("session-altering", f"function definition: {name}")
     # What the rules so far hold against the input as a whole counts for every command in it. A
@@ -456,6 +457,15 @@ def _assignments(tally: _Tally, layer: parse.ShellLayer) -> None:
             continue
         if name in _SESSION_NAMES or name.startswith(_SESSION_PREFIXES):
             tally.raise_to("session-altering", f"assignment to {name}")
+
+
+def _builtin_writes(tally: _Tally, layer: parse.ShellLayer) -> None:
+    """§3 and §5 for a variable that a builtin writes or exports by name (``read NAME``)."""
+    for name in parse.builtin_writes(layer):
+        if name in _SUDO_REJECTED:
+            tally.reject(f"write or export of {name} is rejected")
+        if name in _SESSION_NAMES or name.startswith(_SESSION_PREFIXES):
+            tally.raise_to("session-altering", f"write or export of {name}")
 
 
 def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[str]) -> None:

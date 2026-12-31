@@ -20,8 +20,10 @@ from itertools import count, cycle
 from typing import NamedTuple
 
 from bashwalker.core import (
+    DECLARATION_BUILTINS,
     HANDLERS,
     MAX_INPUT_BYTES,
+    NAMEREF_BUILTINS,
     Assignment,
     Invocation,
     Limits,
@@ -824,10 +826,11 @@ _CONVERSION = re.compile(
 )
 
 
-def _counted(operands: list[Word]) -> list[Word]:
+def _counted(operands: list[Word], *, in_place: bool = False) -> list[Word]:
     """The arguments ``printf`` writes a ``%n`` count to, given its format and arguments.
     Bash reuses the format until no argument is left. Every argument counts when an unread
-    format, argument or time format hides which one ``%n`` takes."""
+    format, argument or time format hides which one ``%n`` takes. ``in_place``: only those from
+    the first such word on, and one that is one argument for sure (``"$x"``) hides nothing."""
     if not operands:
         return []
     fmt, *arguments = operands
@@ -839,9 +842,14 @@ def _counted(operands: list[Word]) -> list[Word]:
         takes += [conversion] if conversion else []  # `%%` takes none
     if "n" not in takes:
         return []
-    if "(" in takes or not all(w.literal for w in arguments):
+    if not in_place and ("(" in takes or not all(w.literal for w in arguments)):
         return arguments
-    return [w for w, taker in zip(arguments, cycle(takes)) if taker == "n"]
+    found = []
+    for at, (word, taker) in enumerate(zip(arguments, cycle(takes))):
+        if taker == "(" or not _is_one_argument(word):
+            return found + arguments[at:]
+        found += [word] if taker == "n" else []
+    return found
 
 
 def _written_names(invocation: Invocation) -> list[str]:
@@ -915,6 +923,181 @@ def may_change_path(layer: ShellLayer) -> bool:
     texts += [a.name for a in layer.assignments]
     texts += [r.descriptor or "" for r in layer.redirects]
     return any(name in text for text in texts for name in _LOOKUP_NAMES)
+
+
+# --- Variables that a builtin writes by name (§3, §5) ----------------------------------
+#
+# These rules only raise or reject. The loader-variable floor above also ends the reading of a
+# script, so it keeps its own, shorter list: an array and `readonly` export nothing.
+
+_VALUE_LETTERS = {
+    **_NAME_WRITERS,
+    "mapfile": "dnOsuCc", "readarray": "dnOsuCc", "compgen": "oAGWPSXFCV",
+}
+_DESTINATION_LETTERS = {**_DESTINATION_OPTIONS, "compgen": "V"}
+# Options with which a declaration builtin only displays, acts on functions or takes the export
+# mark away. `+p` displays as `-p` does, but `declare +f NAME` declares the variable.
+_DISPLAYS = {"export": {"-f", "-n"}, "readonly": {"-f"}}
+_DISPLAYS |= dict.fromkeys(NAMEREF_BUILTINS, {"-f", "-F", "-p", "+p"})
+# A variable, or an element of one (`read 'a[0]'` writes `a`).
+_VARIABLE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])?", re.S)
+# A variable that an arithmetic expression assigns or steps: `x=1`, `x+=1`, `x++`, `--x`. A `]`
+# stands for its subscript (`_arithmetic_writes`). Bash gives a `++` to the variable before it, so
+# `x+++y` only reads `y`. The `ff` of `16#ff---y` is no variable, and bash steps `y` there. So the
+# first alternative takes a name only at the start or behind an operator or a blank.
+_ARITHMETIC_WRITE = re.compile(
+    r"(?<![^\s(,?:=!~<>|&^*/%+-])([A-Za-z_][A-Za-z0-9_]*)\]?\s*(?:\+\+|--)"
+    r"|(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?<![A-Za-z0-9_${])([A-Za-z_][A-Za-z0-9_]*)"
+    r"(?=\]?\s*(?:\+\+|--|(?:<<|>>|[-+*/%&^|])?=(?!=)))"
+)
+
+
+class _Argv(NamedTuple):
+    """What ``command_head`` reads of an ``Invocation``."""
+
+    words: list[Word]
+    time_reserved: bool = False
+
+
+def _declared(name: str, operands: list[Word]) -> tuple[set[str], list[Word]]:
+    """The options of a declaration builtin, one letter each with its sign, and the words after
+    them. Bash looks at every option, in any order."""
+    signs = ("-", "+") if name in NAMEREF_BUILTINS else ("-",)
+    options: set[str] = set()
+    for at, word in enumerate(operands):
+        if word.text == "--":
+            return options, operands[at + 1 :]
+        if not word.literal or len(word.text) < 2 or word.text[0] not in signs:
+            return options, operands[at:]
+        options |= {word.text[0] + letter for letter in word.text[1:]}
+    return options, []
+
+
+def _anywhere(name: str, operands: list[Word]) -> list[Word]:
+    """Every word that may name a variable when the place of the words is not known, also one
+    joined to an option (``-aNAME``)."""
+    found = list(operands)
+    if letters := _DESTINATION_LETTERS.get(name):
+        joined = (re.fullmatch(rf"-[A-Za-z]*?[{letters}](.+)", w.text, re.S) for w in operands)
+        found += [Word(m[1], True, m[1]) for m in joined if m]
+    return found
+
+
+def _written_words(name: str, operands: list[Word]) -> list[Word]:
+    """The operands and option values that name a variable the builtin ``name`` writes or exports.
+    Where an unread word hides which one that is, every word after it counts. An option value that
+    is one argument for sure (``"$x"``) hides nothing, and after `--` no word is an option."""
+    if name in DECLARATION_BUILTINS:
+        options, named = _declared(name, operands)
+        return [] if options & _DISPLAYS[name] else named
+    if name == "getopts":
+        ended = bool(operands) and operands[0].text == "--"
+        operands = operands[ended:]
+        # An unread option string can be `--` itself, and then the name comes one word later.
+        last = 2 if ended or all(w.literal for w in operands[:1]) else 3
+        sure = all(map(_is_one_argument, operands[:last]))
+        return operands[1:last] if sure else operands[1:]
+    if name not in _VALUE_LETTERS:
+        return []
+    operands, names, ended = list(operands), [], False
+    while operands and operands[0].literal and re.match(r"-.", operands[0].text, re.S):
+        option = operands.pop(0).text
+        if ended := option == "--":
+            break
+        for end, letter in enumerate(option[1:], start=2):
+            if letter not in _VALUE_LETTERS[name]:
+                continue
+            value = Word(option[end:], True, option[end:])
+            if not value.text and operands:
+                if not _is_one_argument(operands[0]):
+                    # `read -p $p -p NAME x`: an empty $p makes NAME a destination.
+                    return names + _anywhere(name, operands)
+                value = operands.pop(0)
+            if letter in _DESTINATION_LETTERS.get(name, ""):
+                names = [value]  # bash writes only the last one given
+            break
+    if not ended and operands and not operands[0].literal:
+        return names + _anywhere(name, operands)  # `wait $o NAME`: $o may be `-p`
+    if name == "printf":
+        return names + _counted(operands, in_place=True)
+    if name in ("mapfile", "readarray"):
+        # The first argument is the array, and an unread word may be none.
+        first = next((n for n, w in enumerate(operands, 1) if _is_one_argument(w)), None)
+        return operands[:first]
+    if names or name in ("wait", "compgen"):
+        return names  # `read -a ARRAY` ignores further names; `wait` takes job ids
+    return operands
+
+
+def _references(name: str, operands: list[Word]) -> list[tuple[str, str]]:
+    """The namerefs this command makes, each with the target it gives (``declare -n r=NAME``)."""
+    if name not in NAMEREF_BUILTINS:
+        return []
+    options, named = _declared(name, operands)
+    if "-n" not in options or options & _DISPLAYS[name]:
+        return []
+    pairs = (w.text.partition("=") for w in named)
+    return [(reference.removesuffix("+"), target) for reference, _, target in pairs]
+
+
+def _operands(command: Invocation | _Argv) -> tuple[str, list[Word]]:
+    """The command name, behind ``command`` and ``builtin``, and the words after it. The name is
+    ``""`` when it cannot be read."""
+    head = command_head(command)
+    if head is None or not head.literal:
+        return "", []
+    words = list(command.words)
+    return head.text, words[words.index(head) + 1 :]
+
+
+def _arithmetic_writes(expression: str) -> list[str]:
+    """The variables that an arithmetic expression assigns or steps (``x=1``, ``x[y[0]]+=1``,
+    ``--x``). A subscript is an expression of its own. The variable of one without an end counts,
+    because a quoted or unread bracket can hide the write."""
+    levels, outer, level = [], [], ""
+    for part in re.split(r"([][])", expression):
+        if part == "[":
+            outer.append(level)
+            level = ""
+        elif part == "]" and outer:
+            levels.append(level)
+            level = outer.pop() + "]"
+        else:
+            level += part
+    levels += [level, *(unclosed + "++" for unclosed in outer)]
+    return [m[m.lastindex] for text in levels for m in _ARITHMETIC_WRITE.finditer(text)]
+
+
+def _names_written(command: Invocation | _Argv) -> list[str]:
+    """The variables this one command writes or exports by a word, or makes a nameref to. A name
+    counts as far as its text shows, whatever quotes it has (``$'NAME'``)."""
+    name, operands = _operands(command)
+    if name == "let":
+        return [written for w in operands for written in _arithmetic_writes(w.text)]
+    texts = [w.text for w in _written_words(name, operands)]
+    texts += [target for _, target in _references(name, operands)]
+    return [m[1] for m in map(_VARIABLE.fullmatch, texts) if m]
+
+
+def forwarded_writes(argv: list[Word]) -> list[str]:
+    """``builtin_writes`` for a command that the walker saw only as the arguments of a shell."""
+    return _names_written(_Argv(argv))
+
+
+def builtin_writes(layer: ShellLayer) -> list[str]:
+    """The variables that a builtin writes or exports through an operand or an option value, which
+    the walker publishes only as words, and the target of a nameref. Not tracked: scope, order and
+    whether bash accepts the other options."""
+    names, references = [], set()
+    for invocation in layer.invocations:
+        names += _names_written(invocation)
+        references |= {reference for reference, _ in _references(*_operands(invocation))}
+    for assignment in layer.assignments:  # `declare -n r; r=NAME`
+        if assignment.name in references and assignment.value is not None:
+            target = _VARIABLE.fullmatch(assignment.value.text)
+            names += [target[1]] if target else []
+    return names
 
 
 def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:

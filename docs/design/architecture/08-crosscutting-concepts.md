@@ -68,8 +68,10 @@ a redirection or a non-literal command word makes it at least mutating. Before a
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
 make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
-here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
-class, never lower it. Unparseable means at least mutating, and a proposal is then rejected.
+here-document or here-string into sudo, redirections to fd 3, and any write or export of
+`SUDO_PROMPT` or `SUDO_ASKPASS` that the gate can read, also by a builtin that takes the name, such
+as `read SUDO_PROMPT`). The model's label can raise a class, never lower it. Unparseable means at
+least mutating, and a proposal is then rejected.
 
 Four kinds of unparseable input are rejected when typed as well: a backtick substitution nested in
 another one, a backtick in the body of an unquoted here-document, an expansion in text the parser

@@ -682,3 +682,27 @@ command = "chrt 1 /usr/bin/X11/sudo -S true"
 origin = "typed"
 rejected = true
 reason = "forbidden stdin option"
+
+[[vector]]
+command = "export SUDO_PROMPT"
+origin = "proposal"
+rejected = true
+reason = "write or export of SUDO_PROMPT is rejected"
+
+[[vector]]
+command = "export SUDO_PROMPT"
+origin = "typed"
+rejected = true
+reason = "write or export of SUDO_PROMPT is rejected"
+
+[[vector]]
+command = "read SUDO_PROMPT <<<x"
+origin = "proposal"
+rejected = true
+reason = "write or export of SUDO_PROMPT is rejected"
+
+[[vector]]
+command = "read SUDO_PROMPT <<<x"
+origin = "typed"
+rejected = true
+reason = "write or export of SUDO_PROMPT is rejected"

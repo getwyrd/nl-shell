@@ -601,7 +601,7 @@ def test_a_code_variable_rejects_a_proposal_only_where_the_line_may_write_it():
     named = classify("echo PS4", "proposal")
     assert (named.cls, named.rejected, named.reasons) == ("mutating", False, (NA,))
     written = classify("read PS4", "proposal")
-    assert (written.cls, written.rejected) == ("mutating", True), written
+    assert (written.cls, written.rejected) == ("session-altering", True), written
     assert has_reason(written, "unparseable proposal: a variable bash runs as code"), written
 
 
