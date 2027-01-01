@@ -66,7 +66,11 @@ world = json.loads(WORLD.read_text())
 domains, pools = world["domains"], world["pools"]
 
 def save():
-    WORLD.write_text(json.dumps(world))
+    # The script kills a `virsh vol-download` that sends too much. Replace the file in one
+    # step, so that a stand-in killed here never leaves half a world behind.
+    temporary = WORLD.with_name("world.json.%d" % os.getpid())
+    temporary.write_text(json.dumps(world))
+    os.replace(temporary, WORLD)
 
 def fail(message, status=1):
     sys.stderr.write("error: " + message + "\n")
