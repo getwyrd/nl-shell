@@ -84,7 +84,7 @@ VIRSH_TIMEOUT = 120              # one ordinary virsh call
 TRANSFER_TIMEOUT = 1800          # reading the media volume, or one upload
 CONNECT_TIMEOUT = 10             # ssh's own connection timeout
 MEDIA_CAP = 16 * 1024**3         # most bytes read from a media volume without a pinned size
-GUEST_OUTPUT_CAP = 64 * 1024**2  # most bytes accepted from the known-state program
+GUEST_OUTPUT_CAP = 64 * 1024**2  # most bytes read from the known-state program, both streams
 DIFF_LINES = 20                  # most differing entries printed per part
 MIN_INSTALLED_BYTES = 512 * 1024**2
 
@@ -190,6 +190,10 @@ class Failed(Exception):
 
 class TimedOut(Failed):
     """A bounded wait ran out."""
+
+
+class TooLarge(Failed):
+    """A program sent more bytes than it may."""
 
 
 class Refused(Exception):
@@ -359,6 +363,75 @@ def autoinstall_user_data(public_key: str) -> str:
 # -- the host side: libvirt and ssh --------------------------------------------------------
 
 
+def read_capped(argv: list[str], *, what: str, timeout: float, cap: int,
+                stdin_text: str | None = None, sink=None, stderr: bool = True,
+                ) -> tuple[int, bytes, bytes]:
+    """Run one program and read what it prints as it comes: at most `cap` bytes, stdout
+    and stderr counted together, within `timeout` seconds for the whole run. `sink` is
+    called with each piece of stdout in place of keeping it. With `stderr` false the
+    program writes to our stderr, and that is not counted.
+
+    Returns the exit status, stdout and stderr. One byte over the cap raises TooLarge and
+    the deadline raises TimedOut, whatever the program's exit status would have been. On
+    every way out the program has been killed if it still ran, it has been waited for and
+    its pipes are closed. The one loop below does all the reading and writing; there is no
+    reader thread."""
+    end = time.monotonic() + timeout
+    late = f"timed out after {timeout:.0f} s waiting for: {what}"
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE if stderr else None,
+            env={**os.environ, "LC_ALL": "C"})
+    except FileNotFoundError:
+        raise Failed(f"{argv[0]} is not on PATH") from None
+    try:
+        unsent = None if stdin_text is None else memoryview(stdin_text.encode())
+        out, err = bytearray(), bytearray()
+        kept = {proc.stdout.fileno(): out}
+        if stderr:
+            kept[proc.stderr.fileno()] = err
+        reading, total = set(kept), 0
+        while reading or unsent is not None:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimedOut(late)
+            readable, writable, _ = select.select(
+                list(reading), [] if unsent is None else [proc.stdin], [], remaining)
+            if writable:  # a pipe that select calls writable takes PIPE_BUF bytes at once
+                try:
+                    unsent = unsent[os.write(proc.stdin.fileno(), unsent[:select.PIPE_BUF]):]
+                except BrokenPipeError:  # the program does not read its stdin (any more)
+                    unsent = unsent[:0]
+                if not unsent:
+                    proc.stdin.close()
+                    unsent = None
+            for descriptor in readable:
+                chunk = os.read(descriptor, min(1 << 20, cap - total + 1))
+                if not chunk:
+                    reading.discard(descriptor)
+                    continue
+                total += len(chunk)
+                if total > cap:
+                    raise TooLarge(f"more than the {cap} bytes allowed came from: {what}")
+                if sink is not None and kept[descriptor] is out:
+                    sink(chunk)
+                else:
+                    kept[descriptor].extend(chunk)
+        try:
+            status = proc.wait(timeout=max(0.0, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise TimedOut(late) from None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    return status, bytes(out), bytes(err)
+
+
 class Host:
     """Runs the external programs. Each call names what is waited for and has a time
     limit. With `dry`, it prints the commands to stdout and runs nothing."""
@@ -411,21 +484,29 @@ class Host:
 
     def run(self, argv: list[str], *, what: str, timeout: float, stdin_text: str | None = None,
             check: bool = True, stream: bool = False, show: bool = True,
-            ) -> subprocess.CompletedProcess:
+            cap: int | None = None) -> subprocess.CompletedProcess:
         """Run one program. `stream` sends its output to our stderr as it comes (long
-        installs); otherwise the output is captured and returned."""
+        installs); otherwise the output is captured and returned. `cap` is for captured
+        output that the guest decides the size of: no more than that many bytes of it are
+        read, on any exit status (`read_capped`)."""
         if show:
             self.show(argv, stdin_text)
         if self.dry:
             return subprocess.CompletedProcess(argv, 0, "", "")
         try:
-            proc = subprocess.run(
-                argv, input=stdin_text, text=True, errors="replace", timeout=timeout,
-                stdin=None if stdin_text is not None else subprocess.DEVNULL,
-                stdout=sys.stderr if stream else subprocess.PIPE,
-                stderr=None if stream else subprocess.PIPE,
-                env={**os.environ, "LC_ALL": "C"},
-            )
+            if cap is not None and not stream:
+                status, out, err = read_capped(argv, what=what, timeout=timeout, cap=cap,
+                                               stdin_text=stdin_text)
+                proc = subprocess.CompletedProcess(argv, status, out.decode(errors="replace"),
+                                                   err.decode(errors="replace"))
+            else:
+                proc = subprocess.run(
+                    argv, input=stdin_text, text=True, errors="replace", timeout=timeout,
+                    stdin=None if stdin_text is not None else subprocess.DEVNULL,
+                    stdout=sys.stderr if stream else subprocess.PIPE,
+                    stderr=None if stream else subprocess.PIPE,
+                    env={**os.environ, "LC_ALL": "C"},
+                )
         except FileNotFoundError:
             raise Failed(f"{argv[0]} is not on PATH") from None
         except subprocess.TimeoutExpired:
@@ -560,21 +641,24 @@ class Host:
 
     def guest(self, state: Path, name: str, address: str, remote: str, *, what: str,
               stdin_text: str | None = None, stream: bool = True, check: bool = True,
-              ) -> subprocess.CompletedProcess:
+              cap: int | None = None) -> subprocess.CompletedProcess:
         """Run one shell command line in the guest as the management login."""
         return self.run([*self.ssh_argv(state, name, address), remote], what=what,
                         timeout=self.ssh_timeout, stdin_text=stdin_text, stream=stream,
-                        check=check)
+                        check=check, cap=cap)
 
     def known_state(self, state: Path, name: str, address: str) -> dict:
-        """Run KNOWN_STATE_PROGRAM in the guest and check the shape of what it prints."""
-        proc = self.guest(state, name, address, "sudo -n python3 -I - known-state",
-                          stdin_text=KNOWN_STATE_PROGRAM, stream=False,
-                          what=f"computing the package and /etc hashes in guest {name}")
+        """Run KNOWN_STATE_PROGRAM in the guest and check the shape of what it prints. The
+        guest's answer is cut off at GUEST_OUTPUT_CAP while it is read, not afterwards."""
+        try:
+            proc = self.guest(state, name, address, "sudo -n python3 -I - known-state",
+                              stdin_text=KNOWN_STATE_PROGRAM, stream=False, cap=GUEST_OUTPUT_CAP,
+                              what=f"computing the package and /etc hashes in guest {name}")
+        except TooLarge:
+            raise Failed("the guest's known-state answer is too large: more than "
+                         f"{GUEST_OUTPUT_CAP} bytes on stdout and stderr together") from None
         if self.dry:
             return {}
-        if len(proc.stdout) > GUEST_OUTPUT_CAP:
-            raise Failed("the guest's known-state answer is too large")
         try:
             answer = json.loads(proc.stdout)
             for part in ("packages", "etc"):
@@ -640,41 +724,20 @@ def fetch_media(host: Host, pool: str, volume: str, spec: PackageSet, destinatio
                  f"build stops here unless their SHA-256 is {spec.media_sha256}")
         return spec.media_sha256
     limit = spec.media_size or MEDIA_CAP
-    digest, size = hashlib.sha256(), 0
-    end = time.monotonic() + TRANSFER_TIMEOUT
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                env={**os.environ, "LC_ALL": "C"})
-    except FileNotFoundError:
-        raise Failed("virsh is not on PATH") from None
-    try:
-        descriptor = proc.stdout.fileno()
-        with open(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-            while True:
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    raise Failed(f"timed out after {TRANSFER_TIMEOUT} s waiting for: "
-                                 f"libvirt to send media volume {pool}/{volume}")
-                if not select.select([descriptor], [], [], remaining)[0]:
-                    continue
-                chunk = os.read(descriptor, 1 << 20)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > limit:
-                    raise Failed(f"media volume {pool}/{volume} is larger than the "
-                                 f"{limit} bytes allowed; nothing was created")
-                digest.update(chunk)
-                out.write(chunk)
-        try:
-            status = proc.wait(timeout=VIRSH_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise Failed("timed out waiting for: virsh vol-download to exit") from None
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
+    digest = hashlib.sha256()
+    with open(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        def keep(chunk: bytes) -> None:
+            digest.update(chunk)
+            out.write(chunk)
+
+        try:  # virsh's own messages go to our stderr and do not count as media
+            status, _, _ = read_capped(argv, timeout=TRANSFER_TIMEOUT, cap=limit, sink=keep,
+                                       stderr=False,
+                                       what=f"libvirt to send media volume {pool}/{volume}")
+        except TooLarge:
+            raise Failed(f"media volume {pool}/{volume} is larger than the "
+                         f"{limit} bytes allowed; nothing was created") from None
+        size = out.tell()
     if status != 0:
         raise Failed(f"libvirt could not read media volume {pool}/{volume} (exit {status}); "
                      "nothing was created")

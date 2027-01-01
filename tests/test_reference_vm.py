@@ -23,6 +23,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -196,6 +197,13 @@ elif tool == "ssh":
         if answer["contains"] in remote:
             time.sleep(answer.get("sleep", 0))
             sys.stdout.write(answer.get("stdout", "") + (stdin if answer.get("echo_stdin") else ""))
+            for name, mib in answer.get("flood_mib", {}).items():
+                stream = getattr(sys, name)
+                for _ in range(mib):
+                    stream.write("x" * 2**20)
+                stream.flush()
+            if "flood_mib" in answer:  # only a stand-in that nobody stopped gets here
+                (HERE / "flood-sent").write_text("")
             sys.exit(answer.get("status", 0))
     if remote.endswith(" known-state"):
         sys.stdout.write(json.dumps(world["known_state"]))
@@ -609,6 +617,24 @@ def test_verify_that_cannot_check_is_not_a_mismatch_and_not_a_match(host, answer
     assert "MATCH" not in result.stdout
 
 
+# More than the cap on one stream, or only on the two together, with either exit status.
+@pytest.mark.parametrize("stdout_share, stderr_share, status", [(1, 0, 0), (1, 0, 1), (0, 1, 1),
+                                                                (0.5, 0.5, 0)])
+def test_verify_stops_reading_a_known_state_answer_at_the_cap(host, stdout_share, stderr_share,
+                                                              status):
+    built(host)
+    over = load_script().GUEST_OUTPUT_CAP // 2**20 + 8
+    flood = {"stdout": int(over * stdout_share), "stderr": int(over * stderr_share)}
+    host.world["ssh_answers"] = [{"contains": "known-state", "flood_mib": flood, "status": status}]
+    host.save()
+    result = host.run("verify", "ref-a", "--connect", URI)
+    assert result.returncode == FAILED
+    assert "known-state answer is too large" in result.stderr
+    assert "MATCH" not in result.stdout
+    # The stand-in notes when it has sent everything; the script must stop it before that.
+    assert not (host.root / "flood-sent").exists()
+
+
 def test_verify_without_a_record_cannot_check(host):
     built(host)
     result = host.run("verify", "ref-a", "--connect", URI, "--snapshot", "other")
@@ -906,8 +932,8 @@ def test_a_package_name_cannot_carry_an_option_or_a_shell_word(host, package):
     assert host.calls() == []
 
 
-def known_state_program() -> str:
-    """The program `build` and `verify` run in the guest, read out of the script."""
+def load_script():
+    """The script as a module, loaded inside the test that asks for it."""
     import importlib.util
 
     assert SCRIPT.is_file(), f"{SCRIPT} is missing"
@@ -918,7 +944,12 @@ def known_state_program() -> str:
         spec.loader.exec_module(module)
     finally:
         del sys.modules[spec.name]
-    return module.KNOWN_STATE_PROGRAM
+    return module
+
+
+def known_state_program() -> str:
+    """The program `build` and `verify` run in the guest, read out of the script."""
+    return load_script().KNOWN_STATE_PROGRAM
 
 
 def run_in_pretended_guest(program: str, tree: Path, path: Path) -> subprocess.CompletedProcess:
@@ -1004,3 +1035,62 @@ def test_the_known_state_program_fails_when_the_package_list_cannot_be_read(host
     result = run_in_pretended_guest(program, tmp_path, guest_bin)
     assert result.returncode != 0
     assert result.stdout == ""
+
+
+# Writes its process id to a file, then the asked number of bytes to stdout and to stderr,
+# and then stays: it ends only when somebody kills it.
+SENDS_AND_STAYS = r"""
+import os, sys, time
+with open(sys.argv[1], "w") as note:
+    note.write(str(os.getpid()))
+for stream, count in ((sys.stdout, int(sys.argv[2])), (sys.stderr, int(sys.argv[3]))):
+    stream.write("x" * count)
+    stream.flush()
+time.sleep(60)
+"""
+
+
+def gone(pid: int) -> bool:
+    """True when no process has this id: it is not running and it is not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("stdout_bytes, stderr_bytes", [(400_000, 0), (0, 400_000),
+                                                        (200_000, 200_000)])
+def test_the_capped_reader_kills_and_reaps_a_program_that_sends_too_much(
+        tmp_path, stdout_bytes, stderr_bytes):
+    script = load_script()
+    note = tmp_path / "pid"
+    threads = threading.active_count()
+    argv = [sys.executable, "-c", SENDS_AND_STAYS, str(note), str(stdout_bytes), str(stderr_bytes)]
+    with pytest.raises(script.TooLarge, match="a program that stays"):
+        script.read_capped(argv, what="a program that stays", timeout=30, cap=300_000)
+    assert gone(int(note.read_text()))
+    assert threading.active_count() == threads
+
+
+def test_the_capped_reader_returns_status_and_both_streams_up_to_the_cap():
+    script = load_script()
+    echo = ("import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n"
+            "sys.stderr.write('warned')\nsys.exit(3)\n")
+    sent = "one line of it\n" * 20_000  # more than a pipe holds: reading and writing take turns
+    argv = [sys.executable, "-c", echo]
+    answer = script.read_capped(argv, what="an echo", timeout=30, cap=len(sent) + len("warned"),
+                                stdin_text=sent)
+    assert answer == (3, sent.encode(), b"warned")
+    with pytest.raises(script.TooLarge):  # one byte less is too little, also on a nonzero exit
+        script.read_capped(argv, what="an echo", timeout=30, cap=len(sent) + len("warned") - 1,
+                           stdin_text=sent)
+
+
+def test_the_capped_reader_reaps_a_program_that_closes_its_output_and_stays():
+    script = load_script()
+    seen = []
+    with pytest.raises(script.TimedOut, match="waiting for: a program that went quiet"):
+        script.read_capped(["/bin/sh", "-c", "echo $$; exec sleep 60 >&- 2>&-"], sink=seen.append,
+                           what="a program that went quiet", timeout=0.3, cap=1000)
+    assert gone(int(b"".join(seen)))
