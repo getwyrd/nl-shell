@@ -126,9 +126,11 @@ class Snapshot:
     # O: bash's release, its options and whether each of STATE_VARIABLES is set, then
     # their `declare -p` text. N: `declare -px` without PWD and OLDPWD, then the exported
     # functions. Either is FIELD_TOO_LONG when bash's text was over FIELD_LIMIT. Both are
-    # raw text; ``state`` holds what they prove.
+    # raw text; ``state`` holds what they prove. ``environment`` holds the value of every
+    # exported variable, credentials included, so it stays out of the snapshot's ``repr``:
+    # a snapshot that ends up in a message or a traceback must not carry them.
     options: str = ""
-    environment: str = ""
+    environment: str = dataclasses.field(default="", repr=False)
     mappings: frozenset[str] | None = None  # the outside reading, None when not taken
     state: ShellState = ShellState()
 

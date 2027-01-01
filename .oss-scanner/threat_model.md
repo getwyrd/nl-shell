@@ -52,7 +52,10 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   128 KiB bound, text in another form, a removed directory) is reported as unknown, never as
   unchanged. The prompt hook empties bash's table of remembered command paths as its last
   step, so `hash -p <file> ls` does not outlast the line that ran it. The session only
-  reports all this; the gate does not read it yet (#192).
+  reports all this; the gate does not read it yet (#192). The environment field holds the
+  value of every exported variable, credentials included. It stays in the nl-shell
+  process, which already holds the environment it started bash with: nothing sends it to
+  a model, prints it or logs it, and it is left out of the snapshot's printed form.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in

@@ -671,3 +671,25 @@ def test_bashrc_allexport_exports_the_hooks_counter_and_reads_as_changed(start_s
     assert "__nls_seq" in session.baseline.environment
     assert not _shown(_run(session, "true").snapshot).environment_is_baseline
     assert not session.degraded, session.degraded_reason
+
+
+def test_the_exported_environment_is_not_in_the_snapshots_printed_form():
+    # N holds every exported value, so a credential exported in the session too. A
+    # snapshot that reaches a message or a traceback must not carry it.
+    import dataclasses
+
+    from nl_shell import pty_protocol
+
+    fields = {field.name: field for field in dataclasses.fields(pty_protocol.Snapshot)}
+    assert fields["environment"].repr is False
+    values = {
+        name: field.default for name, field in fields.items()
+        if field.default is not dataclasses.MISSING
+    }
+    for name, field in fields.items():
+        if name not in values:
+            values[name] = 0 if field.type in (int, "int") else ("" if field.type in (str, "str") else ())
+    values["environment"] = 'declare -x API_KEY="invented-exported-key"'
+    shown = repr(pty_protocol.Snapshot(**values))
+    assert "invented-exported-key" not in shown and "API_KEY" not in shown
+    assert "seq=" in shown
