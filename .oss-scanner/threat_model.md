@@ -734,6 +734,22 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     outside and are not. bash itself can load a library later (a name lookup such as
     `echo ~nosuchuser` loads glibc's NSS modules), after which the mappings read as
     changed for the rest of the session: a false alarm, not a miss.
+  - **Session state the gate does not check yet.** The gate's facts about a line hold for a
+    new shell (bashwalker's precondition, ADR-0029). Spec `policy-gate/v1` §7.8 lists every
+    item of that precondition and what covers it in the session (ADR-0031). For 17 of the 60
+    rows the gate has no check: the bash release, the options `keyword`,
+    `interactive_comments` and `posix`, the compatibility level, the command hash table,
+    `EXECIGNORE`, `auto_resume`, a builtin loaded with `enable -f`, the exported environment
+    outside `V` (`LD_AUDIT`), the working directory, and the translation of `$"…"`. Since
+    #366 the session reports all of these but the last (spec `pty-protocol/v1` §3: the
+    fields `O` and `N`, bash's mappings and working directory read from outside, and a hash
+    table emptied at every prompt), but nothing reads what it reports until the live-session
+    step (#192). Until then a later line can do something other than what the gate reads
+    after a confirmed line changed one of them: after `set -k`, the word `PATH=/tmp/x`
+    behind a command is that command's environment and not an argument, and the session
+    stays healthy. Each such row makes a line at least `mutating`, reason "session state not
+    proven", so the live-session step (#192) MUST NOT return `read-only` until the rows are
+    covered. The gap is latent today: that step raises every line (`gate/live.py`).
   - **`~/.bashrc` or `~/.inputrc` edited by a command** takes effect at the next session
     restart, which takes a new baseline from it (#134).
   - **`ptrace_scope = 0`** lets any process of the user attach to bash and change it
