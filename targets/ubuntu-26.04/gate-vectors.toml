@@ -766,3 +766,37 @@ origin = "proposal"
 rejected = false
 class = "session-altering"
 reason = "session builtin"
+
+# Stored code in the script of a child shell (#363). The rest of that script keeps the floor.
+[[vector]]
+command = "bash -c 'trap \"sudo -i\" EXIT'"
+origin = "typed"
+rejected = false
+class = "privileged"
+reason = "requests elevation"
+
+[[vector]]
+command = "bash -c 'trap \"sudo -i\" EXIT'"
+origin = "proposal"
+rejected = true
+reason = "opens a shell"
+
+[[vector]]
+command = "bash <<<'trap \"sudo -i\" EXIT'"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin feed"
+
+[[vector]]
+command = "bash -c 'trap \"rm -rf ~\" EXIT'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "recursive removal"
+
+[[vector]]
+command = "bash -c 'trap \"echo bye\" EXIT; ls'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "runs code the gate cannot read"
