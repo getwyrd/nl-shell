@@ -933,6 +933,12 @@ class Session:
     def snapshot(self) -> Snapshot | None:
         return self._tracker.snapshot
 
+    @property
+    def spawn_env(self) -> dict[str, str]:
+        """A copy of the environment bash is started with, launch-time ``TERM`` included
+        (ADR-0030 §1). Bash's own later changes are not in it."""
+        return dict(self._env)
+
     # ----- background output (§6.6) --
 
     @property

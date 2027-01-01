@@ -19,11 +19,36 @@ What the command model knows about the session. Built fresh for every request:
 - the tail of its stdout/stderr, truncated per output (a token cap per command, from
   Butterfish) — long output goes to the quarantined reader instead;
 - `ls` of the cwd;
-- a filtered environment (rules **[OPEN]**, issue in M0);
+- a filtered environment (ADR-0030 §1);
 - retrieved examples from the user's own `~/.bash_history` (ADR-0010).
 
 The training input format is the same as this prompt (ADR-0009), so the student learns to use
 exactly what the REPL gives it. `:context` shows the exact model input.
+
+Built so far (#11, `nl_shell.state_block`). The REPL builds these items for each request of
+the proposal path, in this order, and sends them as one JSON array of `{"label", "text"}`
+objects in the prompt's `{state}` slot:
+
+| Item | Source | What keeps it out |
+|---|---|---|
+| `Working directory: …` | `/proc/<pid>/cwd` of the session's bash, not `pwd` or `$PWD` | not clean as kind `other`, for example a cwd inside a sensitive location |
+| `Last command: …` | the text the session ran | not clean as kind `command`, for example a typed `export API_KEY=…` |
+| `Last command exit status: N` | the control channel's done record | — |
+| `Last command output:` and the text | the command's capture, scrubbed by the secret filter when the command ends, then cut to the last 4096 bytes at a line boundary | the gate's `secret` label; a filter failure; not clean as kind `derived` |
+| `Environment: LANG=…`, `Environment: TERM=…` | the environment the session's bash was started with | not in the host's locale or terminfo inventory; not clean |
+
+Every text passes the secret filter's check (`nl_shell.secret_filter`, ADR-0030) before it
+becomes an item, and only a clean one passes. The filter needs the cwd, the home the session
+started with and the target's `sensitive.toml`; without one of them no text passes. A cwd,
+command or output that is held back leaves a fixed placeholder, so the model knows that
+something is missing. So does output the cap cut, and background output that is waiting
+(spec `pty-protocol/v1` §6.6), which the state block never reads. An environment entry
+that is dropped leaves nothing. The captured bytes are not kept after the scrub; the
+filter's seed set is kept in memory for the session.
+
+Not built: the `ls` of the cwd (no rule says what to do in a sensitive cwd), retrieved
+history (#79), and routing long output to the reader. The shipped CLI starts no session, so
+its state block is empty. The `@@` loop still sends only the exit status of its last step.
 
 ## 8.2 Taint
 
@@ -31,9 +56,9 @@ Every item in the state block carries a taint label by provenance (ADR-0016):
 
 | Label | Examples |
 |---|---|
-| trusted | what the user typed, their confirms and edits, exit codes from the control channel, a cwd made of plain path characters |
+| trusted | what the user typed, their confirms and edits, exit codes from the control channel, a cwd in which every path component matches `[A-Za-z0-9._@+-]+`, `LANG` and `TERM` when the host's inventory holds the value, nl-shell's own placeholders |
 | local-reference | Package-owned man pages and `--help` (harvested in the active target's reference VM; `dpkg` ownership on `ubuntu-26.04`), the tldr snapshot, retrieved *untainted* history |
-| untrusted | stdout, stderr, file contents, file names, env (beyond a fixed list), reader output, anything from the network |
+| untrusted | stdout, stderr, file contents, file names, any other cwd, env (beyond a fixed list), reader output, anything from the network, a command the model proposed (also after the user edited it) |
 
 What the label changes depends on the command's class:
 
@@ -48,6 +73,12 @@ retrieval skips tainted turns.
 
 Taint is about **who could have written the text**, not whether it looks harmful. A clean
 `ls` listing is still untrusted, because a file name is attacker-chosen.
+
+A fourth label, `secret` (ADR-0025), marks output that stays on screen: the state block
+takes it from the gate's verdict for the command that ran, does not read such output and
+puts a placeholder in its place. Scrubbing does not change a label: masked output is still
+untrusted. The label is a field of each item, and JSON escaping keeps an item's text
+inside its own string, so a directory name or an output line cannot pass for another item.
 
 ## 8.3 The policy gate and risk classes
 

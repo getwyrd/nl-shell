@@ -1,8 +1,9 @@
 """The secret filter of ADR-0030 §2 and §3: mask credentials in captured output, and say
 whether a text still holds one.
 
-Nothing calls this module yet. The state block (#11) will scrub captured output with it,
-and the session log (#18) will check every text of a record with it before writing.
+The state block (``nl_shell.state_block``, #11) scrubs captured output with it and checks
+every text it sends to the model. The session log (#18) will check every text of a record
+with it before writing.
 
 Three operations, all pure functions over the values they are given:
 

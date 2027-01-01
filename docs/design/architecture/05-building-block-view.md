@@ -86,8 +86,9 @@ Targets are not packaged yet (#48, #50).
   Built for assessment only: a caller that passes the selected target gets its
   `allowlist.toml` compared, and a match still needs confirmation (#198). With the
   session's cwd and home it also gets the target's `sensitive.toml` and the operand
-  file types checked: a sensitive read is raised and labelled `secret`, and nothing
-  acts on the label yet (#190). The REPL passes none of these yet. Loading
+  file types checked: a sensitive read is raised and labelled `secret` (#190). The state
+  block keeps output with that label out of the model request (#11); nothing else acts on
+  it yet. The REPL passes none of these to the gate yet. Loading
   `gate-vectors.toml` is built for conformance tests.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
@@ -121,5 +122,6 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
-| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is logged | built library; nothing calls it yet (state block #11, session log #18) |
+| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is sent or logged | built; called by the state block (#11), not yet by the session log (#18) |
+| `nl_shell.state_block` | State capture: the items of one model request with their taint labels (ADR-0016), the environment admission of ADR-0030 §1 and the per-output cap; reads the session's cwd and the host's locale and terminfo names | built for the proposal path (#11); the rest of state capture stays planned: the `ls` of the cwd, history, routing to the reader |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |
