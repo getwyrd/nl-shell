@@ -93,6 +93,13 @@ Targets are not packaged yet (#48, #50).
   block keeps output with that label out of the model request (#11); nothing else acts on
   it yet. The REPL passes none of these to the gate yet. Loading
   `gate-vectors.toml` is built for conformance tests.
+  Built: before the gate uses `commands.toml`, `allowlist.toml` or `sensitive.toml`, it
+  checks that only root and its own user can change the file or any folder or link on the
+  way to it (`gate/ownership.py`, spec §6.5, #12). A file that fails counts as missing. The
+  one question that can reach the network, whether a group has other members, is asked in a
+  worker thread, never two at a time, and waited for at most 100 ms; without an answer the
+  file fails. A developer's checkout passes, but only a policy that is root's alone can make
+  a command `read-only`.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
 - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;

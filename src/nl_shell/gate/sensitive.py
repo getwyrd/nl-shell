@@ -29,7 +29,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from nl_shell import targets
-from nl_shell.gate import allowlist, parse, rules
+from nl_shell.gate import allowlist, ownership, parse, rules
 from nl_shell.gate.parse import Invocation, Word
 
 SENSITIVE_FILE = "sensitive.toml"
@@ -124,10 +124,13 @@ def _decode(contents: bytes) -> Locations:
     return Locations(tuple(paths), tuple(names), dumpers)
 
 
-def load(target: targets.Target | None) -> Locations | None:
+def load(
+    target: targets.Target | None, report: ownership.Report | None = None
+) -> Locations | None:
     """The sensitive locations of the selected target. None when its ``sensitive.toml`` is missing,
-    unreadable, malformed, too large or outside the target's folder."""
-    contents = allowlist.read_file(target, SENSITIVE_FILE)
+    unreadable, malformed, too large or outside the target's folder, and when another user could
+    change it (``allowlist.read_file``)."""
+    contents = allowlist.read_file(target, SENSITIVE_FILE, report)
     if contents is None:
         return None
     try:

@@ -3,6 +3,9 @@
 #192 replaces it with the real checks against the session snapshot. Until then every
 simple command still ``read-only`` after the command layer becomes ``mutating``, with
 ``NOT_IMPLEMENTED`` as the reason. #198 and #192 assert on that exact string.
+
+What this step leaves ``read-only`` is still raised when the policy files are not root's alone
+(spec §6.5): ``gate._classify`` checks that after the whole input is assessed.
 """
 
 from __future__ import annotations
