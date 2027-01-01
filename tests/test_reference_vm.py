@@ -651,7 +651,16 @@ def test_waits_for_the_guest_are_bounded_and_say_what_they_waited_for(host):
     assert result.returncode == FAILED
     assert "timed out after 1 s waiting for: guest ref-a to get an address" in result.stderr
 
+    # A login that answers only after the time is up is a timeout, not a late success.
     host.world["address"] = ADDRESS
+    host.world["ssh_answers"] = [{"contains": "true", "sleep": 2}]
+    host.save()
+    result = host.run("verify", "ref-a", "--connect", URI, "--boot-timeout", "1")
+    assert result.returncode == FAILED
+    assert "timed out after 1 s waiting for: guest ref-a to get an address" in result.stderr
+    assert [call["remote"] for call in host.calls("ssh")] == ["true"]
+    host.forget_calls()
+
     host.world["ssh_answers"] = [{"contains": "known-state", "sleep": 30}]
     host.save()
     result = host.run("verify", "ref-a", "--connect", URI, "--ssh-timeout", "1")
@@ -1094,3 +1103,77 @@ def test_the_capped_reader_reaps_a_program_that_closes_its_output_and_stays():
         script.read_capped(["/bin/sh", "-c", "echo $$; exec sleep 60 >&- 2>&-"], sink=seen.append,
                            what="a program that went quiet", timeout=0.3, cap=1000)
     assert gone(int(b"".join(seen)))
+
+
+class Clock:
+    """In place of the script's `time`: the test moves it, and a sleep takes no real time."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def polled(monkeypatch):
+    """The script, its clock, a Host, and a `done` that takes `seconds` and says `answer`."""
+    script = load_script()
+    clock = Clock()
+    monkeypatch.setattr(script, "time", clock)
+    calls = []
+
+    def done_after(seconds: float, answer):
+        def done(first: bool):
+            calls.append(first)
+            clock.now += seconds
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return done
+
+    return script, clock, script.Host(URI), calls, done_after
+
+
+def test_a_wait_does_not_take_an_answer_that_comes_after_its_deadline(monkeypatch):
+    script, clock, host, calls, done_after = polled(monkeypatch)
+    with pytest.raises(script.TimedOut, match="timed out after 1 s waiting for: a late yes"):
+        host.wait_until(done_after(2, True), timeout=1, what="a late yes")
+    assert calls == [True] and host.deadline is None
+    host.wait_until(done_after(0.5, True), timeout=1, what="a yes in time")
+
+    # After a pause that ends at the deadline, `done` is not called once more.
+    calls.clear()
+    with pytest.raises(script.TimedOut, match="timed out after 1 s waiting for: a no"):
+        host.wait_until(done_after(0.25, False), timeout=1, what="a no")
+    assert calls == [True]
+
+
+def test_a_wait_tells_its_own_timeout_from_the_time_limit_of_one_call(monkeypatch):
+    script, clock, host, calls, done_after = polled(monkeypatch)
+    own = script.TimedOut("timed out after 120 s waiting for: one call")
+    with pytest.raises(script.TimedOut, match="waiting for: one call"):
+        host.wait_until(done_after(120, own), timeout=600, what="the wait")
+    with pytest.raises(script.TimedOut, match="timed out after 60 s waiting for: the wait"):
+        host.wait_until(done_after(60, own), timeout=60, what="the wait")
+    assert host.deadline is None
+
+
+def test_a_wait_gives_the_programs_it_runs_only_the_time_it_has_left(monkeypatch):
+    script, clock, host, calls, done_after = polled(monkeypatch)
+    given = []
+
+    def virsh_takes_eight_seconds(argv, **options):
+        given.append(options["timeout"])
+        clock.now += 8
+        return subprocess.CompletedProcess(argv, 0, "running\n", "")
+
+    monkeypatch.setattr(script.subprocess, "run", virsh_takes_eight_seconds)
+    with pytest.raises(script.TimedOut, match="timed out after 20 s waiting for: the shutdown"):
+        host.wait_until(lambda first: host.state("ref-a", show=False) == "shut off", timeout=20,
+                        what="the shutdown")
+    # 20 s at first; after 8 s of virsh and a 5 s pause, 7 s. Never virsh's usual 120 s.
+    assert given == [20, 7]
+    assert host.state("ref-a", show=False) == "running" and given[-1] == script.VIRSH_TIMEOUT

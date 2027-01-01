@@ -443,6 +443,7 @@ class Host:
         self.boot_timeout = boot_timeout
         self.ssh_timeout = ssh_timeout
         self.out = sys.stdout if dry else sys.stderr
+        self.deadline: float | None = None  # while `wait_until` polls: when its time is up
         self.masks: list[tuple[str, str]] = []  # (text, what to print in its place)
         self._ssh_options_shown: set[tuple[str, ...]] = set()
 
@@ -488,11 +489,16 @@ class Host:
         """Run one program. `stream` sends its output to our stderr as it comes (long
         installs); otherwise the output is captured and returned. `cap` is for captured
         output that the guest decides the size of: no more than that many bytes of it are
-        read, on any exit status (`read_capped`)."""
+        read, on any exit status (`read_capped`). Inside `wait_until` the program gets no
+        more than the time that wait has left, and is not started when none is left."""
         if show:
             self.show(argv, stdin_text)
         if self.dry:
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimedOut(f"no time left for: {what}")
         try:
             if cap is not None and not stream:
                 status, out, err = read_capped(argv, what=what, timeout=timeout, cap=cap,
@@ -524,19 +530,36 @@ class Host:
         return self.run(self.virsh_argv(*args), what=what, timeout=timeout, check=check, show=show)
 
     def wait_until(self, done, *, timeout: float, what: str, hint: str = "") -> None:
-        """Poll `done(first)` until it is true; fail when `timeout` seconds have passed."""
+        """Poll `done(first)` until it is true; fail when `timeout` seconds have passed.
+        The deadline is checked before each call of `done` and again before its answer is
+        taken, so a true answer that comes late is a timeout too. Every program `done`
+        starts through `run` is stopped at the same deadline."""
         if self.dry:
             done(True)
             self.say(f"repeat every {POLL_SECONDS} s until: {what} (at most {timeout:.0f} s)")
             return
-        end = time.monotonic() + timeout
+        late = TimedOut(f"timed out after {timeout:.0f} s waiting for: {what}{hint}")
+        end = self.deadline = time.monotonic() + timeout
         first = True
-        while not done(first):
-            first = False
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                raise TimedOut(f"timed out after {timeout:.0f} s waiting for: {what}{hint}")
-            time.sleep(min(POLL_SECONDS, remaining))
+        try:
+            while True:
+                if time.monotonic() >= end:
+                    raise late
+                try:
+                    finished = done(first)
+                except TimedOut:
+                    if time.monotonic() < end:
+                        raise  # a call's own time limit, with time left in this wait
+                    raise late from None
+                first = False
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise late
+                if finished:
+                    return
+                time.sleep(min(POLL_SECONDS, remaining))
+        finally:
+            self.deadline = None
 
     # libvirt queries
 
