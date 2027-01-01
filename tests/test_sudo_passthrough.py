@@ -486,8 +486,10 @@ def test_nothing_of_the_password_line_reaches_state_context_history_or_the_backe
             assert what not in text, (where, what, text)
 
     # State items: the status is there, and so is the harmless output.
+    # Other items may stand beside them (the state block of #11 adds the cwd and more).
     items = state_items()
-    assert [item.text for item in items] == ["Last command exit status: 37", "BEFORE\nAFTER\n"]
+    texts = [item.text for item in items]
+    assert "Last command exit status: 37" in texts and "BEFORE\nAFTER\n" in texts, texts
     for item in items:
         clean("state item", item.text)
 
