@@ -652,18 +652,28 @@ Trusted:
   - a missing, malformed, oversized or escaping file, another target's file, the working directory
     and the environment give no match;
   - an unlisted option, subcommand or operand count, an argument that is not literal and a
-    wrapper's inner command give no match, and the reason says which;
+    wrapper's inner command give no match, and the reason says which. So does an argument that
+    the parser does not show, such as the `-` of `cat f - 2>/dev/null`;
   - a match takes away no higher class and no rejection;
   - an option, a redirect or a process substitution of one command does not decide whether another
     command of the line matches, while a redirect on a group or on `exec` counts for all of them;
-  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, and also
-    when another argument of the command is denied;
+  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, also
+    beside a file (`cat f -`), and also when another argument of the command is denied;
+  - an operand that an entry declares as text is no file: `grep foo` and `tr a b` at the terminal
+    are reported, `grep foo f` is not, and the sensitive-location step reads `f` and not `foo`;
+  - an entry that declares text operands in a way the loader does not know, or that contradicts
+    itself, makes the whole file unusable;
   - a here-document or here-string to a command that is not a full match is reported, also for a
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12). An entry whose first operand is not a file (a
-  `grep` pattern) would hide a terminal read, so the shipped allowlist leaves such commands out.
+  Not checked: who owns the policy file (#12). `grep` and `tr` are on the shipped allowlist with
+  flags only (#12). GNU grep reads what follows its first operand as files when `POSIXLY_CORRECT`
+  is set, so an option with a value could name a file that the file-type check does not see; the
+  entry therefore has none, and a file named like a flag (`-n`) is still read unchecked in that
+  mode. §7 does not compare that variable with the baseline. `jq` stays off the list: its filter
+  can read the environment and any `.json` file by a path inside the filter, which the gate does
+  not read.
 
   The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
   step raises a class, names the location and sets the `secret` label, and nothing acts on the

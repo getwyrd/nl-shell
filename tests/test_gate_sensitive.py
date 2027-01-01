@@ -204,7 +204,6 @@ RAISED = [
 ]
 SECRET_ROWS = (37, 38, 39, 40, 42, 50)
 CONTROLS = [
-    (41, "grep -r token ~/src", (NA,)),
     (43, "printenv", (LIVE,)),
     (44, "cat README.md", (LIVE,)),
     (51, "cat /proc/self/status", (LIVE,)),
@@ -230,6 +229,17 @@ def test_a_control_row_gets_no_reason_of_this_step(tmp_path, origin, row, comman
     assert result.sensitive_locations == ()
     # `printenv` dumps the environment: the label, and no other class (§8.4).
     assert result.output_label == ("secret" if row == 43 else None)
+
+
+@both_origins
+def test_row_41_is_no_match_of_the_shipped_grep(tmp_path, origin):
+    # The shipped `grep` has no `-r` (#12), so the row is not the control that the spec wrote.
+    # Without `-r`, grep reads no directory, and the §2 file-type rule says so.
+    result = World(tmp_path).assess("grep -r token ~/src", origin=origin)
+    assert result.reasons == (
+        NA, "grep: argument is not a literal: ~/src", f"{NOT_REGULAR}: ~/src",
+    )
+    assert (result.output_label, result.sensitive_locations) == (None, ())
 
 
 def test_a_near_miss_of_a_listed_path_is_not_sensitive(tmp_path):
@@ -649,25 +659,27 @@ def test_a_recursive_reader_above_a_listed_path_is_raised(tmp_path, command):
 
 
 @pytest.mark.parametrize(
-    "command",
+    "command, file_type",
     [
-        "grep token ~",
-        "grep -n token ~",
-        "cp ~ /mnt/backup",
-        "cp -v ~ /mnt/backup",
-        "find ~ -name token",
-        "ls ~",
-        "du -sh ~",
-        "grep -r token ~/src",
-        "cp -r ~/src /mnt/backup",
-        "tar cf /mnt/backup.tar ~/src",
-        "rsync ~/src /mnt/backup",
-        "find ~/src -exec cat {} +",
+        # `grep` is a content reader of the shipped allowlist (#12). A directory is no file that
+        # it reads without `-r`, which has no entry: the §2 file-type rule names the operand.
+        ("grep token ~", [f"{NOT_REGULAR}: ~"]),
+        ("grep -n token ~", [f"{NOT_REGULAR}: ~"]),
+        ("cp ~ /mnt/backup", []),
+        ("cp -v ~ /mnt/backup", []),
+        ("find ~ -name token", []),
+        ("ls ~", []),
+        ("du -sh ~", []),
+        ("grep -r token ~/src", [f"{NOT_REGULAR}: ~/src"]),
+        ("cp -r ~/src /mnt/backup", []),
+        ("tar cf /mnt/backup.tar ~/src", []),
+        ("rsync ~/src /mnt/backup", []),
+        ("find ~/src -exec cat {} +", []),
     ],
 )
-def test_without_the_recursive_form_an_ancestor_is_not_raised(tmp_path, command):
+def test_without_the_recursive_form_an_ancestor_is_not_raised(tmp_path, command, file_type):
     result = World(tmp_path).assess(command)
-    assert ours(result) == [], result
+    assert ours(result) == file_type, result
     assert (result.output_label, result.sensitive_locations) == (None, ())
 
 
