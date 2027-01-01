@@ -439,8 +439,10 @@ metadata-only v2 form above, not a missing record.
   which the REPL builds for every request. It applies rule 1, scrubs each command's
   capture when the command ends and keeps only the scrubbed, capped text, and passes
   every text through the filter's check before it becomes an item: the cwd, the last
-  command, the kept output and each admitted environment value. A text that is not
-  clean is left out, and so is every text when the filter has no context (no absolute
+  command, the kept output and each admitted environment value. The last command and
+  its output are scrubbed and checked with the cwd the command was submitted in as well
+  as with the cwd of the request, because a command can change directory. A text that
+  is not clean is left out, and so is every text when the filter has no context (no absolute
   cwd or home, or no `sensitive.toml`). `tests/test_state_block.py` drives the
   production REPL with scripted input, a fake session and a recording backend and
   checks the serialized command-model state and `:context`: trusted inventory
@@ -455,6 +457,8 @@ metadata-only v2 form above, not a missing record.
   `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`,
   read for at most two seconds and 16,384 directory entries in all, and past either
   limit no `TERM` is reported;
+  a directory that a command only passes through is not known, so a relative path
+  below it is not resolved;
   the session hands over one joined capture, so the spans around a passthrough or
   alternate-screen gap are scrubbed as one text; nothing is routed to the reader; and
   the `@@` loop's own requests still carry the exit status only. The `secret` label is

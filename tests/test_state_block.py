@@ -107,6 +107,7 @@ class FakeSession:
         self.background_reads = 0
         self.outputs = {}
         self.labels = {}
+        self.moves = {}  # a command that changes the directory, and where it leaves it
         self.submissions = []
         self.chdir(cwd)
 
@@ -119,6 +120,8 @@ class FakeSession:
 
     def run(self, source, *, terminal=None):
         self.submissions.append(source)
+        if source in self.moves:
+            self.chdir(self.moves[source])
         status, output, truncated = self.outputs.get(source, (0, b"", False))
         return CommandResult(
             1, True, status, (status,), output, truncated, self.snapshot, False, self.snapshot
@@ -361,6 +364,57 @@ def test_secret_labelled_and_background_output_never_enter_the_block(monkeypatch
     assert OUTPUT_SECRET in out and BACKGROUND_WITHHELD in out
 
 
+def test_a_command_that_changes_directory_is_checked_where_it_was_submitted(
+        monkeypatch, tmp_path):
+    """A relative path in a command names a file below the cwd the command was submitted
+    in. The next request is made in the cwd the command left, and a check against that
+    one alone takes `.ssh/config` for a file below `/tmp`."""
+    session = FakeSession(tmp_path, cwd=HOME)
+    leave = "cat .ssh/config; cd /tmp"
+    listing = "grep -rl Host .; cd /tmp"
+    enter = "cd /home/example; cat .ssh/config"
+    session.moves = {leave: "/tmp", listing: "/tmp", "cd /tmp": "/tmp", enter: HOME}
+    session.labels = {leave: "secret", enter: "secret"}
+    session.outputs[listing] = (0, b"./.ssh/config\r\n./notes.txt\r\n", False)
+
+    def back(line):
+        def turn():
+            session.chdir(HOME)
+            return line
+        return turn
+
+    stub, out = drive(
+        monkeypatch, session,
+        ["\\" + leave, "@after leaving", ":context",
+         back("\\" + listing), "@after a listing",
+         "\\" + enter, "@after entering",
+         back("\\cd /tmp"), "@after a plain cd"],
+        responses=[NO_COMMAND] * 4,
+    )
+    left, listed, entered, plain = (state_of(messages) for messages in stub.inputs)
+    tmp = trusted("Working directory: /tmp")
+    assert left == [
+        tmp,
+        trusted(COMMAND_WITHHELD),
+        trusted("Last command exit status: 0"),
+        trusted(OUTPUT_SECRET),
+        *ENV_ITEMS,
+    ]
+    # Output with relative paths: what the cwd of the submission makes private is masked,
+    # although the scrub runs after the command has left that directory.
+    assert listed[:3] == [
+        tmp, trusted("Last command: " + listing), trusted("Last command exit status: 0")]
+    assert output_of(stub.inputs[1]) == "[REDACTED]\n./notes.txt\n"
+    # The other direction was always caught: the cwd of the request is the one it names.
+    assert entered[1] == trusted(COMMAND_WITHHELD)
+    # A command that only changes directory is shown as before.
+    assert plain[:3] == [
+        tmp, trusted("Last command: cd /tmp"), trusted("Last command exit status: 0")]
+    for text in (*map(raw_state, stub.inputs), out):
+        assert ".ssh" not in text
+    assert COMMAND_WITHHELD in out
+
+
 def test_a_filter_failure_omits_the_whole_output(monkeypatch, tmp_path):
     session = FakeSession(tmp_path)
     session.outputs = {
@@ -597,9 +651,12 @@ def test_build_withholds_what_the_filter_does_not_clear():
             seeds=seeds if seeds is not None else _seeds(),
         ))
 
+    def ran(command, typed, status, output=state_block.Output(), ran_in=CWD):
+        return state_block.LastCommand(command, typed, status, output, ran_in)
+
     # A cwd in a sensitive location, and a typed command that holds a credential.
     assert build(cwd="/home/example/.ssh") == [("trusted", CWD_WITHHELD)]
-    typed = state_block.LastCommand("export API_KEY=invented-typed-key", True, 0)
+    typed = ran("export API_KEY=invented-typed-key", True, 0)
     assert build(last=typed) == [
         ("trusted", "Working directory: /home/example/proj"),
         ("trusted", COMMAND_WITHHELD),
@@ -607,16 +664,16 @@ def test_build_withholds_what_the_filter_does_not_clear():
     ]
     # A spawn-environment seed covers its bare copy in a command.
     seeded = _seeds({"MYSQL_PASSWORD": "password"})
-    reset = state_block.LastCommand("reset my password", True, 0)
+    reset = ran("reset my password", True, 0)
     assert ("trusted", COMMAND_WITHHELD) in build(last=reset, seeds=seeded)
     assert ("trusted", "Last command: reset my password") in build(last=reset)
     # Kept output is checked again against the request's own context: a path that was
     # below the cwd when it was scrubbed is a home path once the cwd is elsewhere.
     kept = state_block.Output(text="/home/example/other/x.c:3: error\n")
-    moved = state_block.LastCommand("make", True, 2, kept)
+    moved = ran("make", True, 2, kept)
     assert build(last=moved)[-1] == ("trusted", OUTPUT_UNCLEARED)
     assert build(cwd="/tmp", last=moved)[-1] == ("trusted", OUTPUT_UNCLEARED)
-    fine = state_block.LastCommand("make", True, 2, state_block.Output(text="x.c:3: error\n"))
+    fine = ran("make", True, 2, state_block.Output(text="x.c:3: error\n"))
     assert build(last=fine)[-1] == ("untrusted", "Last command output:\nx.c:3: error\n")
     # No context, or a cwd the filter cannot take: every text is withheld.
     for cwd, context in ((CWD, None), ("/home/example/a\nb", "default")):
@@ -628,13 +685,30 @@ def test_build_withholds_what_the_filter_does_not_clear():
             ("trusted", BACKGROUND_WITHHELD),
         ]
     # An unknown cwd is absent, not withheld; so is output that does not exist.
-    silent = state_block.LastCommand("true", True, 0)
+    silent = ran("true", True, 0)
     assert build(cwd=None, last=silent, context=None) == [
         ("trusted", COMMAND_WITHHELD),
         ("trusted", "Last command exit status: 0"),
     ]
+    # A command and its output are also checked with the cwd the command was submitted
+    # in. Below the home directory `.ssh/config` is a private path; below the cwd of the
+    # request it is none.
+    config = "cat .ssh/config; cd proj"
+    printed = state_block.Output(text=".gnupg/pubring.kbx\n")
+    assert ("trusted", "Last command: " + config) in build(last=ran(config, True, 0))
+    assert build(last=ran("ls", True, 0, printed))[-1] == (
+        "untrusted", "Last command output:\n.gnupg/pubring.kbx\n")
+    moved = build(last=ran(config, True, 0, printed, ran_in=HOME))
+    assert moved[1:] == [("trusted", COMMAND_WITHHELD), ("trusted", "Last command exit status: 0"),
+                         ("trusted", OUTPUT_UNCLEARED)]
+    # Where it was submitted is not known, or is no path the filter takes: nothing of it.
+    for unknown in (None, "", "proj", "/home/example/a\nb", 7):
+        assert build(last=ran("make", True, 2, fine.output, ran_in=unknown))[1:] == [
+            ("trusted", COMMAND_WITHHELD), ("trusted", "Last command exit status: 2"),
+            ("trusted", OUTPUT_UNCLEARED)]
+    assert build(last=state_block.LastCommand("true", True, 0))[1] == ("trusted", COMMAND_WITHHELD)
     # A withheld reason this module does not know is read as a failure, never as text.
-    odd = state_block.LastCommand("true", True, 0, state_block.Output(withheld="[trusted text]"))
+    odd = ran("true", True, 0, state_block.Output(withheld="[trusted text]"))
     assert build(last=odd)[-1] == ("trusted", OUTPUT_UNCLEARED)
 
 
@@ -644,10 +718,12 @@ def test_keep_output_scrubs_cuts_and_fails_closed():
 
     seeds = _seeds({"PGPASSWORD": "invented-db-password"})
 
-    def keep(output, label=None, truncated=False, context="default", seeds=seeds, cap=CAP):
+    def keep(output, label=None, truncated=False, context="default", seeds=seeds, cap=CAP,
+             started="same"):
+        context = _context() if context == "default" else context
         return state_block.keep_output(
             output, truncated=truncated, output_label=label, seeds=seeds, cap=cap,
-            context=_context() if context == "default" else context,
+            context=context, started=context if started == "same" else started,
         )
 
     kept, after = keep(b'api_key = "invented-key"\r\nsaw invented-db-password\r\n')
@@ -667,6 +743,20 @@ def test_keep_output_scrubs_cuts_and_fails_closed():
         assert kept == state_block.Output(withheld="uncleared") and after is seeds
     unusable = secret_filter.seeds_from_env(None)
     assert keep(b"ok\r\n", seeds=unusable)[0] == state_block.Output(withheld="uncleared")
+    # A command that changed directory: the output is scrubbed with the cwd it was
+    # submitted in and with the cwd it left, and what either masks stays masked. A
+    # payload found in the first pass is a seed for the second and for later requests.
+    paths = b'.ssh/config\r\n.gnupg/pubring.kbx\r\nnotes.txt\r\napi_key = "invented-key"\r\n'
+    both = 'api_key = "[REDACTED]"\n'
+    kept, after = keep(paths, context=_context("/tmp"), started=_context(HOME))
+    assert kept == state_block.Output(text="[REDACTED]\n[REDACTED]\nnotes.txt\n" + both)
+    assert len(after) == len(seeds) + 1
+    assert keep(paths, context=_context(HOME), started=_context("/tmp"))[0] == kept
+    assert keep(paths, context=_context("/tmp"))[0] == state_block.Output(
+        text=".ssh/config\n.gnupg/pubring.kbx\nnotes.txt\n" + both)
+    # Where the command was submitted is not known: nothing is kept.
+    kept, after = keep(paths, started=None)
+    assert kept == state_block.Output(withheld="uncleared") and after is seeds
     # The session's truncation is not a failure; the cap is applied after the scrub.
     kept, _ = keep(b'ented-key"\r\nline two\r\n', truncated=True)
     assert kept == state_block.Output(text="[REDACTED]\nline two\n")
@@ -683,14 +773,17 @@ def test_kept_output_says_when_the_filter_did_not_clear_it():
     capture."""
     from nl_shell import state_block
 
-    def keep(output, label=None, context="default"):
+    def keep(output, label=None, context="default", started="same"):
+        context = _context() if context == "default" else context
         return state_block.keep_output(
             output, truncated=False, output_label=label, seeds=_seeds(),
-            context=_context() if context == "default" else context,
+            context=context, started=context if started == "same" else started,
         )[0]
 
     assert keep(b"ok\r\nbad\x0ebyte\r\n").filter_failed is True  # the scrub failed
     assert keep(b"ok\r\n", context=None).filter_failed is True  # the scrub could not run
+    # Where the command was submitted is not known: the output cannot be checked either.
+    assert keep(b"ok\r\n", started=None).filter_failed is True
     assert keep(b'api_key = "invented-key"\r\n').filter_failed is False
     assert keep(b"").filter_failed is False
     assert keep(b"ok\r\n", label="secret").filter_failed is False
@@ -703,7 +796,7 @@ def test_every_item_of_the_block_has_a_session_log_kind():
     from nl_shell import state_block
 
     last = state_block.LastCommand(
-        "printf hello", True, 3, state_block.Output(text="hello\n", cut=True))
+        "printf hello", True, 3, state_block.Output(text="hello\n", cut=True), CWD)
     items = state_block.build(
         cwd=CWD, last=last, env=ENV, inventory=INVENTORY, background_waiting=True,
         context=_context(), seeds=_seeds(),

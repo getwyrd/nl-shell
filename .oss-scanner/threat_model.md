@@ -336,7 +336,15 @@ Trusted:
   4096 bytes, is kept; the captured bytes are not. Before a request is sent, the cwd, the
   last command, the kept output and each environment value pass the filter's check, and a
   text that is not clean is left out whole, with a fixed placeholder for a cwd, command or
-  output. A filter failure, a missing home or cwd, or an unusable `sensitive.toml` means
+  output. The last command and its output are checked with two working directories: the
+  one the command was submitted in, read before it ran, and the one of the request. So
+  after `cat .ssh/config; cd /tmp` the relative path is still resolved below the home
+  directory. Not covered: a directory the command only passed through, as in
+  `cd ~; cat .ssh/config; cd /tmp` typed in `/tmp`; the text of such a command, and a
+  relative path its output prints, can reach the model. The gate does not follow a move
+  either (spec `policy-gate/v1` §8): it gives this command no `secret` output label, so
+  what the file holds is scrubbed like ordinary output and is not withheld. A filter
+  failure, a missing home or cwd, or an unusable `sensitive.toml` means
   that no text passes: there is no unfiltered fallback. Masking does not change a label:
   output stays untrusted. Each item is one JSON object with its label, and JSON escaping
   keeps its text inside its string, so a directory name or an output line cannot pass for
@@ -1048,8 +1056,9 @@ that runs the suite. One test, behind the `vm` marker, compares that stand-in wi
 VM.
 The state-block tests (`tests/test_state_block.py`) drive the REPL with the same stub, a fake
 session and fixture authority, and read the state out of the recorded model request and out of
-`:context`. The session's cwd is a link in a `proc` tree under a temporary directory, and the
-locale and terminfo inventories are given, so the tests read nothing of the host. The test of
+`:context`. The session's cwd is a link in a `proc` tree under a temporary directory; a command
+that changes directory is a fake run that points the link elsewhere. The locale and terminfo
+inventories are given, so the tests read nothing of the host. The test of
 the `locale -a` call runs this Python as a stand-in program.
 
 ## How we rate severity

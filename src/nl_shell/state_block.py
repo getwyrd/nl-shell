@@ -26,6 +26,11 @@ What keeps text out:
   and the target's sensitive locations) nothing can be checked, so nothing passes.
 - Captured output is scrubbed first (``keep_output``, which calls ``secret_filter.scrub``),
   then cut to ``OUTPUT_CAP_BYTES``. A filter failure keeps no part of it.
+- The last command and its output are checked with two working directories: the one the
+  command was submitted in and the one of the request. After ``cat .ssh/config; cd /tmp``
+  the request is made in ``/tmp``, and only the first says that the file is private. A
+  directory the command only passed through (``cd ~; cat .ssh/config; cd /tmp``, typed
+  in ``/tmp``) is not known here, so a relative path below it is not resolved.
 - Output the gate labelled ``secret`` (ADR-0025) is not scrubbed, not searched for seeds
   and not kept. Any label other than None counts as ``secret``.
 - Background output (spec ``pty-protocol/v1`` §6.6) is never read here.
@@ -53,7 +58,7 @@ import select
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from nl_shell import secret_filter, targets
 from nl_shell.gate import sensitive
@@ -153,6 +158,10 @@ class LastCommand:
     typed: bool  # True: the user typed it. False: the model proposed it, edited or not.
     status: int
     output: Output = Output()
+    # The session's cwd when the command was submitted. A relative path in the command
+    # names a file below this directory, not below the one the command left the session
+    # in. None: not known, and then neither the command nor its output is shown.
+    ran_in: str | None = None
 
 
 @dataclass(frozen=True)
@@ -266,6 +275,7 @@ def keep_output(
     truncated: bool,
     output_label: str | None,
     context: secret_filter.Context | None,
+    started: secret_filter.Context | None,
     seeds: secret_filter.SeedSet,
     cap: int = OUTPUT_CAP_BYTES,
 ) -> tuple[Output, secret_filter.SeedSet]:
@@ -274,8 +284,13 @@ def keep_output(
     ``truncated`` is ``CommandResult.output_truncated``. ``output_label`` is the gate's
     ``Result.output_label`` for the command that ran: None for ordinary output, and
     anything else withholds the output unread (ADR-0025). Ordinary output goes through
-    ``secret_filter.scrub`` and then ``cap_output``. If the filter fails, or there is no
-    ``context`` to run it with, nothing is kept and the seed set stays as it was."""
+    ``secret_filter.scrub`` and then ``cap_output``.
+
+    ``started`` is the filter context with the cwd the command was submitted in, and
+    ``context`` the one with the cwd it left the session in. A command that changes
+    directory prints relative paths of either, so the output is scrubbed under both: what
+    one of them masks stays masked. If the filter fails, or one of the two contexts is
+    missing, nothing is kept and the seed set stays as it was."""
     if output_label is not None:
         return Output(withheld=SECRET), seeds
     try:
@@ -283,15 +298,19 @@ def keep_output(
             return Output(withheld="uncleared"), seeds
         if not output:
             return Output(), seeds
-        if context is None:
+        if context is None or started is None:
             return Output(withheld="uncleared"), seeds
-        result = secret_filter.scrub(
-            [bytes(output)], truncated=truncated, context=context, seeds=seeds
-        )
-        if not isinstance(result, secret_filter.Scrubbed) or len(result.texts) != 1:
-            return Output(withheld="uncleared"), seeds
+        span, found = bytes(output), seeds
+        for each in (started,) if started == context else (started, context):
+            result = secret_filter.scrub(
+                [span], truncated=truncated, context=each, seeds=found
+            )
+            if not isinstance(result, secret_filter.Scrubbed) or len(result.texts) != 1:
+                return Output(withheld="uncleared"), seeds
+            found = result.seeds
+            span = result.texts[0].encode("utf-8")
         text, cut = cap_output(result.texts[0], cap)
-        return Output(text=text, cut=cut), result.seeds
+        return Output(text=text, cut=cut), found
     except Exception:
         return Output(withheld="uncleared"), seeds
 
@@ -329,17 +348,29 @@ def build(
     """The state items of one request, labelled (see the module docstring).
 
     ``cwd`` is the session's working directory, or None when it is not known. ``last`` is
-    the last command that ran, with its output as ``keep_output`` returned it. ``env`` is
+    the last command that ran, with its output as ``keep_output`` returned it. Its text
+    and its output are checked twice, with the cwd of this request and with the cwd the
+    command was submitted in (``last.ran_in``), and shown only if clean under both. ``env`` is
     the environment the session's bash was started with. ``inventory`` has ``locales`` and
     ``terminals``. ``background_waiting`` says that background output is buffered; it
     only adds the placeholder. ``context`` and ``seeds`` are what ``secret_filter.check``
     needs; with ``context`` None every text is withheld."""
 
-    def clean(text: object, kind: str) -> bool:
+    def clean(text: object, kind: str, *, ran: bool = False) -> bool:
         if context is None or not isinstance(text, str):
             return False
-        verdict = secret_filter.check(text, kind, context=context, seeds=seeds)
-        return verdict is secret_filter.Verdict.CLEAN
+        contexts = [context]
+        if ran:  # a text of the last command: also under the cwd it was submitted in
+            ran_in = last.ran_in if last is not None else None
+            if not isinstance(ran_in, str) or not ran_in.startswith("/"):
+                return False
+            if ran_in != context.cwd:
+                contexts.append(replace(context, cwd=ran_in))
+        return all(
+            secret_filter.check(text, kind, context=each, seeds=seeds)
+            is secret_filter.Verdict.CLEAN
+            for each in contexts
+        )
 
     items: list[StateItem] = []
     if cwd is not None:
@@ -348,7 +379,7 @@ def build(
         else:
             items.append(StateItem(TRUSTED, CWD_WITHHELD))
     if last is not None:
-        if clean(last.command, "command"):
+        if clean(last.command, "command", ran=True):
             label = TRUSTED if last.typed is True else UNTRUSTED
             items.append(StateItem(label, COMMAND_PREFIX + last.command))
         else:
@@ -357,7 +388,9 @@ def build(
         output = last.output
         if output.withheld == SECRET:
             items.append(StateItem(TRUSTED, OUTPUT_SECRET))
-        elif output.withheld or (output.text and not clean(output.text, "derived")):
+        elif output.withheld or (
+            output.text and not clean(output.text, "derived", ran=True)
+        ):
             items.append(StateItem(TRUSTED, OUTPUT_UNCLEARED))
         elif output.text:
             if output.cut:
