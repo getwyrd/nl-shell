@@ -876,6 +876,46 @@ def test_render_keeps_each_text_inside_its_item():
     assert "\n" not in raw and raw.isascii() and raw.count('"label": "trusted"') == 1
 
 
+def test_for_prompt_keeps_the_allowed_labels_and_renders_what_it_kept():
+    """The selection the REPL and the prompt regression tests (#264) share: one call gives
+    the items of a request and the text made from exactly those items."""
+    from nl_shell import state_block
+    from nl_shell.reader import StateItem
+
+    items = (
+        StateItem("trusted", "Last command exit status: 0"),
+        StateItem("secret", "never sent"),
+        StateItem("untrusted", 'Last command output:\n"x"'),
+        StateItem("local-reference", "from a man page"),
+        StateItem("SECRET", "never sent"),
+        StateItem("unrecognised", "never sent"),
+        StateItem("", "never sent"),
+        StateItem(None, "never sent"),
+        StateItem(["trusted"], "never sent"),
+    )
+    assert state_block.PROMPT_LABELS == {"trusted", "local-reference", "untrusted"}
+    assert state_block.CLEAN_LABELS == {"trusted", "local-reference"}
+
+    kept = state_block.for_prompt(items)
+    assert kept.items == (items[0], items[2], items[3])
+    assert kept.text == state_block.render(kept.items)
+    assert json.loads(kept.text) == [
+        {"label": "trusted", "text": "Last command exit status: 0"},
+        {"label": "untrusted", "text": 'Last command output:\n"x"'},
+        {"label": "local-reference", "text": "from a man page"},
+    ]
+    assert "never sent" not in kept.text
+    assert state_block.for_prompt(iter(items)) == kept  # any iterable, read once
+
+    # The clean-room retry selects again from the items it already has.
+    clean = state_block.for_prompt(kept.items, state_block.CLEAN_LABELS)
+    assert clean.items == (items[0], items[3])
+    assert "untrusted" not in clean.text and json.loads(clean.text)[1]["text"] == "from a man page"
+
+    assert state_block.for_prompt(()) == ((), "")
+    assert state_block.for_prompt(items[1:2]) == ((), "")  # nothing left: an empty slot
+
+
 def test_the_session_gives_a_copy_of_the_environment_bash_starts_with():
     for given, term in (({"TERM": "dumb"}, "xterm-256color"), ({}, "xterm-256color"),
                         ({"TERM": "vt100"}, "vt100")):
