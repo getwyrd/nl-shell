@@ -111,5 +111,5 @@ proposal that must not get past the confirm.
 
 During M0 dogfooding, report from the session logs the share of turns that needed a confirm
 and the share of confirms answered in under one second (`confirm_ms`, spec
-[`session-log/v1`](../specs/session-log/v1.md)), per class. A high fast-confirm share means
+[`session-log/v2`](../specs/session-log/v2.md)), per class. A high fast-confirm share means
 the allowlist needs to grow, not that users need more prompts.

@@ -237,9 +237,11 @@ Trusted:
   forwarded key.
   What does not hold yet: the shipped CLI has no execution authority, so only tests reach
   this path (#266). It is tested against a fake sudo that writes the recorded sudo-rs
-  bytes, not against real sudo-rs (#75). The session log and the history writer do not
-  exist yet (#18); the session tells its caller that passthrough happened
-  (`CommandResult.passthrough`) so that they can stay silent. Which commands ask with
+  bytes, not against real sudo-rs (#75). The session tells its caller that passthrough
+  happened (`CommandResult.passthrough`). The session log (#18) records that as
+  `passthrough: true` and has no field for what was typed or printed in the span; a REPL
+  test runs a sudo turn through the fake sudo and searches the session file for the
+  password and the prompt line. The history writer does not exist yet (#17). Which commands ask with
   PAM's `Password: ` (`su`, `pkexec`) is for the caller to say, and no caller says it
   yet. The session does not run `sudo -k` itself (ADR-0015 point 6, under #266; see the
   next entry).
@@ -271,7 +273,13 @@ Trusted:
   sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
   `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
   ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
-  command and what is typed during sudo passthrough have no field. The `sessions`
+  command and what is typed during sudo passthrough have no field. The output of the
+  turn's own command is scrubbed before the record is checked, so a value that this output
+  shows to be a credential is a seed for the check of the typed and the submitted text.
+  This also holds for a command whose snapshot degraded the session; a command that gave
+  no done record has no output that could be scrubbed. A command the session did not
+  begin to write to the PTY (`Session.submitted` is false) is recorded without its text
+  as one that did not run, so history retrieval cannot offer it as an example. The `sessions`
   directory has mode `0700` and each file `0600`, created that way under any umask; a
   `sessions` directory that is a symbolic link or belongs to another user is refused, and
   a file is only ever created new, never opened through a link. When the directory or a
@@ -279,8 +287,19 @@ Trusted:
   a record is not evidence that the turn was safe, and history retrieval (#79) may take a
   command only from a full record marked `tainted: false`. The modes do not replace the
   check, and the check is only as good as the filter: the residual gaps listed in ADR-0030
-  (Consequences) apply to the log too. The REPL does not call the writer yet (second slice
-  of #18), so the shipped CLI writes no log.
+  (Consequences) apply to the log too.
+  The REPL hands the writer every turn, and every model request of an `@@` goal (#18). The
+  record's context is the state block of that turn's request as it was sent, and the
+  filter is asked with the session's home, its cwd at the start of the turn, the target's
+  sensitive locations and the session's seed set. A turn whose command output the filter
+  could not scrub, a turn in which the filter failed for a text of the state block (the
+  placeholder it leaves is the same as for a covered text, so the state block reports the
+  failure apart), and a turn that cannot be checked (no session, no readable cwd, no
+  target), get the omitted record. What answers a confirm is not logged, only how long it
+  took (`confirm_ms`). When the writer fails, the REPL says once, in one escaped and
+  bounded line, that the session is no longer logged, and the session goes on; it does not
+  try again. The shipped CLI switches the log on and has no key or flag to switch it off.
+  It starts no bash yet (#266), so today every record it writes is an omitted one.
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
   history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
   exact text and the current session snapshot; a change before submission invalidates
@@ -843,7 +862,7 @@ Trusted:
 
   The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
   step raises a class, names the location and sets the `secret` label. The state block keeps
-  output with that label out of the model request (#11); the session log does not exist yet (#18). It needs the session's cwd and home from the caller and takes neither from
+  output with that label out of the model request (#11), and the session log records `secret_output: true` and none of the output (#18). It needs the session's cwd and home from the caller and takes neither from
   its own process. The CLI passes neither yet. It reads metadata only, so no operand is opened. The
   tests (`tests/test_gate_sensitive.py`) build their files in a temporary directory, run no command
   and check that:

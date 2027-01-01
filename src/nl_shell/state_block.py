@@ -43,6 +43,10 @@ A withheld cwd, command or output leaves a fixed placeholder, labelled trusted: 
 is nl-shell's own. The placeholders and the exit-status line are the only item texts that
 do not pass ``check``: they are constants, and the status is an integer.
 
+``kind`` names an item for the session log (spec ``session-log/v2`` §2.6), and
+``Output.filter_failed`` says that the filter did not clear an output: the log then keeps
+no text of the turn the command ran in.
+
 The last part of the file reads the facts the REPL cannot get from the session object:
 the working directory of the session's bash (``/proc/<pid>/cwd``), the host's locale and
 terminfo names, and the target's sensitive locations. None of them runs the user's shell.
@@ -89,6 +93,7 @@ __all__ = [
     "host_locales",
     "host_terminals",
     "keep_output",
+    "kind",
     "normalize_locale",
     "read_cwd",
     "render",
@@ -150,6 +155,13 @@ class Output:
     text: str = ""  # scrubbed and cut to the cap; "" when the command printed nothing
     cut: bool = False  # the cap removed earlier output
     withheld: str = ""
+
+    @property
+    def filter_failed(self) -> bool:
+        """The secret filter did not clear this output: the scrub failed, or it could not
+        be run. The session log then writes only the omitted record for the turn the
+        command ran in (spec ``session-log/v2`` §4.3)."""
+        return self.withheld == "uncleared"
 
 
 @dataclass(frozen=True)
@@ -354,6 +366,7 @@ def build(
     background_waiting: bool,
     context: secret_filter.Context | None,
     seeds: secret_filter.SeedSet,
+    on_failure: Callable[[], None] | None = None,
 ) -> tuple[StateItem, ...]:
     """The state items of one request, labelled (see the module docstring).
 
@@ -364,23 +377,38 @@ def build(
     the environment the session's bash was started with. ``inventory`` has ``locales`` and
     ``terminals``. ``background_waiting`` says that background output is buffered; it
     only adds the placeholder. ``context`` and ``seeds`` are what ``secret_filter.check``
-    needs; with ``context`` None every text is withheld."""
+    needs; with ``context`` None every text is withheld.
+
+    ``on_failure`` is called when a text could not be checked: the filter failed for it, or
+    there was nothing to check it with. A text the filter found covered is not a failure.
+    Both leave the same placeholder, but the session log must tell them apart: after a
+    failure the turn gets the omitted record (spec ``session-log/v2`` §4.3)."""
+
+    def failed() -> None:
+        if on_failure is not None:
+            on_failure()
 
     def clean(text: object, kind: str, *, ran: bool = False) -> bool:
         if context is None or not isinstance(text, str):
+            failed()
             return False
         contexts = [context]
         if ran:  # a text of the last command: also under the cwd it was submitted in
             ran_in = last.ran_in if last is not None else None
             if not isinstance(ran_in, str) or not ran_in.startswith("/"):
+                failed()
                 return False
             if ran_in != context.cwd:
                 contexts.append(replace(context, cwd=ran_in))
-        return all(
-            secret_filter.check(text, kind, context=each, seeds=seeds)
-            is secret_filter.Verdict.CLEAN
-            for each in contexts
-        )
+        passed = True
+        for each in contexts:
+            verdict = secret_filter.check(text, kind, context=each, seeds=seeds)
+            if verdict is secret_filter.Verdict.CLEAN:
+                continue
+            passed = False
+            if verdict is not secret_filter.Verdict.COVERED:
+                failed()
+        return passed
 
     items: list[StateItem] = []
     if cwd is not None:
@@ -412,6 +440,39 @@ def build(
         if clean(value, "derived"):
             items.append(StateItem(TRUSTED, f"{ENV_PREFIX}{name}={value}"))
     return tuple(items)
+
+
+# The fixed text each item starts with, or is, and the item's kind in a session-log record
+# (spec `session-log/v2` §2.6). A placeholder has the kind of the item it stands for.
+_KIND_BY_PREFIX = (
+    (CWD_PREFIX, "cwd"),
+    (COMMAND_PREFIX, "command"),
+    (STATUS_PREFIX, "exit"),
+    (OUTPUT_PREFIX, "output"),
+    (ENV_PREFIX, "env"),
+)
+_KIND_OF_PLACEHOLDER = {
+    CWD_WITHHELD: "cwd",
+    COMMAND_WITHHELD: "command",
+    OUTPUT_SECRET: "output",
+    OUTPUT_UNCLEARED: "output",
+    OUTPUT_CUT: "output",
+    BACKGROUND_WITHHELD: "output",
+}
+
+
+def kind(text: object) -> str | None:
+    """The session-log kind of an item text that ``build`` made: ``cwd``, ``command``,
+    ``exit``, ``output`` or ``env``. None for any other text: the log cannot say what
+    such an item is, so its record is not written in full."""
+    if not isinstance(text, str):
+        return None
+    if text in _KIND_OF_PLACEHOLDER:
+        return _KIND_OF_PLACEHOLDER[text]
+    for prefix, name in _KIND_BY_PREFIX:
+        if text.startswith(prefix):
+            return name
+    return None
 
 
 def render(items: Sequence[StateItem]) -> str:

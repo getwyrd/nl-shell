@@ -261,8 +261,12 @@ Not built yet: the shipped CLI has no execution authority, so no command reaches
 outside the tests (#266); the tests use a fake sudo that writes the recorded sudo-rs bytes,
 and the test against real sudo-rs is #75; `sudo -k` after a privileged command and the
 warm-cache warning (ADR-0015 point 6, under #266); full passthrough for a typed root shell
-(point 5); the session log that records `passthrough: true` (#18). Which commands ask with
+(point 5). Which commands ask with
 the PAM prompt is for the caller to say; no caller does yet.
+
+The session log records `passthrough: true` for such a turn (#18, spec `session-log/v2`). It
+has no field for what was typed or printed in that span, and the prompt line is not in the
+captured output that later state items are made from.
 
 ## 8.5 The quarantined reader (dual-LLM pattern)
 

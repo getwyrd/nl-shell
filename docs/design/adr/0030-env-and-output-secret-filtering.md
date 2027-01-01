@@ -465,15 +465,30 @@ metadata-only v2 form above, not a missing record.
   the gate's (ADR-0025): the state block trusts the verdict it is given and treats any
   label other than none as `secret`.
 - **#18 and #79:** The writer of rule 4 is `nl_shell.session_log` (spec
-  `session-log/v2`), which the REPL does not call yet, so no log is written.
+  `session-log/v2`). The REPL hands it every turn, and every model request of an `@@`
+  goal, so a session writes one file under `$XDG_STATE_HOME/nl-shell/sessions/`.
   `tests/test_session_log.py` injects original typed, executed, proposal and env/output
   data upstream of the real writer, using temporary XDG state. It inspects whole JSONL
   records for absence of originals (including duplicate copies), exact safe text,
   filtered context, metadata-only omissions even for sensitive reads, and directory/file
   modes. It tests both the short `api_key=curl` case (full but tainted) and the planted
   long literal (omitted and tainted), and further record-level rows of the decision
-  review above. Still to come: the REPL handing each turn to the writer, with its own checks (a
-  record per turn, `exit` equal to the real `D` record, a sudo turn without its
-  password), in the second slice of #18. #79 must exclude commands from both of those
-  turns and commands with no record, while allowing a safe command backed by a full,
-  explicitly untainted record; it is not implemented or verified here.
+  review above. `tests/test_session_log_repl.py` drives the production REPL and reads the
+  file back: a record per turn and per `@@` step, `seq` and `exit` equal to the `D` record
+  of a real bash, a sudo turn through the fake sudo with `passthrough: true` and nothing
+  of its password line, the scrubbed context of a request after a secret was printed, and
+  the omitted record for a secret in typed text, a scrub failure and a turn that cannot
+  be checked.
+  How the REPL calls the writer: the record's `context` is the state block of the turn's
+  request, item by item as it was sent. The filter context is the session's home, its cwd
+  at the start of the turn and the target's sensitive locations, which is what that
+  state block was built with. The seed set is the session's, with what this turn's output
+  added. A scrub failure on the output of the turn's command makes that turn's record an
+  omitted one, and so does a filter failure on a text of the state block of the turn's
+  request; a text that is only covered does not. Without a session, a readable cwd or a target there is nothing to check a
+  text against, so the record is omitted; the shipped CLI starts no bash yet (#266), so
+  today it writes omitted records only. When the writer fails, the REPL says once that
+  the session is no longer logged and goes on. No config key or flag turns the log off.
+  #79 must exclude commands from omitted records, tainted records and turns with no
+  record, while allowing a safe command backed by a full, explicitly untainted record; it
+  is not implemented or verified here.
