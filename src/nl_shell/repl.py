@@ -30,8 +30,9 @@ AGENT_CLEANUP_FAILED = "Agent credential cleanup failed. Ending this session."
 TOO_NARROW = "Terminal too narrow to display the command safely."
 STAGE_PROMPT = "Run this proposal with y [No]: "
 EDIT_PROMPT = "Edit command: "
-CLEAN_LABELS = frozenset({"trusted", "local-reference"})
-PROMPT_LABELS = CLEAN_LABELS | {"untrusted"}
+# The labels a state item may carry into a model request (`state_block.for_prompt`).
+CLEAN_LABELS = state_block.CLEAN_LABELS
+PROMPT_LABELS = state_block.PROMPT_LABELS
 _UNREAD = object()  # the target's sensitive locations have not been loaded yet
 NO_BACKEND = (
     "No model backend is configured, so nl-shell can't answer this yet: "
@@ -473,11 +474,14 @@ class Repl:
         from nl_shell.backend import BackendError
 
         # Allow only canonical displayable labels. This also drops unknown, unlabelled
-        # and noncanonical secret labels before either model input is rendered.
-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
+        # and noncanonical secret labels before either model input is rendered. The
+        # selection and its text come from one call, which the prompt regression tests
+        # use too (#264).
+        state = state_block.for_prompt(self._state_items(), PROMPT_LABELS)
         while True:
+            items = state.items
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
-            messages = prompts.build(self._prompts, request, state=state_block.render(items))
+            messages = prompts.build(self._prompts, request, state=state.text)
             self._last_input = messages
             try:
                 raw = self._backend.complete(messages)
@@ -496,7 +500,7 @@ class Repl:
                     return REJECTED
                 if decision.assessment.verdict.cls == "privileged":
                     # The next request cannot enter this branch: no untrusted items remain.
-                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                    state = state_block.for_prompt(items, CLEAN_LABELS)
                     continue
             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
 

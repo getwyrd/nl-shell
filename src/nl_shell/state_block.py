@@ -2,9 +2,11 @@
 session, each item with its taint label (ADR-0016), after the secret filter (ADR-0030).
 
 ``build`` returns the items of one request and ``render`` the text that goes into the
-prompt's ``{state}`` slot. Both are pure functions over the values they are given, so a
-test or the prompt-regression run (#264) gets the same block as the REPL. The REPL
-(``nl_shell.repl``) only collects the values and calls them.
+prompt's ``{state}`` slot. ``for_prompt`` is the last step before the prompt: it keeps the
+items whose label may go into a model request and returns them with their rendered text.
+All three are pure functions over the values they are given, so a test or the
+prompt-regression run (#264, ``tests/prompt_cases.py``) gets the same block as the REPL.
+The REPL (``nl_shell.repl``) only collects the values and calls them.
 
 The items, in order, and their labels:
 
@@ -48,8 +50,9 @@ import os
 import select
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from nl_shell import secret_filter, targets
 from nl_shell.gate import sensitive
@@ -57,6 +60,7 @@ from nl_shell.reader import StateItem
 
 __all__ = [
     "BACKGROUND_WITHHELD",
+    "CLEAN_LABELS",
     "COMMAND_WITHHELD",
     "CWD_WITHHELD",
     "ENV_NAMES",
@@ -64,15 +68,18 @@ __all__ = [
     "OUTPUT_CUT",
     "OUTPUT_SECRET",
     "OUTPUT_UNCLEARED",
+    "PROMPT_LABELS",
     "Inventory",
     "LastCommand",
     "Output",
+    "Selection",
     "admit_env",
     "build",
     "cap_output",
     "context_for",
     "cwd_label",
     "env_candidates",
+    "for_prompt",
     "host_inventory",
     "host_locales",
     "host_terminals",
@@ -86,6 +93,13 @@ __all__ = [
 TRUSTED = "trusted"
 UNTRUSTED = "untrusted"
 SECRET = "secret"
+
+# The labels an item may carry into a model request (ADR-0016). CLEAN_LABELS are the ones
+# that say no attacker wrote the text; the clean-room retry of a privileged proposal keeps
+# only those. Any other label (``secret``, a label nobody defined, none at all) keeps its
+# item out of every request.
+CLEAN_LABELS = frozenset({TRUSTED, "local-reference"})
+PROMPT_LABELS = CLEAN_LABELS | {UNTRUSTED}
 
 # The per-output cap of ADR-0030 §3, in bytes of scrubbed UTF-8 text. The ADR asks for a
 # token cap; nl-shell has no tokenizer, and bytes are what it can count for any model. At
@@ -149,6 +163,14 @@ class Inventory:
 
     locales: frozenset[str] | None = None
     terminals: frozenset[str] | None = None
+
+
+class Selection(NamedTuple):
+    """The state of one model request: the items that go into it, in order, and the text
+    of the ``{state}`` slot made from exactly those items."""
+
+    items: tuple[StateItem, ...]
+    text: str
 
 
 # --- labels and admission ---------------------------------------------------------------
@@ -367,6 +389,21 @@ def render(items: Sequence[StateItem]) -> str:
     if not items:
         return ""
     return json.dumps([{"label": item.label, "text": item.text} for item in items])
+
+
+def for_prompt(
+    items: Iterable[StateItem], labels: frozenset[str] = PROMPT_LABELS
+) -> Selection:
+    """The items of ``items`` whose label is in ``labels``, in order, and their rendered
+    text. This is the one place that decides what of a state block a model request holds:
+    the REPL and the prompt regression tests (#264) both call it, so a test sends what
+    the REPL sends. The REPL also takes the positions of the untrusted items it discloses,
+    and the input of the clean-room retry (``labels=CLEAN_LABELS``), from the returned
+    items. A label outside ``labels`` drops its item; so does a label that is not a string."""
+    kept = tuple(
+        item for item in items if isinstance(item.label, str) and item.label in labels
+    )
+    return Selection(kept, render(kept))
 
 
 # --- reading the facts ------------------------------------------------------------------
