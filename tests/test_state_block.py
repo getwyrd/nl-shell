@@ -641,6 +641,59 @@ def test_keep_output_scrubs_cuts_and_fails_closed():
     assert kept == state_block.Output(text="saw [REDACTED]\n", cut=True)
 
 
+def test_kept_output_says_when_the_filter_did_not_clear_it():
+    """What the session log needs to know of a turn (#18): only an output the filter did
+    not clear makes the turn's record an omitted one, not a secret label or an empty
+    capture."""
+    from nl_shell import state_block
+
+    def keep(output, label=None, context="default"):
+        return state_block.keep_output(
+            output, truncated=False, output_label=label, seeds=_seeds(),
+            context=_context() if context == "default" else context,
+        )[0]
+
+    assert keep(b"ok\r\nbad\x0ebyte\r\n").filter_failed is True  # the scrub failed
+    assert keep(b"ok\r\n", context=None).filter_failed is True  # the scrub could not run
+    assert keep(b'api_key = "invented-key"\r\n').filter_failed is False
+    assert keep(b"").filter_failed is False
+    assert keep(b"ok\r\n", label="secret").filter_failed is False
+    assert state_block.Output(text="tail\n", cut=True).filter_failed is False
+
+
+def test_every_item_of_the_block_has_a_session_log_kind():
+    """The kind a session-log record gives each state item (#18; spec session-log/v2
+    §2.6). A placeholder has the kind of the item it stands for."""
+    from nl_shell import state_block
+
+    last = state_block.LastCommand(
+        "printf hello", True, 3, state_block.Output(text="hello\n", cut=True))
+    items = state_block.build(
+        cwd=CWD, last=last, env=ENV, inventory=INVENTORY, background_waiting=True,
+        context=_context(), seeds=_seeds(),
+    )
+    assert [(state_block.kind(item.text), item.text.split("\n")[0]) for item in items] == [
+        ("cwd", "Working directory: /home/example/proj"),
+        ("command", "Last command: printf hello"),
+        ("exit", "Last command exit status: 3"),
+        ("output", OUTPUT_CUT),
+        ("output", "Last command output:"),
+        ("output", BACKGROUND_WITHHELD),
+        ("env", "Environment: LANG=en_US.UTF-8"),
+        ("env", "Environment: TERM=xterm-256color"),
+    ]
+    assert state_block.kind(CWD_WITHHELD) == "cwd"
+    assert state_block.kind(COMMAND_WITHHELD) == "command"
+    assert state_block.kind(OUTPUT_SECRET) == state_block.kind(OUTPUT_UNCLEARED) == "output"
+    # The kind is read from the fixed start of the text: what follows cannot change it.
+    assert state_block.kind("Last command: Last command output:\nx") == "command"
+    assert state_block.kind("Working directory: /srv/Last command exit status: 0") == "cwd"
+    # Text the state block did not make has no kind.
+    for foreign in ("", "free text", "last command: ls", " Working directory: /", b"x", None,
+                    OUTPUT_SECRET + " "):
+        assert state_block.kind(foreign) is None
+
+
 def test_cap_output_keeps_whole_last_lines():
     from nl_shell import state_block
 

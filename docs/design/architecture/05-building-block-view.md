@@ -116,7 +116,7 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | Module | Component | Status |
 |---|---|---|
 | `nl_shell.cli` | Entry point (`nl-shell`, `python -m nl_shell`) | built (M0.1) |
-| `nl_shell.repl` | The read loop; exit commands | built (M0.1) |
+| `nl_shell.repl` | The read loop; exit commands; collects each turn's facts for the session log | built (M0.1); session log records (#18) |
 | `nl_shell.router` | Input router: heuristic command vs. natural language (first token is on `$PATH` or a bash builtin, and the line does not read as an English sentence: an unbalanced `'` outside a `#` comment, or 4+ plain words with a function word like "the" or "in" and no single-quoted word); the M3 classifier keeps it as its fallback | built (M0.7) |
 | `nl_shell.targets`, `nl_shell.os_release` | Target loading and exact os-release selection | built; target packaging planned (#48, #50) |
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
@@ -124,6 +124,6 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
 | `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is sent or logged | built; called by the state block (#11) and by the session log writer (`nl_shell.session_log`, #18) |
 | `nl_shell.state_block` | State capture: the items of one model request with their taint labels (ADR-0016), the environment admission of ADR-0030 §1 and the per-output cap; reads the session's cwd and the host's locale and terminfo names | built for the proposal path (#11); the rest of state capture stays planned: the `ls` of the cwd, history, routing to the reader |
-| `nl_shell.session_log` | Session log writer (spec `session-log/v2`, ADR-0030 §4): builds one record per turn, checks every text in it with the secret filter, and appends the full record or the metadata-only record to a private file under `$XDG_STATE_HOME/nl-shell/sessions/` | built; the REPL does not call it yet, so no log is written (second slice of #18) |
+| `nl_shell.session_log` | Session log writer (spec `session-log/v2`, ADR-0030 §4): builds one record per turn, checks every text in it with the secret filter, and appends the full record or the metadata-only record to a private file under `$XDG_STATE_HOME/nl-shell/sessions/` | built; the REPL hands it every turn and every `@@` step, and the CLI switches it on (#18). Without a bash session no text can be checked, so the shipped CLI, which starts none yet (#266), writes metadata-only records |
 | `nl_shell.sudo_prompt` | The session's sudo prompt value, the detector that takes a privilege prompt line out of PTY output, and the passthrough rules for one command: what of its output may be captured (ADR-0015 points 1, 2 and 4) | built; used by the session for a command the gate classed privileged (#13). `sudo -k` and the warm cache (point 6) and the root-shell case (point 5) are planned |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |

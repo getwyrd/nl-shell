@@ -2,8 +2,8 @@
 whether a text still holds one.
 
 The state block (``nl_shell.state_block``, #11) scrubs captured output with it and checks
-every text it sends to the model. The session log (#18) will check every text of a record
-with it before writing.
+every text it sends to the model. The session log (``nl_shell.session_log``, #18) checks
+every text of a record with it before writing.
 
 Three operations, all pure functions over the values they are given:
 

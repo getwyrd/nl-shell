@@ -1,7 +1,7 @@
 """The session log writer (spec ``docs/design/specs/session-log/v2.md``, ADR-0030 §4).
 
-The REPL does not call this module yet, so nl-shell writes no log. The second slice of #18
-creates one ``SessionLog`` per session and calls ``write`` once per turn.
+The REPL (``nl_shell.repl``) makes one ``SessionLog`` for each session and calls ``write``
+once per turn, and once per model request of an ``@@`` goal.
 
 One line of the log is one JSON object in one of two forms:
 

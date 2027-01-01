@@ -14,6 +14,7 @@ from nl_shell import (
     os_release,
     prompts,
     render,
+    session_log,
     targets,
     teacher_client,
 )
@@ -97,10 +98,18 @@ def main(
     )
     status_lines = tuple(_constant(line) for line in lines)
     authority = _execution_authority(selection.target)
+    # Every session is logged under $XDG_STATE_HOME/nl-shell/sessions/ (ADR-0020, spec
+    # session-log/v2). Making the writer touches no disk: the first record creates the
+    # file. No config key or flag turns the log off; none is specified.
+    log = session_log.SessionLog
     # The shipped assessment-only CLI has no reason to spawn bash.
     if authority is None:
         return Repl.interactive(
-            status_lines=status_lines, backend=client, prompts=loaded, target_id=selection.target.id
+            status_lines=status_lines,
+            backend=client,
+            prompts=loaded,
+            target_id=selection.target.id,
+            log=log,
         ).run()
     # The target says which sudo it has, and so how the session's sudo prompt is printed.
     session = Session.start(sudo_implementation=selection.target.sudo_implementation)
@@ -112,6 +121,7 @@ def main(
             target_id=selection.target.id,
             session=session,
             authority=authority,
+            log=log,
         ).run()
     finally:
         session.close()

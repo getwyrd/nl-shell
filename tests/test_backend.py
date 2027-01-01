@@ -234,7 +234,9 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
 
     scripted_lines = scripted(*lines)
 
-    def interactive(cls, status_lines=(), *, backend=None, prompts=None, target_id=None):
+    def interactive(cls, status_lines=(), *, backend=None, prompts=None, target_id=None,
+                    log=None):
+        # `log` is the session-log writer the CLI hands over (#18); this REPL writes none.
         started.repl = True
         return Repl(read, out, status_lines, backend=stub, prompts=prompts, target_id=target_id)
 

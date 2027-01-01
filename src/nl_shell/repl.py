@@ -1,15 +1,33 @@
-"""The read-eval loop and the exact-source gate, review and submission boundary."""
+"""The read-eval loop and the exact-source gate, review and submission boundary.
+
+The loop also keeps the session log (spec ``session-log/v2``). While a turn runs, the REPL
+collects its facts in a ``_Facts``; when the turn ends it hands them to the session's
+``nl_shell.session_log.SessionLog``, which checks every text and writes one line. An
+``@@`` goal gets one record per model request. A ``Repl`` built without ``log`` writes
+nothing.
+"""
 
 from __future__ import annotations
 
-import json
 import shutil
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol, TextIO
 
-from nl_shell import agent, confirm, gate, input_modes, proposal, render, secret_filter, state_block
+from nl_shell import (
+    agent,
+    confirm,
+    gate,
+    input_modes,
+    proposal,
+    render,
+    secret_filter,
+    session_log,
+    state_block,
+)
 from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.reader import StateItem
@@ -54,6 +72,13 @@ REASON_TEXT = {
 }
 CLARIFY = "The model needs more from you before it can propose a command: {reason}."
 REFUSE = "The model will not propose a command for this: {reason}."
+# Said once, when the session log cannot be written. The session goes on without a log.
+# The reason is the writer's own message, or one of the two fixed texts below; it is cut
+# to LOG_REASON_CHARS characters.
+LOG_STOPPED = "This session is no longer logged ({reason})."
+LOG_REASON_CHARS = 200
+LOG_BROKEN = "the turn's record could not be built"
+LOG_NOT_STARTED = "the log writer could not be started"
 
 
 def show_proposal(result: object, *, width: int = 80) -> str:
@@ -154,6 +179,44 @@ class Decision:
         )
 
 
+@dataclass
+class _Facts:
+    """What the session-log record of one turn will hold, collected while the turn runs
+    (spec ``session-log/v2`` §2). An ``@@`` goal fills one for each model request."""
+
+    ts: datetime  # when the turn, or the ``@@`` step, started
+    mode: str
+    text: str  # the line as the user typed it
+    # What the secret filter is asked with when the record is checked: the session's home,
+    # its cwd when the turn started, and the target's sensitive locations. This is the
+    # context the turn's state block is built with. None: no text can be checked.
+    where: secret_filter.Context | None = None
+    # The state items of the request whose answer the record holds, as they were sent.
+    context: tuple[session_log.ContextItem, ...] = ()
+    proposal: proposal.Command | proposal.Answer | None = None
+    clean_room: bool = False
+    gate: gate.Result | None = None  # the verdict for the last command assessed
+    decision: str = "none"
+    final: str | None = None  # the text handed to the session
+    final_by_user: bool = False
+    result: CommandResult | None = None
+    secret_output: bool = False
+    sudo_cache_warm: bool = False
+    # Monotonic times: when the first confirm or stage prompt was put to the user, and
+    # when the last answer to one came back.
+    asked: float | None = None
+    answered: float | None = None
+    # Only the omitted record may be written: a scrub failed in this turn, or a context
+    # item is not one the log can name.
+    filter_failed: bool = False
+
+    @property
+    def confirm_ms(self) -> int | None:
+        if self.asked is None or self.answered is None:
+            return None
+        return max(0, int((self.answered - self.asked) * 1000))
+
+
 def _handoff(decision: Decision) -> dict[str, Approval]:
     """What the session is told about a command the gate classed privileged: the gate's
     own result, bound to the text it was given for (ADR-0015 point 1). The session lets a
@@ -166,7 +229,10 @@ def _handoff(decision: Decision) -> dict[str, Approval]:
 
 
 class Repl:
-    """One REPL session. ``read`` returns the next line or raises EOFError."""
+    """One REPL session. ``read`` returns the next line or raises EOFError.
+
+    ``log`` makes the session's log writer (``nl_shell.session_log.SessionLog``) when
+    ``run`` starts. Without it the session is not logged."""
 
     def __init__(
         self,
@@ -183,6 +249,7 @@ class Repl:
         agent_cleanup: AgentCleanup | None = None,
         keep_credentials: bool = False,
         inventory: Callable[[], state_block.Inventory] | None = None,
+        log: Callable[[], session_log.SessionLog] | None = None,
     ) -> None:
         if backend is not None and prompts is None:
             raise ValueError("a Repl with a backend needs the prompts to build its input")
@@ -215,6 +282,14 @@ class Repl:
         self._locations: object = _UNREAD
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
+        # The session log. `log` makes the writer when `run` starts (the shipped CLI
+        # passes `session_log.SessionLog`); `run` closes it on every way out. Without
+        # `log`, and after the writer failed once, nothing is written.
+        self._open_log = log
+        self._log: session_log.SessionLog | None = None
+        # The facts of the turn in progress. Between turns it is a blank that is never
+        # written.
+        self._turn = _Facts(datetime.now(timezone.utc), session_log.input_mode(None), "")
 
     @classmethod
     def interactive(
@@ -226,6 +301,7 @@ class Repl:
         prompts: Prompts | None = None,
         session: Session | None = None,
         authority: Authority | None = None,
+        log: Callable[[], session_log.SessionLog] | None = None,
     ) -> "Repl":
         from prompt_toolkit import PromptSession
 
@@ -240,10 +316,27 @@ class Repl:
             session=session,
             authority=authority,
             edit=lambda source: reader.prompt(EDIT_PROMPT, default=source),
+            log=log,
         )
 
     def run(self) -> int:
-        """Loop until an exit command or end of input. Returns the exit status."""
+        """Loop until an exit command or end of input. Returns the exit status.
+
+        One call is one session for the log: it gets one file, created when the first
+        record is written, and the writer is closed on every way out."""
+        if self._open_log is not None:
+            try:
+                self._log = self._open_log()
+            except Exception:
+                self._stop_logging(LOG_NOT_STARTED)
+        try:
+            return self._loop()
+        finally:
+            log, self._log = self._log, None
+            if log is not None:
+                log.close()
+
+    def _loop(self) -> int:
         while True:
             try:
                 line = self._read(PROMPT)
@@ -257,14 +350,120 @@ class Repl:
                 continue
             if input_modes.is_exit(text):
                 return 0
+            prefixed = input_modes.parse(text)
+            mode = session_log.input_mode(None if prefixed is None else prefixed.mode)
+            self._turn = self._begin(mode, line)
             try:
-                self._say(self._reply(text))
+                try:
+                    reply = self._reply(text)
+                finally:
+                    # The record is written before the reply is shown, and also when the
+                    # turn ends in an exception.
+                    self._log_turn()
+                self._say(reply)
             except _AgentCleanupFailed:
                 self._say(AGENT_CLEANUP_FAILED)
                 return 1
 
     def _say(self, text: str) -> None:
         print(render.escape(text), file=self._out)
+
+    # --- the session log ----------------------------------------------------------------
+
+    def _begin(self, mode: str, text: str) -> _Facts:
+        """New facts for a turn, or for the next step of an ``@@`` goal, that starts now."""
+        where = None
+        session = self._session
+        if self._log is not None and session is not None:
+            try:
+                env, _ = self._filter_facts(session)
+                where = self._filter_context(self._cwd(session), env)
+            except Exception:
+                where = None  # the record of this turn will be the omitted one
+        return _Facts(datetime.now(timezone.utc), mode, text, where)
+
+    def _sent(self, items: Sequence[StateItem]) -> None:
+        """Note the state items of the request that is about to be made. The record holds
+        the answer of the turn's last request, so what an earlier one led to is dropped."""
+        turn = self._turn
+        context = []
+        for item in items:
+            kind = state_block.kind(item.text)
+            if kind is None:
+                # Not an item the state block makes. The log cannot say which rules its
+                # text is checked with, so the turn gets the omitted record.
+                turn.filter_failed = True
+                kind = "unknown"
+            context.append(session_log.ContextItem(kind, item.label, item.text))
+        turn.context = tuple(context)
+        turn.proposal = None
+        turn.gate = None
+
+    def _ask(self, prompt: str) -> str:
+        """Read the answer to a confirm or stage prompt, and note when the first one was
+        asked and when the last answer came (``confirm_ms``)."""
+        turn = self._turn
+        if turn.asked is None:
+            turn.asked = time.monotonic()
+        try:
+            return self._read(prompt)
+        finally:
+            turn.answered = time.monotonic()
+
+    def _log_turn(self) -> None:
+        """Hand the facts of the turn to the session log. The writer checks every text in
+        them and writes the full record or the omitted one.
+
+        The filter context is the one of the turn's start, and the seed set is the
+        session's as it is now, with what this turn's output added. Without a context
+        (no session, no readable cwd, no target) no text can be checked, so the turn is
+        handed over as one whose filter failed.
+
+        A failure never ends the session: see ``_stop_logging``."""
+        log, turn = self._log, self._turn
+        if log is None:
+            return
+        result = turn.result
+        facts = session_log.Turn(
+            ts=turn.ts,
+            mode=turn.mode,
+            text=turn.text,
+            context=turn.context,
+            proposal=turn.proposal,
+            clean_room=turn.clean_room,
+            gate=turn.gate,
+            decision=turn.decision,
+            final=turn.final,
+            final_by_user=turn.final_by_user,
+            result=result,
+            passthrough=getattr(result, "passthrough", False) is True,
+            sudo_cache_warm=turn.sudo_cache_warm,
+            secret_output=turn.secret_output,
+            confirm_ms=turn.confirm_ms,
+            filter_failed=turn.filter_failed or turn.where is None,
+        )
+        try:
+            log.write(
+                facts,
+                filter_context=turn.where,  # type: ignore[arg-type]
+                seeds=self._seeds,
+            )
+        except session_log.SessionLogError as exc:
+            self._stop_logging(str(exc))
+        except Exception:
+            # Facts the writer refuses are a mistake in this module. The session must not
+            # end for it, and the user must learn that the log has stopped.
+            self._stop_logging(LOG_BROKEN)
+
+    def _stop_logging(self, reason: str) -> None:
+        """Say once, in one line, that the session is no longer logged, and write no more
+        in this session. ``reason`` may name a directory: it is folded to one line, cut
+        and escaped."""
+        log, self._log = self._log, None
+        if log is not None:
+            log.close()
+        reason = " ".join(reason.removeprefix("session log: ").split())[:LOG_REASON_CHARS]
+        self._say(LOG_STOPPED.format(reason=render.escape(reason, one_line=True)))
 
     def _reply(self, text: str) -> str:
         """The reply for one stripped, non-blank, non-exit line."""
@@ -299,6 +498,7 @@ class Repl:
                     assessment = replace(
                         assessment, verdict=replace(verdict, cls=label)
                     )
+                self._turn.gate = assessment.verdict
                 return Decision(
                     source,
                     assessment,
@@ -311,7 +511,15 @@ class Repl:
         assessment = confirm.Assessment(
             gate.classify(source, origin=origin, label=label, target_id=self._target_id)
         )
+        self._turn.gate = assessment.verdict
         return Decision(source, assessment)
+
+    def _rejected(self, decision: Decision) -> str:
+        """The reply for a command that is not reviewed. The record says ``rejected`` only
+        if the gate rejected it; a class the REPL does not know is refused without that."""
+        if decision.assessment.verdict.rejected:
+            self._turn.decision = "rejected"
+        return REJECTED
 
     def _review(
         self,
@@ -324,8 +532,10 @@ class Repl:
         on_run: Callable[[CommandResult, Decision], None] | None = None,
         sudo_warm: bool = False,
     ) -> str:
+        turn = self._turn
+        original = decision.source
         if decision.rejected:
-            return REJECTED
+            return self._rejected(decision)
         if still_current is not None and not still_current():
             return AUTHORITY_UNAVAILABLE
         width = shutil.get_terminal_size().columns
@@ -347,9 +557,11 @@ class Repl:
                     return TOO_NARROW
                 self._say("\n".join(("Staged proposal (read-only)", *rows)))
                 try:
-                    if self._read(STAGE_PROMPT) != "y":
-                        return DECLINED
+                    staged_reply = self._ask(STAGE_PROMPT)
                 except (EOFError, KeyboardInterrupt):
+                    staged_reply = None
+                if staged_reply != "y":
+                    turn.decision = "declined"
                     return DECLINED
         else:
             if untrusted:
@@ -374,7 +586,9 @@ class Repl:
                 return current.assessment
 
             def read_review(prompt: str) -> str | confirm.Action:
-                reply = self._read(prompt)
+                # A confirm is shown: the record keeps the cache state it was shown with.
+                turn.sudo_cache_warm = sudo_warm is True
+                reply = self._ask(prompt)
                 if reply == "edit" and reply != current.assessment.operand:
                     return confirm.Action.EDIT
                 return reply
@@ -392,6 +606,13 @@ class Repl:
             )
             decision = current
         if approved is None or approved != decision.source:
+            # Only a confirm ends here. For the record (spec `session-log/v2` §2.4): the
+            # gate rejected the text the turn ended on, or a confirm was put to the user
+            # and not approved, or neither.
+            if decision.assessment.verdict.rejected:
+                turn.decision = "rejected"
+            elif turn.asked is not None:
+                turn.decision = "declined"
             return DECLINED
         session = decision.session
         if (
@@ -401,12 +622,32 @@ class Repl:
             or (still_current is not None and not still_current())
         ):
             return AUTHORITY_UNAVAILABLE
+        verdict = decision.assessment.verdict
+        # From here the text counts as submitted. A verdict without the output label is
+        # read as secret, as in `_record`.
+        sent = "ran" if approved == original else "edited"
+        turn.final = approved
+        turn.final_by_user = candidate is None or approved != candidate.command
+        turn.secret_output = getattr(verdict, "output_label", state_block.SECRET) is not None
         try:
             result = session.run(approved, terminal=decision.terminal, **_handoff(decision))
-        except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
+        except CommandRefused:
+            # The session refused the text before it wrote anything: nothing was submitted.
+            turn.final, turn.final_by_user, turn.secret_output = None, False, False
             return "Command submission did not complete."
+        except (SessionError, OSError, KeyboardInterrupt):
+            # Submitted, and no done record came back. The record keeps the text and the
+            # decision of a command that was sent, with no sequence number and no status.
+            # Whether bash got the text is not known here: the session raises the same
+            # errors before the paste and after it.
+            turn.decision = sent
+            return "Command submission did not complete."
+        turn.result = result
         if not result.ran:
+            # The done record says that nothing ran, so there was no output either.
+            turn.secret_output = False
             return "No command ran."
+        turn.decision = sent
         self._record(
             session, approved, result, decision.assessment.verdict, typed=candidate is None
         )
@@ -440,6 +681,13 @@ class Repl:
         home = env.get("HOME") if env is not None else None
         return state_block.context_for(cwd, home, self._locations)  # type: ignore[arg-type]
 
+    @staticmethod
+    def _cwd(session: Session) -> str | None:
+        """The working directory of ``session``'s bash, or None when it cannot be read."""
+        return state_block.read_cwd(
+            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
+        )
+
     def _record(
         self,
         session: Session,
@@ -454,9 +702,7 @@ class Repl:
         Its output is scrubbed and cut here; the captured bytes are not kept. Output that
         ``verdict`` labels ``secret`` is not read at all."""
         env, seeds = self._filter_facts(session)
-        cwd = state_block.read_cwd(
-            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
-        )
+        cwd = self._cwd(session)
         kept, self._seeds = state_block.keep_output(
             result.output,
             truncated=result.output_truncated,
@@ -465,6 +711,8 @@ class Repl:
             context=self._filter_context(cwd, env),
             seeds=seeds,
         )
+        if kept.filter_failed:
+            self._turn.filter_failed = True
         self._last = state_block.LastCommand(source, typed, result.status, kept)
 
     def _state_items(self) -> Sequence[StateItem]:
@@ -475,9 +723,7 @@ class Repl:
         if session is None:
             return ()
         env, seeds = self._filter_facts(session)
-        cwd = state_block.read_cwd(
-            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
-        )
+        cwd = self._cwd(session)
         if self._host is None and state_block.env_candidates(env):
             try:
                 self._host = self._inventory()
@@ -506,6 +752,7 @@ class Repl:
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
             messages = prompts.build(self._prompts, request, state=state_block.render(items))
             self._last_input = messages
+            self._sent(items)
             try:
                 raw = self._backend.complete(messages)
             except BackendError as exc:
@@ -513,6 +760,8 @@ class Repl:
             except KeyboardInterrupt:
                 return REQUEST_CANCELLED
             candidate = proposal.parse(raw)
+            if isinstance(candidate, (proposal.Command, proposal.Answer)):
+                self._turn.proposal = candidate
             if not isinstance(candidate, proposal.Command):
                 return show_proposal(candidate)
             decision = self._assess(candidate.command, origin="proposal", label=candidate.risk)
@@ -520,10 +769,11 @@ class Repl:
                 if not decision.current or decision.assessment.verdict.cls not in RANK:
                     return AUTHORITY_UNAVAILABLE
                 if decision.rejected:
-                    return REJECTED
+                    return self._rejected(decision)
                 if decision.assessment.verdict.cls == "privileged":
                     # The next request cannot enter this branch: no untrusted items remain.
                     items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                    self._turn.clean_room = True
                     continue
             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
 
@@ -596,7 +846,7 @@ class Repl:
         from nl_shell.backend import BackendError
 
         loaded = replace(loaded, system=f"{loaded.system}\n\n{agent.INSTRUCTION}")
-        state = ""
+        items: tuple[StateItem, ...] = ()
         for step in range(agent.STEP_LIMIT):
             if not live():
                 return AUTHORITY_UNAVAILABLE
@@ -605,13 +855,21 @@ class Repl:
             def still_current() -> bool:
                 return live() and session.snapshot is snapshot
 
-            messages = prompts.build(loaded, request, state=state)
+            if step:
+                # One record per model request (spec `session-log/v2` §5.4): the step
+                # before this one is written, and this one starts its own.
+                self._log_turn()
+                self._turn = self._begin(self._turn.mode, self._turn.text)
+            messages = prompts.build(loaded, request, state=state_block.render(items))
             self._last_input = messages
+            self._sent(items)
             try:
                 raw = backend.complete(messages, schema=agent.SCHEMA)
             except BackendError as exc:
                 return backend_failure(exc)
             candidate = agent.parse(raw)
+            if isinstance(candidate, (proposal.Command, proposal.Answer)):
+                self._turn.proposal = candidate
             if isinstance(candidate, agent.Stop):
                 return "Agent loop stopped."
             if not isinstance(candidate, proposal.Command):
@@ -643,8 +901,8 @@ class Repl:
                 return reply
             self._say(reply)
             if step + 1 < agent.STEP_LIMIT:
-                state = json.dumps(
-                    [{"label": "trusted", "text": f"Last command exit status: {result.status}"}]
+                items = (
+                    StateItem("trusted", f"{state_block.STATUS_PREFIX}{result.status}"),
                 )
         return f"Agent loop reached the {agent.STEP_LIMIT}-step limit."
 
