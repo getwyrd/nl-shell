@@ -554,10 +554,18 @@ def test_the_account_list_is_read_one_at_a_time_and_to_a_limit(monkeypatch):
     monkeypatch.setattr(ownership, "ACCOUNTS_MAX", 50)
     libc = FakeLibc(endless())
     assert not ownership.group_is_own(1000, 1000)
-    assert len(read) == 50 and libc.calls == ["set", "end"]
+    assert len(read) == 51 and libc.calls == ["set", "end"]  # the one past the limit is not used
     with pytest.raises(OSError) as raised:
         list(ownership._accounts())
     assert raised.value.errno == errno.E2BIG
+    # A list of exactly the limit is read whole; one more account is too many.
+    exact = [(0, 0)] + [(1000, 1000)] * 49
+    libc = FakeLibc(exact)
+    assert list(ownership._accounts()) == exact
+    libc = FakeLibc(exact)
+    assert ownership.group_is_own(1000, 1000)
+    libc = FakeLibc([*exact, (1000, 1000)])
+    assert not ownership.group_is_own(1000, 1000)
 
 
 def test_a_link_on_the_way_to_the_command_policy_counts(tmp_path, trusted_commands, monkeypatch):

@@ -115,7 +115,7 @@ def _accounts() -> Iterator[tuple[int, int]]:
     libc.getpwent.restype = ctypes.POINTER(_Passwd)
     libc.setpwent()
     try:
-        for _ in range(ACCOUNTS_MAX):
+        for read in range(ACCOUNTS_MAX + 1):
             ctypes.set_errno(0)
             entry = libc.getpwent()
             if not entry:
@@ -123,8 +123,9 @@ def _accounts() -> Iterator[tuple[int, int]]:
                 if failed not in (0, errno.ENOENT):
                     raise OSError(failed, "the user database was not read to its end")
                 return
+            if read == ACCOUNTS_MAX:  # one more than the limit: exactly the limit is read whole
+                raise OSError(errno.E2BIG, "the user database lists too many accounts")
             yield entry.contents.pw_uid, entry.contents.pw_gid
-        raise OSError(errno.E2BIG, "the user database lists too many accounts")
     finally:
         libc.endpwent()
 
