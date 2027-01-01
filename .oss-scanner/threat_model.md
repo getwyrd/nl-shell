@@ -195,6 +195,15 @@ Trusted:
   target without fallback, and deny live read-only eligibility if verification fails.
   Eligibility still requires the complete gate and a reviewed execution environment.
   Current checkout selection and assessment do not establish or require this trust.
+  What the gate verifies today (spec `policy-gate/v1` §6.5, #12), on every call and before it
+  uses the contents: for `commands.toml`, `allowlist.toml` and `sensitive.toml`, the file, every
+  directory from `/` down to it, and every symbolic link on the way with the directory that
+  holds it. A file that an account other than root and the gate's own user could write or
+  replace is treated as missing, with a reason. That is enough to assess from a checkout.
+  A command can only be `read-only` when all of it is root's alone: owned by root, with no
+  write permission for a group or for others. Not verified yet: that the folder is the
+  installed package's `targets/` root (#48, #50), and `target.toml`, the target prompts and
+  the conformance inputs, none of which changes a class today (#192 for `target.toml`).
 
 ## What must hold
 
@@ -783,13 +792,54 @@ Trusted:
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12). `grep` and `tr` are on the shipped allowlist with
-  flags only (#12). GNU grep reads what follows its first operand as files when `POSIXLY_CORRECT`
+  `grep` and `tr` are on the shipped allowlist with flags only (#12). GNU grep reads what follows
+  its first operand as files when `POSIXLY_CORRECT`
   is set, so an option with a value could name a file that the file-type check does not see; the
   entry therefore has none, and a file named like a flag (`-n`) is still read unchecked in that
   mode. §7 does not compare that variable with the baseline. `jq` stays off the list: its filter
   can read the environment and any `.json` file by a path inside the filter, which the gate does
   not read.
+
+  Who can change the policy files is checked (spec §6.5, #12). The tests
+  (`tests/test_gate_policy_ownership.py`) build real files and folders in a temporary directory,
+  set their modes and read the gate's result. They check that:
+  - a policy file that its group or others can write, or one with an access control list, is not
+    used, and neither is one below a folder that they can write, at any depth;
+  - a sticky shared folder such as `/tmp` may be above the policy but may not hold it;
+  - a link is followed to the end, and the folder that holds the link counts too, also when
+    the link is on the way to the shipped `targets` folder that holds `commands.toml`;
+  - a file that is swapped between the check and the read is not used;
+  - the result is the one for a missing file (no allowlist match, sensitive locations
+    unavailable, decision C for `commands.toml`) and names the file and the failing part of the
+    path, with control characters escaped;
+  - with a live step that clears a candidate, a policy that is not root's alone still gives
+    `mutating`.
+
+  Limits of this check. Three cases need root to build, so the tests patch them in: a file of
+  another user (the gate's user ID is patched), a group with other members (the answer of the
+  user database is patched), and a policy that is root's alone. A group that others can write
+  through is accepted when the user database shows no other account in it. That holds the
+  members the database can list: a directory service that does not enumerate its users, or a
+  group password, is not seen. The answer is kept for one second. The gate waits at most
+  100 ms for it and asks in a worker thread, so a directory service that is slow or down
+  cannot hold a command. Until it answers in time, the group counts as one with other members
+  and the policy file as missing: every command needs a confirm, and is decision C when the
+  file is `commands.toml`. While a lookup hangs, no second one is started. An answer that
+  comes late changes no result that was already given and serves later calls only within
+  its one second. The tests hold a patched lookup back and check this, and that the waiting
+  thread does not keep the process from exiting. They reach no real directory service. The
+  accounts are listed through `ctypes` (`getpwent`), because Python's `pwd.getpwall` keeps
+  the interpreter lock while libc waits and no deadline could hold. `getpwent` gives a null
+  pointer at the end of the list and on an error; the gate reads `errno` to tell them apart
+  and takes a list that broke off, or one longer than 65,536 accounts, as a failed lookup.
+  One case it cannot tell apart: glibc leaves `ENOENT` at the ordinary end, and also when a
+  service named in `nsswitch.conf` is not running, so the accounts of a directory service
+  that is down at that moment are not seen. The tests give libc's answers through a
+  stand-in. Only the write bits, the
+  owner and an access control list are read, so a mount that maps owners differently, or a file
+  system without these semantics, is judged by what `lstat` reports. Where `/` does not belong
+  to root in the gate's view (some user-namespace sandboxes), every policy file fails and the
+  gate rejects everything.
 
   The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
   step raises a class, names the location and sets the `secret` label. The state block keeps
@@ -1106,7 +1156,9 @@ The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary c
 the gate, with fake credentials, links, a FIFO and a socket in them. What the gate is told of
 `/dev`, `/proc` and `/etc` comes from a stand-in for `lstat` and `readlink`, not from the machine
 that runs the suite. One test, behind the `vm` marker, compares that stand-in with the reference
-VM.
+VM. The policy-ownership tests
+(`tests/test_gate_policy_ownership.py`) change the modes of their own temporary files only;
+they need no root and read no account of the host.
 The state-block tests (`tests/test_state_block.py`) drive the REPL with the same stub, a fake
 session and fixture authority, and read the state out of the recorded model request and out of
 `:context`. The session's cwd is a link in a `proc` tree under a temporary directory; a command
