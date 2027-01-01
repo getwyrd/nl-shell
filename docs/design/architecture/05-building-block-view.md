@@ -118,5 +118,6 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
-| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is logged | built library; nothing calls it yet (state block #11, session log #18) |
+| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is logged | built library; only `nl_shell.session_log` calls it, and the REPL calls neither yet (state block #11, session log #18) |
+| `nl_shell.session_log` | Session log writer (spec `session-log/v2`, ADR-0030 §4): builds one record per turn, checks every text in it with the secret filter, and appends the full record or the metadata-only record to a private file under `$XDG_STATE_HOME/nl-shell/sessions/` | built; the REPL does not call it yet, so no log is written (second slice of #18) |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |
