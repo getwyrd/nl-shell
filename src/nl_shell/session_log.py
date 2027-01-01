@@ -84,6 +84,7 @@ VERSION = 2
 INPUT_MODES = ("plain", "raw", "ask", "one", "agent", "meta")
 DECISIONS = ("ran", "edited", "declined", "rejected", "none")
 _SUBMITTED = ("ran", "edited")  # the decisions of a text that was submitted to the session
+_NO_COMMAND_MODES = ("ask", "meta")  # the input modes whose turn holds no command
 LABELS = ("trusted", "local-reference", "untrusted")
 # The context kinds whose value came out of the secret filter's scrub: captured output and
 # the collected environment. Their values are checked as "derived" text.
@@ -419,6 +420,8 @@ def _full_fault(record: dict[str, Any]) -> str | None:
         return "final"
     if record["seq"] is not None and not submitted:
         return "decision"
+    if entered["mode"] in _NO_COMMAND_MODES and decision != "none":
+        return "decision"  # a `?` line and a `:` line submit nothing (spec §5 rule 3)
     for key in ("clean_room", "final_by_user", "sudo_cache_warm"):
         if not isinstance(record[key], bool):
             return key

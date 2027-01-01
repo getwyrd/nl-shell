@@ -247,6 +247,23 @@ def test_a_record_that_says_a_command_ran_holds_the_text_and_one_with_a_seq_says
         assert module.parse_line(module.encode({**record, "decision": decision})) is None
 
 
+@pytest.mark.parametrize("mode", ["ask", "meta"])
+def test_a_question_or_a_meta_line_holds_no_decision(state, mode):
+    """A `?` line and a `:` line are turns with the decision `none` (spec §5 rule 3)."""
+    module = session_log()
+    record, _ = log_one(turn("what is this", mode=mode))
+    assert record["decision"] == "none"
+    for decision in ("ran", "edited", "declined", "rejected"):
+        final = "ls" if decision in ("ran", "edited") else None
+        result = command_result() if final else None
+        with pytest.raises(ValueError, match="`decision`"):
+            module.build(turn("what is this", mode=mode, decision=decision, final=final,
+                              result=result),
+                         filter_context=filter_context(), seeds=seeds_of())
+    ran = {**record, "decision": "ran", "final": "ls", "seq": 4, "exit": 0, "pipestatus": [0]}
+    assert module.parse_line(module.encode(ran)) is None
+
+
 def test_the_fields_of_a_confirmed_proposal_are_written_as_given(state):
     from nl_shell import proposal
 
