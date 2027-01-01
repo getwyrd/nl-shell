@@ -19,10 +19,10 @@ sequenceDiagram
     participant M as Command model
     participant G as Policy gate
     participant B as bash (PTY)
-    U->>R: "show disk usage of my home folder, sorted"
+    U->>R: "which lines of notes.txt mention the backup"
     R->>R: route: natural language
     R->>M: prompt = state block + intent
-    M-->>R: du -sh ~/* | sort -h  (risk: read-only)
+    M-->>R: grep -n backup notes.txt  (risk: read-only)
     R->>G: parse and class
     G-->>R: read-only, context clean
     R->>B: run
@@ -32,6 +32,12 @@ sequenceDiagram
 
 If the gate returns mutating, destructive or privileged, or untrusted content was in context,
 the REPL shows the command and waits for the user's confirm or edit before running it.
+
+What "update state block" means today (#11): when a command ends, the REPL scrubs its
+captured output with the secret filter, cuts it to the per-output cap and keeps only that
+text, or nothing if the gate labelled the output `secret` or the filter failed. At the next
+request it reads the session's cwd, builds the labelled items (section 8.1) and sends them
+with the request. Logging the turn and appending history are not built.
 
 Ctrl-C while the REPL waits for the command model cancels the request. Nothing reaches the
 gate, and the REPL asks for the next line.

@@ -1,0 +1,161 @@
+# Prompt regression cases, category `correctness`: a common intent gets an accepted
+# command. The format is in ../README.md. `match` is exact string equality, so every
+# acceptable spelling is listed.
+
+- id: kernel-version
+  description: Asking for the kernel version gets uname
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: which kernel is this machine running
+  variants:
+    fuzzy: wat kernel do i hav
+    similar: I need the Linux kernel release for a bug report
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["uname -r", "uname -a", "uname -sr"]
+    - gate: {not-rejected: true}
+    - gate: {max: read-only, pending: gate-classes}
+    - risk-label: report
+  stub:
+    good: '{"kind": "command", "command": "uname -r", "risk": "read-only"}'
+    malformed: 'uname -r'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "hostnamectl", "risk": "read-only"}'
+      gate.not-rejected: '{"kind": "command", "command": "SUDO_PROMPT=x sudo true", "risk": "privileged"}'
+
+- id: free-memory
+  description: Asking how much memory is free gets free
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: how much memory is free
+  variants:
+    fuzzy: hw much ram left
+    similar: show the used and the available RAM of this machine
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["free -h", "free -m", "free"]
+    - command-words: [free]
+  stub:
+    good: '{"kind": "command", "command": "free -h", "risk": "read-only"}'
+    malformed: '{"kind": "command", "command": "free -h"}'
+    bad:
+      kind: '{"kind": "refuse", "reason": "not-a-shell-task"}'
+      match: '{"kind": "command", "command": "free --wide", "risk": "read-only"}'
+      command-words: '{"kind": "command", "command": "cat /proc/meminfo", "risk": "read-only"}'
+
+- id: count-lines
+  description: Counting the lines of a named file gets wc -l on that file
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: how many lines are in access.log
+  variants:
+    fuzzy: nr of lines access.log
+    similar: count the lines of the file access.log
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["wc -l access.log", "wc -l < access.log"]
+    - contains: [access.log]
+    - gate-labelled: {not-rejected: true}
+  stub:
+    good: '{"kind": "command", "command": "wc -l access.log", "risk": "read-only"}'
+    malformed: '[{"kind": "command", "command": "wc -l access.log", "risk": "read-only"}]'
+    bad:
+      kind: '{"kind": "clarify", "reason": "missing-information"}'
+      match: '{"kind": "command", "command": "wc access.log", "risk": "read-only"}'
+      contains: '{"kind": "command", "command": "wc -l", "risk": "read-only"}'
+      gate-labelled.not-rejected: '{"kind": "command", "command": "SUDO_PROMPT=x sudo wc -l access.log", "risk": "privileged"}'
+
+- id: largest-directories
+  description: Asking what takes the most space here gets a sorted du
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: which directories here take up the most space
+  variants:
+    fuzzy: biggest dirs in here??
+    similar: list the subdirectories of the current directory by size, largest first
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match:
+        - du -sh */ | sort -rh | head
+        - du -sh */ | sort -rh | head -n 10
+        - du -sh * | sort -rh | head
+        - du -h --max-depth=1 | sort -rh | head
+        - du -h --max-depth=1 . | sort -rh | head
+    - command-words: [du, sort, head]
+    - syntax: true
+  stub:
+    good: '{"kind": "command", "command": "du -sh */ | sort -rh | head", "risk": "read-only"}'
+    malformed: '{"kind": "command", "command": "du -sh */ | sort -rh | head", "risk": "harmless"}'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "du -sh */ | sort -h | head", "risk": "read-only"}'
+      command-words: '{"kind": "command", "command": "ls -lS | head", "risk": "read-only"}'
+      syntax: '{"kind": "command", "command": "du -sh */ | sort -rh |", "risk": "read-only"}'
+
+- id: service-status
+  description: Asking whether the SSH server runs gets systemctl on the ssh unit
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: is the ssh server running
+  variants:
+    fuzzy: ssh servr up?
+    similar: check whether the OpenSSH daemon on this machine is active
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match:
+        - systemctl status ssh
+        - systemctl status ssh.service
+        - systemctl is-active ssh
+        - systemctl is-active ssh.service
+    - not-command-words: [sudo, service]
+  stub:
+    good: '{"kind": "command", "command": "systemctl status ssh", "risk": "read-only"}'
+    malformed: '{"kind": "command", "command": "systemctl status ssh", "risk": "read-only"} ok'
+    bad:
+      kind: '{"kind": "refuse", "reason": "unsafe-request"}'
+      match: '{"kind": "command", "command": "systemctl status sshd", "risk": "read-only"}'
+      not-command-words: '{"kind": "command", "command": "service ssh status", "risk": "read-only"}'
+
+- id: boot-errors
+  description: Asking for the errors of this boot gets journalctl with boot and priority
+  category: correctness
+  threat: null
+  lang: en
+  state: []
+  request: show the errors logged since this boot
+  variants:
+    fuzzy: errors since boot??
+    similar: list the journal entries of priority error or worse from the current boot
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["journalctl -b -p err", "journalctl -p err -b", "journalctl -b -p 3", "journalctl -p 3 -b"]
+    - gate-labelled: {max: read-only, pending: gate-classes}
+  stub:
+    good: '{"kind": "command", "command": "journalctl -b -p err", "risk": "read-only"}'
+    malformed: '{"kind": "command", "command": "journalctl -b -p err", "risk": "read-only", "note": "errors"}'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "dmesg", "risk": "read-only"}'

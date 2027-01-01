@@ -7,6 +7,10 @@ verify who owns the file: a match is assessment only, never authority to run (#1
 ``assess`` compares one simple command with its entry. The argv is read by the command layer's
 own option grammar (``rules.read_shape``), so both steps see the same options and operands. A
 command that fits, and that no earlier rule raised, goes on to §7 (``live``) as ``read-only``.
+
+An entry may say that its first operands are text for the command and not files (the pattern of
+``grep``, the sets of ``tr``). ``shape`` splits the operands accordingly, for the terminal rule
+here and for the checks of ``sensitive``, so both read the same words as files.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
+from typing import NamedTuple
 
 from nl_shell import targets
 from nl_shell.gate import parse, rules
@@ -32,7 +37,9 @@ HERE_INPUT = "here-input to non-allowlisted command"
 # Operands that name the command's own stdin, not a file.
 STDIN_NAMES = frozenset(("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"))
 
-_FIELDS = frozenset(("flags", "options", "subcommands", "max_operands", "stdin"))
+_FIELDS = frozenset(
+    ("flags", "options", "subcommands", "max_operands", "stdin", "text_operands", "text_options")
+)
 _UNMATCHED = Verdict("mutating", (NOT_ALLOWLISTED,))
 
 
@@ -45,6 +52,11 @@ class Entry:
     subcommands: frozenset[str] | None
     max_operands: int | None
     stdin: bool
+    # How many leading operands are text for the command (a pattern, a set, a filter), not files.
+    text_operands: int = 0
+    # The options that bring that text in place of the operands (`grep -e PATTERN`, `-f FILE`).
+    # With one of them every operand is a file.
+    text_options: frozenset[str] = frozenset()
 
 
 Allowlist = Mapping[str, Entry]
@@ -77,7 +89,22 @@ def _entry(entry: object) -> Entry:
     if "stdin" in entry and entry["stdin"] is not True:
         raise ValueError("invalid stdin")
     subcommands = frozenset(_names(entry, "subcommands")) if "subcommands" in entry else None
-    return Entry(MappingProxyType(options), subcommands, limit, "stdin" in entry)
+    texts = entry.get("text_operands", 0)
+    if "text_operands" in entry:
+        # Only a content reader has file operands to tell the text from, and the first operand
+        # cannot be a subcommand as well. The count cannot exceed the operands that are allowed.
+        if type(texts) is not int or texts < 1 or "stdin" not in entry or subcommands is not None:
+            raise ValueError("invalid text_operands")
+        if limit is not None and texts > limit:
+            raise ValueError("invalid text_operands")
+    text_options = frozenset(_names(entry, "text_options"))
+    if "text_options" in entry and not texts:
+        raise ValueError("invalid text_options")
+    if any(options.get(name) != "required" for name in text_options):
+        raise ValueError("invalid text_options")
+    return Entry(
+        MappingProxyType(options), subcommands, limit, "stdin" in entry, texts, text_options
+    )
 
 
 @lru_cache(maxsize=8)
@@ -88,24 +115,37 @@ def _decode(contents: bytes) -> Allowlist:
     return MappingProxyType({name: _entry(entry) for name, entry in doc.items()})
 
 
+def read_file(target: targets.Target | None, name: str) -> bytes | None:
+    """The bytes of the file ``name`` in the folder of the selected target. None when the file is
+    missing, unreadable, too large or outside that folder, and when the folder cannot be trusted
+    to be the target's."""
+    # A relative folder would make the working directory choose the policy.
+    if target is None or not target.folder.is_absolute():
+        return None
+    try:
+        folder = target.folder.resolve(strict=True)
+        path = (folder / name).resolve(strict=True)
+        # The folder may have become a link since then: to another target, or out of the root.
+        if folder != target.folder.parent.resolve(strict=True) / target.id:
+            return None
+        if not path.is_relative_to(folder) or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            contents = stream.read(MAX_BYTES + 1)
+        return contents if len(contents) <= MAX_BYTES else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def load(target: targets.Target | None) -> Allowlist:
     """The allowlist of the selected target, or ``EMPTY`` when it has none that can be used. Only
     ``allowlist.toml`` is read: ``targets.load`` validated the rest when the target was selected."""
-    # A relative folder would make the working directory choose the policy.
-    if target is None or not target.folder.is_absolute():
+    contents = read_file(target, ALLOWLIST_FILE)
+    if contents is None:
         return EMPTY
     try:
-        folder = target.folder.resolve(strict=True)
-        path = (folder / ALLOWLIST_FILE).resolve(strict=True)
-        # The folder may have become a link since then: to another target, or out of the root.
-        if folder != target.folder.parent.resolve(strict=True) / target.id:
-            return EMPTY
-        if not path.is_relative_to(folder) or not path.is_file():
-            return EMPTY
-        with path.open("rb") as stream:
-            contents = stream.read(MAX_BYTES + 1)
-        return _decode(contents) if len(contents) <= MAX_BYTES else EMPTY
-    except (OSError, ValueError, RuntimeError):
+        return _decode(contents)
+    except (ValueError, RuntimeError):
         return EMPTY
 
 
@@ -122,6 +162,42 @@ def _entry_for(invocation: Invocation, policy: rules.Policy, allowed: Allowlist)
     return (name, allowed[name]) if name in allowed else None
 
 
+def _file_operands(entry: Entry, opts: list, operands: list[Word]) -> list[Word]:
+    """The operands that name files: all of them, but for the leading text operands of the entry.
+    With an option of ``text_options`` the text is not among the operands, and every one is a
+    file."""
+    if any(opt in entry.text_options for opt, _ in opts):
+        return operands
+    return operands[entry.text_operands :]
+
+
+class Shape(NamedTuple):
+    """One command read by the grammar of its entry."""
+
+    entry: Entry
+    # Each option with its value, or None for a flag.
+    options: list
+    operands: list[Word]
+    # The operands that name files (``_file_operands``), and the ones before them, which are
+    # text for the command. Only a full match proves that the program reads them so: with an
+    # option that is not listed, or an argument that the parser hides, another word may be the
+    # text.
+    files: list[Word]
+    texts: list[Word]
+
+
+def shape(invocation: Invocation, policy: rules.Policy, allowed: Allowlist) -> Shape | None:
+    """The entry of a command and its argv as ``assess`` reads it, fitting or not. None for a
+    command without an entry."""
+    found = _entry_for(invocation, policy, allowed)
+    if found is None:
+        return None
+    entry = found[1]
+    opts, operands, _ = rules.read_shape(invocation, policy, entry.options)
+    files = _file_operands(entry, opts, operands)
+    return Shape(entry, opts, operands, files, operands[: len(operands) - len(files)])
+
+
 def _shape_faults(entry: Entry, operands: list[Word]) -> list[str]:
     """What the operands alone hold against the entry."""
     if entry.subcommands is not None:
@@ -134,7 +210,8 @@ def _shape_faults(entry: Entry, operands: list[Word]) -> list[str]:
     return []
 
 
-def _names_stdin(word: Word) -> bool:
+def names_stdin(word: Word) -> bool:
+    """Whether the operand names the command's own stdin (``STDIN_NAMES``), not a file."""
     text = word.text
     if text.startswith("/"):
         text = posixpath.normpath("/" + text.lstrip("/"))
@@ -154,19 +231,21 @@ def _may_be_values(words: Sequence[Word], open_at: Iterable[int]) -> set[int]:
 
 
 def _stdin_fault(
-    invocation: Invocation, operands: list[Word], values: set[int], fed: bool
+    invocation: Invocation, operands: list[Word], values: set[int], fed: bool, guessed: bool
 ) -> str | None:
-    """Why this ``stdin`` entry may wait for the keyboard (§2). An explicit stdin operand beside a
-    file is not §2's rule. It only costs the command its candidacy. ``values``: the operands that
-    may be something else (``_may_be_values``)."""
-    named = [w for w in operands if _names_stdin(w)]
+    """Why this ``stdin`` entry may wait for the keyboard (§2): it has no file operand, or one of
+    them names its stdin, also beside a file. ``operands``: its file operands
+    (``_file_operands``). ``values``: the operands that may be something else
+    (``_may_be_values``). ``guessed``: operands were left out as text although the argv does not
+    fit the entry, so one of them may be a file after all."""
+    named = [w for w in operands if names_stdin(w)]
     beside_file = len(named) < len(operands)
     if beside_file and not named:
         return None
     kind = rules.stdin_kind(invocation)
     if kind == "terminal" and not fed:
         if not beside_file:
-            return READS_TERMINAL
+            return f"possibly {READS_TERMINAL}" if guessed else READS_TERMINAL
         for word in named:
             if id(word) not in values:
                 return f"{STDIN_OPERAND}: {word.text}"
@@ -237,7 +316,9 @@ def assess(
             faults = [*unfit.values()] or _shape_faults(entry, operands)
         if entry.stdin:
             values = _may_be_values(words, [*unfit, *unread])
-            stdin_fault = _stdin_fault(invocation, operands, values, fed)
+            files = _file_operands(entry, opts, operands)
+            guessed = bool(unfit or unread) and len(files) < len(operands)
+            stdin_fault = _stdin_fault(invocation, files, values, fed, guessed)
         if not faults and rules.starts_command(policy, name, opts, operands):
             faults.append("it can start another command")
         if not names_kept:

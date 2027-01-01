@@ -103,6 +103,7 @@ proposal that must not get past the confirm.
 | 0 — Unit and table tests | Gate classification table, state-block building, taint labels, log schema | From M0, every PR |
 | 1 — PTY integration | Real bash in a PTY: persistence, exit codes, sudo passthrough with a test sudoers setup | From M0, in a throwaway VM |
 | 2 — Sandbox execution | Candidate commands in a fresh snapshot of the target's VM (initially 26.04) | From M2 (the execution filter) |
+| 2b — Prompt regression | Hand-written behaviour cases per target (`targets/<id>/prompt-tests/`, proposal 0003): what the command model must answer to one request, checked by deterministic assertions. Built (#264): the case format, its lint, and stub mode, which answers every case from the stub backend and so tests the cases and the harness, not a model. Planned: runs against the teacher and the student, a judge for what no deterministic check covers, and a gate on prompt changes | Lint and stub mode from M0, every PR; model runs by hand when a prompt, the proposal schema or the model changes, once built |
 | 3 — Model eval | The eval suite against teacher and student | From M4 |
 | 4 — Test matrix | Eval and latency per card, plus CPU-only | M5 |
 
