@@ -235,10 +235,13 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
     scripted_lines = scripted(*lines)
 
     def interactive(cls, status_lines=(), *, backend=None, prompts=None, target_id=None,
-                    log=None):
+                    log=None, **kwargs):
         # `log` is the session-log writer the CLI hands over (#18); this REPL writes none.
+        # ``kwargs``: whatever else ``cli.main`` passes (the session's model state, #119).
         started.repl = True
-        return Repl(read, out, status_lines, backend=stub, prompts=prompts, target_id=target_id)
+        return Repl(
+            read, out, status_lines, backend=stub, prompts=prompts, target_id=target_id, **kwargs
+        )
 
     monkeypatch.setattr(cli.Repl, "interactive", classmethod(interactive))
     kwargs = {"os_release_paths": [release]}
@@ -572,6 +575,7 @@ def test_status_lists_the_loaded_prompt_files(
     expected += [
         "model endpoint: unix socket /nonexistent/nl-shell-test-run/nl-shell/model.sock",
         "model backend: local model server (chat-completions over the socket)",
+        "model: not contacted yet",
     ]
     assert out.splitlines() == expected
 
