@@ -281,7 +281,9 @@ Trusted:
   turn's own command is scrubbed before the record is checked, so a value that this output
   shows to be a credential is a seed for the check of the typed and the submitted text.
   This also holds for a command whose snapshot degraded the session; a command that gave
-  no done record has no output that could be scrubbed. The `sessions`
+  no done record has no output that could be scrubbed. A command the session did not
+  begin to write to the PTY (`Session.submitted` is false) is recorded without its text
+  as one that did not run, so history retrieval cannot offer it as an example. The `sessions`
   directory has mode `0700` and each file `0600`, created that way under any umask; a
   `sessions` directory that is a symbolic link or belongs to another user is refused, and
   a file is only ever created new, never opened through a link. When the directory or a

@@ -139,7 +139,7 @@ def _assert_refused_unsent(session, writes, command, marker=None):
     writes.clear()
     with pytest.raises(session_mod.SessionDegraded):
         _run(session, command)
-    assert writes == []
+    assert writes == [] and not session.submitted
     if marker is not None:
         time.sleep(0.2)
         assert not marker.exists()
@@ -240,8 +240,10 @@ def test_vector8_replaced_prompt_command_degrades(start_session):
     assert caught.value.result is not None and caught.value.result.seq == 1
     assert session.degraded
     assert "H differs" in session.degraded_reason
+    assert session.submitted  # the command that degraded the session was written
     with pytest.raises(session_mod.SessionDegraded):
         _run(session, "true")  # sticky until restart
+    assert not session.submitted  # and this one was not
 
 
 def test_vector10_interrupt_ends_the_command(start_session):
