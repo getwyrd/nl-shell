@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import os
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -167,6 +168,62 @@ def test_an_argument_the_parser_hides_is_no_match():
     # Bash passes " " here, and the walk publishes only `-a`.
     hidden = "ls: the input may hold an argument the parser does not show"
     assert_denied("ls \\  -a", NA, hidden)
+
+
+DROPPED_DASH = [
+    "cat f - 2>/dev/null",
+    "cat - 2>/dev/null f",
+    "cat f -\t2>&1",
+    "cat f -  1>&2",
+    "cat f - 1>/dev/null",
+    "ls - 2>/dev/null",
+]
+# The same with redirects that raise the command by themselves.
+DROPPED_DASH_RAISED = ["cat f - 2>>/dev/null", "cat f - 3<f", "cat f - 10</dev/null", "cat f - 2>&-"]
+
+
+@pytest.mark.parametrize("target", [FIXTURE, SHIPPED], ids=["fixture", "shipped"])
+@pytest.mark.parametrize("command", DROPPED_DASH, ids=repr)
+def test_a_dash_that_the_parser_drops_before_a_redirect_is_no_match(command, target):
+    # The grammar reads `- 2>` as the descriptor alone, so the walk publishes no `-`. To bash it
+    # is an argument: `cat f -` reads `f` and then the terminal.
+    name = command.split()[0]
+    hidden = f"{name}: the input may hold an argument the parser does not show"
+    assert_denied(command, NA, hidden, target=target)
+    # Behind a pipe it is still no match: the gate does not know the argv.
+    found, _, result = candidates(f"ls | {command}", target)
+    assert found == ["ls"] and hidden in result.reasons, result
+
+
+def test_bash_passes_the_dash_that_the_parser_drops(tmp_path):
+    (tmp_path / "f").write_text("x\n", encoding="utf-8")
+    commands = DROPPED_DASH + DROPPED_DASH_RAISED
+    show = """w() { { printf '<%s>' "$@"; echo; } >&9; }\n"""
+    done = subprocess.run(
+        ["/usr/bin/bash", "--noprofile", "--norc"],
+        input="exec 9>&1\n" + show + "".join(f"w{c[c.index(' '):]}\n" for c in commands),
+        env={"PATH": "", "LC_ALL": "C.UTF-8"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    passed = done.stdout.splitlines()
+    for command, argv in zip(commands, passed, strict=True):
+        assert "<->" in argv, (command, argv)
+        layer = gate.parse.shell_layer(command)
+        assert "-" not in [word.text for word in layer.invocations[0].words], command
+        assert not gate.parse.shows_every_argument(command, layer.invocations[0]), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["ls -a 2>/dev/null", "ls a- 2>/dev/null", "ls -1 2>/dev/null", "ls -- 2>/dev/null",
+     "ls 2>/dev/null -a"],
+)
+def test_other_words_before_a_redirect_are_shown(command):
+    assert_candidate(command, SHIPPED)
 
 
 def test_a_name_the_input_may_redefine_is_no_match():

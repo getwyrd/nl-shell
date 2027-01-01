@@ -189,6 +189,15 @@ rejected = false
 class = "session-altering"
 reason = "session builtin"
 
+# The grammar drops a `-` before a redirect with a descriptor. Bash passes it, so `cat` reads
+# the terminal after `f`.
+[[vector]]
+command = "cat f - 2>/dev/null"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "the input may hold an argument the parser does not show"
+
 [[vector]]
 command = "kill -9 \" -1\""
 origin = "typed"
