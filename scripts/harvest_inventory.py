@@ -57,6 +57,37 @@ def package_files():
     return files
 
 
+def directory_links(system_dirs, root=Path("/")):
+    """The directory symlinks in ``root`` and anywhere below its ``usr`` that resolve to one of
+    ``system_dirs`` or to a parent of one. Such a link gives the programs there more paths."""
+    root = root.resolve()
+    reached = {p for d in system_dirs for p in (Path(d), *Path(d).parents)}
+    found = [p for p in root.iterdir() if p.is_symlink()]
+    for folder, names, _ in os.walk(root / "usr"):
+        found += [p for name in names if (p := Path(folder, name)).is_symlink()]
+    records = []
+    for path in sorted(found):
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):  # dangling, not readable, or a loop
+            continue
+        if resolved.is_relative_to(root) and "/" / resolved.relative_to(root) in reached:
+            records.append(
+                dict(
+                    path=str("/" / path.relative_to(root)),
+                    target=str(path.readlink()),
+                    realpath=str("/" / resolved.relative_to(root)),
+                )
+            )
+    return records
+
+
+def print_table(name, row):
+    print(f"\n[[{name}]]")
+    for key, value in row.items():
+        print(key, "=", json.dumps(value, ensure_ascii=False))
+
+
 def main():
     owners = package_files()
     shells = set(Path("/etc/shells").read_text().splitlines())
@@ -119,10 +150,12 @@ def main():
         if str(path) not in seen and real in selected:
             records.append(dict(selected[real], path=str(path)))
     print("version =", json.dumps(platform.freedesktop_os_release()["VERSION"]))
+    # The gate's `system_dirs`: where a listed program is, by either of its paths.
+    system_dirs = {str(Path(row[key]).parent) for row in records for key in ("path", "realpath")}
+    for row in directory_links(system_dirs):
+        print_table("directory_link", row)
     for row in sorted(records, key=lambda r: r["path"]):
-        print("\n[[program]]")
-        for key, value in row.items():
-            print(key, "=", json.dumps(value, ensure_ascii=False))
+        print_table("program", row)
 
 
 if __name__ == "__main__":

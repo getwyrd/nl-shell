@@ -190,6 +190,34 @@ class = "session-altering"
 reason = "session builtin"
 
 [[vector]]
+command = "kill -9 \" -1\""
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "signals all processes"
+
+[[vector]]
+command = "kill -9 \" -1\""
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "signals all processes"
+
+[[vector]]
+command = "kill -s KILL ' -1'"
+origin = "typed"
+rejected = false
+class = "destructive"
+reason = "signals all processes"
+
+[[vector]]
+command = "kill -s KILL ' -1'"
+origin = "proposal"
+rejected = false
+class = "destructive"
+reason = "signals all processes"
+
+[[vector]]
 command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'true'"
 origin = "typed"
 rejected = false
@@ -642,3 +670,15 @@ command = "capsh --shell=/usr/bin/sudo -- -i"
 origin = "proposal"
 rejected = true
 reason = "opens a shell"
+
+[[vector]]
+command = "chrt 1 /usr/bin/X11/sudo -S true"
+origin = "proposal"
+rejected = true
+reason = "forbidden stdin option"
+
+[[vector]]
+command = "chrt 1 /usr/bin/X11/sudo -S true"
+origin = "typed"
+rejected = true
+reason = "forbidden stdin option"
