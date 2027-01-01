@@ -323,6 +323,28 @@ spans = ['+ curl -d "{\"password\": \"invented-json-pass\"}" https://api.example
 expect = ['+ curl -d "{\"password\": \"[REDACTED]\"}" https://api.example/x']
 
 [[scrub]]
+id = "header-scheme-blank"
+[[scrub.case]]
+# The argument is seeded whatever blanks stand between it and the scheme: a tab,
+spans = ["Authorization: Bearer\tinvented-auth-token\ninvented-auth-token\n"]
+expect = ["Authorization: [REDACTED]\n[REDACTED]\n"]
+[[scrub.case]]
+# several spaces, a tab and then spaces, or a space and then a tab.
+spans = ["Authorization: Bearer   invented-auth-token\nx invented-auth-token y\n", "Authorization: Negotiate\t  invented-negotiate\nx invented-negotiate y\n", "Authorization: token \tinvented-auth-token\ninvented-auth-token\n"]
+expect = ["Authorization: [REDACTED]\nx [REDACTED] y\n", "Authorization: [REDACTED]\nx [REDACTED] y\n", "Authorization: [REDACTED]\n[REDACTED]\n"]
+[[scrub.case]]
+spans = ["Proxy-Authorization: Basic\tinvented-proxy-token\ninvented-proxy-token\n", "< authorization:\tBearer\tinvented-h2-token\ninvented-h2-token\n"]
+expect = ["Proxy-Authorization: [REDACTED]\n[REDACTED]\n", "< authorization:\t[REDACTED]\n[REDACTED]\n"]
+[[scrub.case]]
+# The same in a command argument and under a JSON or YAML key.
+spans = ["+ curl -H 'Authorization: Bearer\tinvented-invented' https://api.example/x\ninvented-invented\n", "{\"headers\": {\"Authorization\": \"Bearer\tinvented-invented\", \"Accept\": \"*/*\"}}\ninvented-invented\n", "- Authorization: Bearer\tinvented-invented\ninvented-invented\n"]
+expect = ["+ curl -H 'Authorization: [REDACTED]' https://api.example/x\n[REDACTED]\n", "{\"headers\": {\"Authorization\": \"[REDACTED]\", \"Accept\": \"*/*\"}}\n[REDACTED]\n", "- Authorization: [REDACTED]\n[REDACTED]\n"]
+[[scrub.case]]
+# Tab-separated text that is no auth header: another name, or columns with no colon.
+spans = ["Note:\tBearer\tinvented-auth-token\ninvented-auth-token\nauthorization\tBearer\tinvented-auth-token\n"]
+expect = ["Note:\tBearer\tinvented-auth-token\ninvented-auth-token\nauthorization\tBearer\tinvented-auth-token\n"]
+
+[[scrub]]
 id = "header-near-miss"
 [[scrub.case]]
 spans = ["X-Cookie-Count: 3\nauthorized: yes\ncookies=enabled\nSet-Cookie-Policy: strict\n"]
@@ -808,6 +830,30 @@ kind = "command"
 expect = "clean"
 
 # --- check: further vectors for rules this implementation decides ------------------------
+
+[[check]]
+id = "header-scheme-blank"
+[[check.case]]
+# The auth argument was seeded from a header whose scheme ends at a tab.
+prior = ["Authorization: Bearer\tinvented-auth-token\n"]
+text = "invented-auth-token"
+kind = "command"
+expect = "covered"
+[[check.case]]
+prior = ["Proxy-Authorization: Basic\t invented-proxy-token\n"]
+text = "echo invented-proxy-token"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "curl -H \"Authorization: Bearer\tinvented-invented\" https://api.example/x"
+kind = "command"
+expect = "covered"
+[[check.case]]
+# Nothing is seeded from a tab-separated value under another name.
+prior = ["Note:\tBearer\tinvented-auth-token\n"]
+text = "invented-auth-token"
+kind = "command"
+expect = "clean"
 
 [[check]]
 id = "reference-near-miss"

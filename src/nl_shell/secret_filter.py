@@ -1139,9 +1139,14 @@ def _header_payloads(normalized_name: str, value: str) -> list[str]:
     value = value.strip(_BLANK)
     payloads = []
     if normalized_name in ("authorization", "proxyauthorization"):
-        scheme, blank, argument = value.partition(" ")
-        if blank and argument.strip(_BLANK):
-            payloads.append(argument.strip(_BLANK))
+        # The scheme ends at the first blank, a space or a tab; the argument is what
+        # follows the blanks. One pass over the value.
+        scheme_end = 0
+        while scheme_end < len(value) and value[scheme_end] not in _BLANK:
+            scheme_end += 1
+        argument = value[scheme_end:].strip(_BLANK)
+        if argument:
+            payloads.append(argument)
     else:
         pairs = value.split(";")
         if normalized_name == "setcookie":
