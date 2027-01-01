@@ -632,7 +632,8 @@ Trusted:
   not hold for every kind. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
-  outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+  outside the cwd. §7 live resolution remains outstanding. The §8 sensitive-path checks and the
+  §2 file-type rule are built for assessment (below).
   No allowlist entry gives authority to run. When a caller passes the selected target, the gate
   compares each command with that target's `allowlist.toml`, for assessment only: a full match
   is still `mutating`, because §7 is a stub. The CLI does not pass the target yet. The tests
@@ -650,10 +651,34 @@ Trusted:
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12), and whether an operand or an input redirect is a
-  regular file (#190). A command that reads the terminal through another path (`cat /dev/tty`) is
-  therefore not reported as such. An entry whose first operand is not a file (a `grep` pattern)
-  would hide a terminal read, so the shipped allowlist leaves such commands out.
+  Not checked: who owns the policy file (#12). An entry whose first operand is not a file (a
+  `grep` pattern) would hide a terminal read, so the shipped allowlist leaves such commands out.
+
+  The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
+  step raises a class, names the location and sets the `secret` label, and nothing acts on the
+  label yet (#11, #18). It needs the session's cwd and home from the caller and takes neither from
+  its own process. The CLI passes neither yet. It reads metadata only, so no operand is opened. The
+  tests (`tests/test_gate_sensitive.py`) build their files in a temporary directory, run no command
+  and check that:
+  - an operand or an input redirect target under a listed path, or with a listed name, is raised,
+    however it is reached: through `~`, `..`, a glob's directory, or any link in the chain;
+  - a recursive reader above a listed path is raised, and `/proc/<pid>/` files other than
+    `status`, `stat` and `limits` are raised without a target too;
+  - a listed content reader is raised on a directory, device, FIFO, socket or missing path, so
+    `cat /dev/tty` is reported, and so is an input redirect that is no regular file;
+  - no allowlist match is cleared without the cwd and the home, in a line that changes either, in
+    nested text, on a path that cannot be followed, or when the target's `sensitive.toml` is
+    missing or malformed;
+  - the label and the reasons take away no higher class and no rejection.
+
+  Limits of this step. The label is by path and by the words the gate can read. A command whose
+  argument bash expands (`cat $f`), a glob beyond its directory part (`cat ~/.n*`), text the gate
+  does not assess (`bash -c '…'`) and a secret file below the operand of a recursive reader are
+  not labelled. The first three are never an allowlist match and the shipped allowlist has no
+  recursive reader, so each still needs a confirm, but the confirm does not name the location.
+  A call without `home` labels only what it could place: a `~` path by its text, an absolute path,
+  a listed name. Whether the file system changes between the check and the run is accepted (spec
+  §8). A lookup on a network or automount path can block (#271).
 - **The command model and the reader have no network**; the model server listens only on
   a `0600` Unix socket (ADR-0018). This is planned: nl-shell does not start a server yet,
   and the client does not check the socket's owner or mode. Built so far is the client's
@@ -914,6 +939,9 @@ GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline
 uses that stub and a recording session, including positive controls under fixture
 authority. This verifies when the REPL calls the session boundary and what it passes to
 it, not live classification, paste, privilege handling or readiness to turn on execution.
+The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary cwd and home to
+the gate, with fake credentials, links, a FIFO and a socket in them. They look at `/dev` and
+`/proc` but open nothing there.
 
 ## How we rate severity
 
