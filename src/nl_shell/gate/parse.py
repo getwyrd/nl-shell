@@ -278,6 +278,8 @@ class ShellLayer:
     # The input can move the cwd or ``HOME`` where the gate cannot place it (or the
     # shell that runs it inherited such a move); a nested ``-c`` operand inherits this.
     moves_cwd: bool = False
+    # The same, apart from the code that `trap` and `alias` store, which is judged by itself.
+    cwd_unplaced: bool = False
 
 
 @dataclass
@@ -371,6 +373,66 @@ def _nodes(source: bytes) -> Iterator:
     while nodes:
         yield (node := nodes.pop())
         nodes += node.children
+
+
+# Variables whose value bash runs, names a file it runs, or expands for a prompt.
+CODE_VARIABLES = ("BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS3", "PS4")
+_CODE_ELEMENT = rf"(?<![A-Za-z0-9_])(?:{'|'.join(CODE_VARIABLES)})\["
+_ELEMENT_IN_SOURCE = re.compile(_CODE_ELEMENT.encode())
+_ELEMENT_OPERAND = re.compile(rf"{_CODE_ELEMENT}.*\]\+?=", re.S)
+# A line continuation: bash takes it out before it reads the words.
+_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+# What stands before the value in a declaration operand that is read from its text, as the walk
+# reads it after quote removal.
+DECLARED_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(\+?)=")
+
+
+def appended_names(source: str, layer: ShellLayer) -> set[str]:
+    """The variables that ``source`` writes with ``+=``. The walk publishes that like ``=``, so the
+    operator comes from the parse. A line continuation can split an assignment there, so the text
+    without them is parsed too. Only the text of ``export 'NAME+=x'`` shows its operator."""
+    names = set()
+    for assignment in layer.assignments:
+        if assignment.value is not None and assignment.value.parts is None:
+            operand = DECLARED_NAME.match(make_word(assignment.value.source).text)
+            if operand and operand[1]:
+                names.add(assignment.name)
+    for text in {source, _CONTINUATION.sub(r"\1", source)}:
+        for node in _nodes(text.encode("utf-8", "surrogatepass")):
+            if node.type == "variable_assignment" and any(c.type == "+=" for c in node.children):
+                name = node.child_by_field_name("name") or node
+                name = name.child_by_field_name("name") or name  # of `NAME[1]`
+                names.add(name.text.decode("utf-8", "surrogatepass"))
+    return names
+
+
+def may_fill_array(invocation: Invocation) -> bool:
+    """Whether this declaration can read the text of a value, ``'(a b)'``, as an array. ``export``
+    and ``readonly`` do that only with ``-a`` or ``-A``, the others also for a variable that is
+    an array already."""
+    name, operands = _operands(invocation)
+    return name not in ("export", "readonly") or any(
+        word.text.startswith("-") and re.search("[aA]", word.text)
+        if word.literal
+        else not re.match("[A-Za-z_]", word.source)
+        for word in operands
+    )
+
+
+def writes_unread_element(source: str, layer: ShellLayer) -> bool:
+    """Whether ``source`` assigns to an element of one of ``CODE_VARIABLES`` although the walk
+    publishes no assignment: its subscript holds another one (``NAME[a[1]]=x``). Bash accepts that,
+    but it is a syntax error to the grammar, and in quotes (``declare 'NAME[a[1]]=x'``) just a word."""
+    for name, operands in map(_operands, layer.invocations):
+        if name in DECLARATION_BUILTINS and any(
+            w.literal and _ELEMENT_OPERAND.match(w.text) and not DECLARED_NAME.match(w.text)
+            for w in operands
+        ):
+            return True
+    if "syntax error" not in layer.untrusted:
+        return False
+    text = _CONTINUATION.sub(r"\1", source).encode("utf-8", "surrogatepass")
+    return any(node.is_error and _ELEMENT_IN_SOURCE.search(node.text) for node in _nodes(text))
 
 
 def _is_pipe(node) -> bool:
@@ -1113,15 +1175,19 @@ def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:
         or (a.name in _PLACE_NAMES and not _placed(a.value))
         for a in layer.assignments
     )
+    stores = False
     for invocation in layer.invocations:
         head = command_head(invocation)
         if head is None:
             continue
-        if not head.literal or head.text in ("popd", *SHELL_RUNNERS, *CODE_LATER):
+        if not head.literal or head.text in ("popd", *SHELL_RUNNERS):
             moves = True
+        elif head.text in CODE_LATER:
+            stores = True
         elif head.text in _CWD_CHANGERS and not _cd_placed(invocation, head):
             moves = True
-    layer.moves_cwd = moves
+    layer.cwd_unplaced = moves
+    layer.moves_cwd = moves = moves or stores
     if not moves or not any(r.relative for r in layer.redirects):
         return
     why = "target relative to a cwd or ~ the command moves where the gate cannot place it"

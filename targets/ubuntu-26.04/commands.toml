@@ -141,6 +141,50 @@ shell_after = ["--", "-+"]
 shell_option = "--shell"
 moves_cwd = true
 
+# Builtins that store code for bash to run later (policy-gate/v1 §4.1, "Stored code"), with the
+# options of bash 5.3. These entries only add to the verdict of the rows below. `now`: the code runs
+# while the builtin does, so it shares its stdin.
+[[stores_code]]
+names = ["trap"]
+form = "handler"
+flags = ["-P", "-l", "-p"]
+effects = { "-P" = "query", "-l" = "query", "-p" = "query" }
+
+[[stores_code]]
+names = ["alias"]
+form = "definitions"
+flags = ["-p"]
+
+[[stores_code]]
+names = ["bind"]
+form = "key"
+flags = ["-P", "-S", "-V", "-X", "-l", "-p", "-s", "-v"]
+required = ["-f", "-m", "-q", "-r", "-u", "-x"]
+effects = { "-x" = "code" }
+
+[[stores_code]]
+names = ["complete"]
+form = "command"
+flags = ["-D", "-E", "-I", "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-j", "-k", "-p", "-r", "-s", "-u", "-v"]
+required = ["-A", "-C", "-F", "-G", "-P", "-S", "-W", "-X", "-o"]
+effects = { "-C" = "code" }
+
+[[stores_code]]
+names = ["compgen"]
+form = "command"
+flags = ["-a", "-b", "-c", "-d", "-e", "-f", "-g", "-j", "-k", "-s", "-u", "-v"]
+required = ["-A", "-C", "-F", "-G", "-P", "-S", "-V", "-W", "-X", "-o"]
+effects = { "-C" = "code" }
+now = true
+
+[[stores_code]]
+names = ["mapfile", "readarray"]
+form = "command"
+flags = ["-t"]
+required = ["-C", "-O", "-c", "-d", "-n", "-s", "-u"]
+effects = { "-C" = "code" }
+now = true
+
 [[command]]
 names = ["sudo"]
 mode = "argv"

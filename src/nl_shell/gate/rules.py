@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import cache, lru_cache
@@ -18,20 +18,25 @@ from bashwalker.core import DECLARATION_BUILTINS
 from nl_shell import targets
 from nl_shell.gate import braces, uutils_env
 from nl_shell.gate.parse import (
+    CODE_VARIABLES,
+    DECLARED_NAME,
     RANK,
     GateFailure,
     Invocation,
     ShellLayer,
     Word,
     any_named,
+    appended_names,
     forwarded_writes,
     lex_word,
     make_word,
+    may_fill_array,
     may_keep_stdin,
     named_descriptor,
     names_a_file,
     redirects_may_keep_stdin,
     text_end,
+    writes_unread_element,
 )
 
 NOT_ALLOWLISTED = "not allowlisted"
@@ -91,6 +96,26 @@ OPENER_EFFECTS = {
     "starts-operands",  # the operands are a command
     "moves-cwd",  # the shell starts in another directory
 }
+# How a builtin gives the code that it stores for later.
+STORE_FORMS = {
+    "handler",  # the first operand, before the signals
+    "definitions",  # each operand is NAME=CODE
+    "command",  # the value of an option
+    "key",  # the value of an option, behind a quoted key sequence
+}
+
+
+class Stored(NamedTuple):
+    """Code that a command or an assignment leaves for bash to run later (§4.1, *Stored code*)."""
+
+    # All of the code, when the gate can read it.
+    text: str | None = None
+    # Else the literal words before the expansion that it ends in, if it has that form.
+    prefix: tuple[str, ...] = ()
+    # Bash may run other code than ``text``: the floor applies.
+    opaque: bool = True
+    # The code may run with a feed as its stdin.
+    fed: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +130,8 @@ class Verdict:
     script: str | None = None
     # That shell may start in another working directory or root.
     moves_cwd: bool = False
+    # The code that the command stores for later.
+    stored: tuple[Stored, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +167,15 @@ class Opener(NamedTuple):
     shell_option: str
 
 
+class Storer(NamedTuple):
+    """A builtin that stores code for later. These facts only add to the verdict of its row."""
+
+    grammar: Rule
+    form: str
+    # The code runs while the builtin does, so with its stdin.
+    now: bool
+
+
 class FeedFacts(NamedTuple):
     """The target's commands that do not hand the feed of their shell to what they name."""
 
@@ -158,6 +194,7 @@ class Policy(NamedTuple):
     loader_variables: frozenset[str]
     feed_facts: FeedFacts
     openers: dict[str, Opener]
+    storers: dict[str, Storer]
 
 
 def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
@@ -395,6 +432,28 @@ def _opener(entry, system_dirs):
     )
 
 
+def _storer(entry, system_dirs):
+    entry = dict(entry)
+    form, now = entry.pop("form"), entry.pop("now", False)
+    effects = entry.pop("effects", {})
+    if entry.keys() - {"flags", "required"}:
+        raise ValueError("unknown stored code field")
+    grammar = _rule({**entry, "mode": "operands"}, system_dirs)
+    if (
+        form not in STORE_FORMS
+        or not isinstance(now, bool)
+        or not isinstance(effects, dict)
+        or any(
+            {"code": "required", "query": "flags"}.get(effect, "") != grammar.options.get(opt)
+            for opt, effect in effects.items()
+        )
+        or (form in {"command", "key"}) != ("code" in effects.values())
+        or not all(re.fullmatch("-[A-Za-z]", opt) for opt in grammar.options)
+    ):
+        raise ValueError("invalid stored code")
+    return Storer(replace(grammar, effects=effects), form, now)
+
+
 def _system_dir_links(links, directories):
     """The links the target ships, each with the directory it resolves to in the end."""
     if not isinstance(links, dict) or not all(isinstance(t, str) for t in links.values()):
@@ -429,6 +488,7 @@ def _decode(contents):
         "loader_variables",
         "inherited_feed",
         "opens_shell",
+        "stores_code",
     }
     if set(doc) != fields or doc["version"] != 1:
         raise ValueError("invalid command-policy schema")
@@ -467,6 +527,13 @@ def _decode(contents):
         if not names or openers.keys() & set(names) or len(set(names)) != len(names):
             raise ValueError("duplicate or empty shell opener")
         openers.update(dict.fromkeys(names, _opener(entry, directories)))
+    storers = {}
+    for entry in doc["stores_code"]:
+        entry = dict(entry)
+        names = _strings(entry.pop("names"))
+        if not names or storers.keys() & set(names) or len(set(names)) != len(names):
+            raise ValueError("duplicate or empty stored code")
+        storers.update(dict.fromkeys(names, _storer(entry, directories)))
     return Policy(
         rows,
         dynamic,
@@ -476,6 +543,7 @@ def _decode(contents):
         loader_variables,
         facts,
         openers,
+        storers,
     )
 
 
@@ -696,6 +764,155 @@ def _literal_prefix(word):
         return None
     prefix = re.split("[ \t]+", parts[0].text.strip(" \t"))
     return prefix if all(map(_ONE_WORD.fullmatch, prefix)) else None
+
+
+def _behind(word, pattern, *, anywhere=False):
+    """What follows ``pattern`` in this word, as a word. The match has to be in its literal text:
+    at the start, or with ``anywhere`` in any part of it. None if there is none."""
+    if _text_known(word):
+        match = pattern.search(word.text)
+        text = word.text[match.end() :] if match else ""
+        return Word(text, word.literal, text, word.parts) if match else None
+    parts = word.parts or ()
+    for n, part in enumerate(parts if anywhere else parts[:1]):
+        match = part.literal and pattern.search(part.text)
+        if match:
+            text = part.text[match.end() :]
+            rest = (*([replace(part, text=text)] if text else []), *parts[n + 1 :])
+            shown = "".join(p.source if p.text is None else p.text for p in rest)
+            return Word(shown, all(p.literal for p in rest), shown, rest)
+    return None
+
+
+_EQUALS = re.compile("=")
+# The key sequence of `bind -x`, up to the command. Blanks can stand for the colon.
+_KEY = re.compile(r'\A\s*"(?:\\.|[^"\\])*"\s*:?\s*', re.S)
+_QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"\s*', re.S)
+
+
+def _stored(word, *, opaque=False, fed=False):
+    """The code that ``word`` holds. A path below `~` reads as it does for a command."""
+    if word.literal or _text_known(word) or _tilde(word):
+        return Stored(word.text, (), opaque or not (word.literal or _tilde(word)), fed)
+    return Stored(None, tuple(_literal_prefix(word) or ()), True, fed)
+
+
+def _key_code(word, fed):
+    """The code in the value of `bind -x`. Bash also takes it in double quotes of its own."""
+    value = _behind(word, _KEY)
+    if value is None:
+        return Stored(fed=fed)
+    quoted = _QUOTED.fullmatch(value.text) if _text_known(value) else None
+    if quoted:
+        text = re.sub(r"(?s)\\(.)", r"\1", quoted[1])
+        return Stored(text, fed=fed)
+    return _stored(value, opaque=True, fed=fed)
+
+
+# Of the variables that hold code, those that name a file with it. The value of `PROMPT_COMMAND` is
+# code, and the others are prompts.
+_CODE_FILE_NAMES = frozenset({"BASH_ENV", "ENV"})
+# An environment entry that bash imports as a function, when its value starts like one.
+_FUNCTION_ENTRY = re.compile(r"BASH_FUNC_(.+)%%", re.S)
+_FUNCTION_START = "() {"
+_RESERVED = frozenset(
+    "case coproc do done elif else esac fi for function if in select then time until while".split()
+)
+# Bash first decodes the escapes of a prompt, then expands the result as if in double quotes. `\044`
+# gives `$`, `\\` a backslash and `\$` a quoted `$`. Any other escape gives text that depends on
+# the session, or none: `$\[(id)` can become `$(id)`. _UNSHOWN stands for that text. A backslash
+# before it can also undo the quoting of a `$` that follows (`\\\[\$(id)`).
+_PROMPT_ESCAPE = re.compile(r"\\(?:([0-7]{3})|(.))", re.S)
+_UNSHOWN = "\0"
+_QUOTED_IN_PROMPT = re.compile(r"\\[$`\"\\]")
+# The expanded text runs code through a substitution, a subscript, arithmetic or `${x@P}`. These
+# plain expansions hold none of that. After a `$`, one letter is enough to show a name: the class
+# next to it takes the rest. So a text matches in one way only, and the search stays linear.
+_PLAIN_EXPANSION = re.compile(rf"\$\{{{_NAME}(?::?[-+?](?:[^`$\\{{}}]|\$[A-Za-z_])*)?\}}")
+_PROMPT_CODE = re.compile(rf"`|\$[({{\[]|[$\\]{_UNSHOWN}")
+# An array takes these words as they are: they hold no quotes, expansions or patterns.
+_PLAIN_ARRAY = re.compile(r"\([\w\s.,:@%+/-]*\)")
+
+
+def _prompt_runs_code(text):
+    """Whether bash may run code when it shows this prompt."""
+
+    def decoded(escape):
+        if escape[1]:
+            return chr(int(escape[1], 8) & 0xFF)
+        return {"\\": "\\", "$": "\\$"}.get(escape[2], _UNSHOWN)
+
+    text = _QUOTED_IN_PROMPT.sub(" ", _PROMPT_ESCAPE.sub(decoded, text))
+    return bool(_PROMPT_CODE.search(_PLAIN_EXPANSION.sub(" ", text)))
+
+
+def stored_in_variable(
+    name: str, value: Word, *, fed: bool = False, arrays: bool = False, appended: bool = False
+) -> Stored | None:
+    """The code that the variable or environment entry ``name`` holds for bash, if any.
+    ``arrays``: by a declaration that can read the text `(…)` as an array. ``appended``: by `+=`,
+    so this is only the end of the code."""
+    function = _FUNCTION_ENTRY.fullmatch(name)
+    if function:
+        known = value.text if _text_known(value) else ""
+        if not known.startswith(_FUNCTION_START):
+            return Stored(fed=fed)
+        # The name that the reasons show. The reading does not depend on it.
+        plain = re.fullmatch(_NAME, function[1]) and function[1] not in _RESERVED
+        return Stored(f"{function[1] if plain else 'f'} {known}", fed=fed)
+    if name not in CODE_VARIABLES or value.literal and not value.text:
+        return None
+    if name in _CODE_FILE_NAMES:
+        return Stored(fed=fed)
+    if not value.literal and value.source.startswith("("):
+        return Stored(fed=fed)  # an array, which the walker publishes without its quotes
+    # An array takes a level of quotes away. Text behind the `)`, also a blank, makes it no array.
+    array = arrays and value.text.startswith("(") and value.text.endswith(")")
+    if name != "PROMPT_COMMAND":
+        # What `+=` adds can complete a `$` that the prompt ends in.
+        harmless = (
+            _text_known(value)
+            and not appended
+            and (not array or _PLAIN_ARRAY.fullmatch(value.text))
+            and not _prompt_runs_code(value.text)
+        )
+        return None if harmless else Stored(fed=fed)
+    code = _stored(value, opaque=appended or array, fed=fed)
+    if appended and code.text is not None:
+        code = code._replace(text=code.text.lstrip("; \t\n&|"))
+    return code
+
+
+def stored_in_assignments(
+    source: str, layer: ShellLayer, fed: bool
+) -> tuple[list[Stored], dict[int, Stored]]:
+    """The code that the assignments of ``source`` store in the shell, and by ``id`` of the
+    assignment the code that a prefix assignment puts into the environment of its command."""
+    found, prefixes = [], {}
+    if writes_unread_element(source, layer):
+        found.append(Stored(fed=fed))
+    written = [a for a in layer.assignments if a.name in CODE_VARIABLES]
+    if not written:
+        return found, prefixes
+    appended = appended_names(source, layer)
+    scalars = {id(a) for i in layer.invocations if not may_fill_array(i) for a in i.assignments}
+    for assignment in written:
+        name, value = assignment.name, assignment.value
+        if value is None:
+            # A loop, or `${NAME:=…}`, whose value the walk does not publish. Else it is empty.
+            unread = assignment.role in {"loop", "default"}
+            value = Word("", not unread, "")
+        elif value.parts is None:
+            # `export "NAME=$x"`: the walk gives the value as text and the operand as source.
+            value = _behind(make_word(value.source), DECLARED_NAME) or value
+        arrays = assignment.role == "declaration" and id(assignment) not in scalars
+        # If the line appends to the variable anywhere, the floor holds for the line anyway.
+        code = stored_in_variable(name, value, fed=fed, arrays=arrays, appended=name in appended)
+        if code is not None and assignment.role == "prefix":
+            prefixes[id(assignment)] = code
+        elif code is not None:
+            found.append(code)
+    return found, prefixes
 
 
 def _option_shown(word):
@@ -1007,6 +1224,7 @@ class _Assessment:
     loader_variables: frozenset[str]
     feed_facts: FeedFacts
     openers: dict[str, Opener]
+    storers: dict[str, Storer]
     launch: Launch | None
     stdin_script: str | None
     nested: bool
@@ -1024,6 +1242,8 @@ class _Assessment:
     forwarded: bool = False
     # The argv comes from a split string, which holds only while its command words are proven.
     decoded: bool = False
+    # The shell that runs this command may have a feed as its stdin.
+    shell_fed: bool = False
     # Decision B′ is assessing text behind the unreadable-code floor. Code inside that text
     # stays opaque: its words contribute nothing.
     partial: bool = False
@@ -1048,6 +1268,8 @@ class _Assessment:
     reasons: list[str] = field(default_factory=list)
     rejected: bool = False
     stdin_classed: bool = False
+    # The code that the command stores, in order. All trials share it: it only raises.
+    stored: dict[Stored, None] = field(default_factory=dict)
 
     def add(self, cls, reason, reject=False):
         if not self.settled_only:
@@ -1331,6 +1553,94 @@ class _Assessment:
                 splits=established,
             )
         self.open_shell(word, args, stdin, elevated)
+        self.store_code(word, args, stdin)
+
+    def fed(self, stdin):
+        """Whether a command with this stdin may read a feed (§5)."""
+        return (
+            stdin.kind == "feed"
+            or stdin.inherited
+            or stdin.kind == "undecided"
+            and self.feed_kept()
+        )
+
+    def store(self, code):
+        # What decision B′ reads is behind the floor already, and code in it stays opaque.
+        if code is not None and not self.partial:
+            self.stored[code] = None
+
+    def store_code(self, word, args, stdin):
+        """Record the code that a builtin stores for later. What the words leave open counts as
+        code that the gate cannot read."""
+        storer = _lookup(self.storers, word.text)
+        if storer is None or self.partial:
+            return
+        self.budget.spend(len(args))
+        grammar, words = storer.grammar, self.budget.with_list_words(args)
+        fed = self.fed(stdin) if storer.now else self.shell_fed
+        opts, operands, _ = self.scan(grammar, words, stdin, False)
+        if storer.form == "handler":
+            if any(grammar.effects.get(o) == "query" for o, _ in opts):
+                return
+            if len(operands) == 1 and operands[0].literal:
+                return  # `trap EXIT` takes a handler away
+            for operand in operands:
+                if _literal(operand) != "-":
+                    self.store(_stored(operand, fed=fed))
+                if _one_argument(operand):
+                    break  # else it may be no word, and the next one is the handler
+        elif storer.form == "definitions":
+            for operand in operands:
+                value = _behind(operand, _EQUALS, anywhere=True)
+                if value is not None:
+                    self.store(_stored(value, fed=fed))
+                elif not operand.literal:
+                    self.store(Stored(fed=fed))
+        else:
+            for value in self.code_values(grammar, words, opts, operands):
+                if storer.form == "key":
+                    self.store(_key_code(value, fed))
+                else:
+                    self.store(_stored(value, opaque=True, fed=fed))
+
+    def code_values(self, grammar, words, opts, operands):
+        """The value of each option that holds code, by what ``scan`` made of ``words``."""
+        for opt, value in opts:
+            if grammar.effects.get(opt) == "code":
+                yield value or Word("", False, "")
+        end = len(words) - len(operands)
+        # A value that may be none or several words moves what follows. It is no option itself.
+        start = next((i for i, w in enumerate(words[:end], 1) if not _one_argument(w)), None)
+        if start is None:
+            ended = end and _literal(words[end - 1]) == "--"
+            if ended and all(value is not words[end - 1] for _, value in opts):
+                return
+            if not operands or operands[0].literal or _prefix(operands[0])[:1] not in ("", "-"):
+                return
+            # This word may be an option, and take the next one, even a `--`, as its value.
+            start = end
+        # From here on, each word may be an option.
+        flags = "".join(o[1] for o, arity in grammar.options.items() if arity == "flags")
+        codes = "".join(o[1] for o, effect in grammar.effects.items() if effect == "code")
+        joined, open_end = rf"\A-[{flags}]*[{codes}]", rf"-[{flags}]*"
+        for i, word in enumerate(words[start:], start + 1):
+            value = _behind(word, re.compile(joined))
+            if value is not None and value.literal and not value.text:
+                yield words[i] if i < len(words) else Word("", False, "")
+            elif value is not None:
+                yield value
+            elif not word.literal and re.fullmatch(open_end, _prefix(word)):
+                yield Word("", False, "")
+
+    def store_entries(self, words, stdin):
+        """Record the code in the environment entries that start ``words``. `env` takes each word
+        with a `=` for one, whatever its name."""
+        fed = self.fed(stdin)
+        for word in words:
+            value = _behind(word, _EQUALS, anywhere=True)
+            if value is None:
+                break
+            self.store(stored_in_variable(_prefix(word).partition("=")[0], value, fed=fed))
 
     def open_shell(self, word, args, stdin, elevated):
         """What a program adds that opens a shell, or queues shell text, unless the words prove a
@@ -1719,12 +2029,7 @@ class _Assessment:
         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
             self.add("destructive", OPAQUE)
-        if row.attrs.get("feed") and (
-            stdin.kind == "feed"
-            or stdin.inherited
-            or stdin.kind == "undecided"
-            and self.feed_kept()
-        ):
+        if row.attrs.get("feed") and self.fed(stdin):
             self.add("privileged", FEED, True)
         if row.mode == "find":
             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
@@ -1747,6 +2052,8 @@ class _Assessment:
             if effect:
                 active.append(effect)
             self.option_raise(effect, value)
+            if effect == "assignment" and value:
+                self.store_entries([value], stdin)
             if effect in CODE_EFFECTS:
                 if value:
                     values.append(value)
@@ -1787,6 +2094,7 @@ class _Assessment:
                     self.add("destructive", "indeterminate subcommand")
         assigned = []
         if row.attrs.get("assignments"):
+            self.store_entries(args, stdin)
             while args:
                 key, sep, _ = _prefix(args[0]).partition("=")
                 if not sep or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key):
@@ -2336,11 +2644,13 @@ def classify(
     fed: bool = False,
     names_kept: bool = False,
     piped: Callable[[], bool] = lambda: False,
+    entries: Iterable[Stored] = (),
 ) -> Verdict:
     """``fed``: the shell that runs ``invocation`` may have a feed as its stdin. ``shown``: no
     argument is missing from the published words. ``names_kept``: a bare name finds the program
     the target reviewed, as far as the input shows. ``piped``: whether a pipe of the line reaches
-    ``invocation`` when redirects that prove no other stdin are left out of account."""
+    ``invocation`` when redirects that prove no other stdin are left out of account. ``entries``:
+    the code in its prefix assignments."""
     script = _literal_stdin(invocation)
     state = _Assessment(
         policy.rows,
@@ -2353,6 +2663,7 @@ def classify(
         policy.loader_variables,
         policy.feed_facts,
         policy.openers,
+        policy.storers,
         launch,
         script,
         nested,
@@ -2360,6 +2671,7 @@ def classify(
         in_full,
         shown,
         lambda: _keeps_here_feed(invocation) or piped(),
+        shell_fed=fed,
     )
     stdin = _Input(_stdin(invocation))
     kept = may_keep_stdin(invocation)
@@ -2372,6 +2684,10 @@ def classify(
             by_wrapper=names_kept,
             by_data_name=names_kept and not invocation.assignments,
         )
+    for code in entries:
+        # Such a variable goes into the environment of the command, so its code gets that stdin. A
+        # walk that distrusts the input does not prove the prefix: the shell may keep the variable.
+        state.store(code._replace(fed=code.fed or state.fed(stdin)))
     reviewed = launch is not None and not invocation.assignments and not invocation.in_function
     direct = reviewed and (
         script is not None or (stdin.kind == "terminal" and not invocation.redirects)
@@ -2392,6 +2708,7 @@ def classify(
         stdin_classed=state.stdin_classed,
         script=_shown_script(invocation) if state.reads_feed else None,
         moves_cwd=state.moves_cwd,
+        stored=tuple(state.stored),
     )
 
 
@@ -2420,6 +2737,7 @@ def read_shape(
         policy.loader_variables,
         policy.feed_facts,
         policy.openers,
+        policy.storers,
         launch=None,
         stdin_script=None,
         nested=False,
@@ -2464,6 +2782,29 @@ def partial_text(invocation: Invocation, policy: Policy) -> Word | None:
     return text if _literal_prefix(text) is not None else None
 
 
+def _behind_the_floor(policy: Policy, proposal: bool, budget: CommandBudget) -> _Assessment:
+    """The state in which decision B′ reads a text that the gate does not know in full."""
+    return _Assessment(
+        policy.rows,
+        policy.dynamic,
+        policy.forbidden_names,
+        policy.system_dirs,
+        _Links(policy.system_dir_links),
+        proposal,
+        budget,
+        policy.loader_variables,
+        policy.feed_facts,
+        policy.openers,
+        policy.storers,
+        launch=None,
+        stdin_script=None,
+        nested=False,
+        path_changed=False,
+        in_full=True,
+        partial=True,
+    )
+
+
 def partial_evidence(
     invocation: Invocation,
     policy: Policy,
@@ -2477,24 +2818,7 @@ def partial_evidence(
     shell it starts stays opaque. It serves only to add to the verdict of ``classify``. The
     caller proves that ``invocation`` holds every argument bash passes. ``read_text`` walks the
     text under the shared walker allowance. ``names_kept`` is as for ``classify``."""
-    state = _Assessment(
-        policy.rows,
-        policy.dynamic,
-        policy.forbidden_names,
-        policy.system_dirs,
-        _Links(policy.system_dir_links),
-        proposal,
-        budget,
-        policy.loader_variables,
-        policy.feed_facts,
-        policy.openers,
-        launch=None,
-        stdin_script=None,
-        nested=False,
-        path_changed=False,
-        in_full=True,
-        partial=True,
-    )
+    state = _behind_the_floor(policy, proposal, budget)
     text = partial_text(invocation, policy)
     if text is not None and text.literal:
         names_kept = names_kept and state.established(invocation.words[0].text)
@@ -2506,4 +2830,14 @@ def partial_evidence(
         )
     elif text is not None:
         state.completed_options(_literal_prefix(text))
+    return Verdict(state.cls, tuple(state.reasons), state.rejected)
+
+
+def stored_evidence(
+    prefix: tuple[str, ...], policy: Policy, proposal: bool, *, budget: CommandBudget
+) -> Verdict:
+    """What the literal words before an expansion establish in stored code, as decision B′ reads
+    them in ``bash -c "WORDS… $x"``. It serves only to add to the floor."""
+    state = _behind_the_floor(policy, proposal, budget)
+    state.completed_options(list(prefix))
     return Verdict(state.cls, tuple(state.reasons), state.rejected)

@@ -223,9 +223,14 @@ def _assess(
     stdin_policy: dict | None = None,
     fed: bool = False,
     launched: bool = True,
+    stored: bool = False,
+    evidence: bool = True,
+    unproven: bool = False,
 ) -> None:
     """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
-    loader variable of the shell before it can have put other code into it."""
+    loader variable of the shell before it can have put other code into it. ``stored``: bash runs
+    ``command`` later, or puts it in front of other words. ``evidence``: decision B′ reads it.
+    ``unproven``: the shell that runs it may have changed what a name or the loader finds."""
     raises_before = tally.raises
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -243,9 +248,9 @@ def _assess(
 
     # The launcher's first executable starts under this shell's environment: `env -i`
     # clears it only for Bash. A loader variable written here may put unread code into it.
-    loader_written = parse.writes_variable(layer, policy.loader_variables)
+    loader_written = unproven or parse.writes_variable(layer, policy.loader_variables)
 
-    path_changed = parse.may_change_path(layer)
+    path_changed = unproven or parse.may_change_path(layer)
     # Whether a bare name finds the program the target reviewed, as far as the input shows.
     names_kept = launched and not (
         layer.untrusted or layer.functions or loader_written or path_changed
@@ -270,6 +275,35 @@ def _assess(
             stdin_policy=stdin_policy,
             fed=fed,
             launched=launched and not loader_written,
+            evidence=False,
+        )
+
+    def assess_stored(code: rules.Stored) -> None:
+        """Judge stored code as if it ran now, in this shell."""
+        if code.opaque:
+            tally.raise_to("destructive", rules.OPAQUE)
+        if code.prefix:
+            tally.verdict(
+                rules.stored_evidence(code.prefix, policy, proposal, budget=command_budget)
+            )
+        if code.text is None or not code.text.strip(" \t\n"):
+            return
+        _assess(
+            code.text,
+            proposal,
+            policy,
+            allowed,
+            tally,
+            walk_budget,
+            command_budget,
+            nested=True,
+            cwd_unplaced=layer.cwd_unplaced,
+            fed=code.fed,
+            # Until it runs, other stored code can change what a name finds.
+            launched=False,
+            stored=True,
+            evidence=evidence,
+            unproven=bool(loader_written or path_changed or layer.untrusted or layer.functions),
         )
 
     # §1.2, Rule 1.
@@ -280,7 +314,8 @@ def _assess(
             tally.reject(f"unparseable: {feature}")
         else:
             tally.raise_to("mutating", f"unparseable: {feature}")
-        if nested and feature not in {"syntax error", "missing token"}:
+        # Stored code need not be a whole command: an alias can hold the start of one.
+        if stored or nested and feature not in {"syntax error", "missing token"}:
             tally.raise_to("destructive", rules.OPAQUE)
 
     raised_redirects = _redirects(tally, layer)
@@ -326,6 +361,8 @@ def _assess(
     def skips_nothing() -> bool:
         return parse.skips_nothing(command)
 
+    in_shell, in_prefixes = rules.stored_in_assignments(command, layer, fed)
+    kept_for_later = dict.fromkeys(in_shell)
     in_full = parse.published_in_full(command, layer)
     loose = allowlist.loose_here_input(layer)
     for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
@@ -349,8 +386,12 @@ def _assess(
             fed=fed,
             names_kept=names_kept,
             piped=lambda n=n: piped()[n],
+            entries=[
+                in_prefixes.pop(id(a)) for a in invocation.assignments if id(a) in in_prefixes
+            ],
         )
         script, moved = verdict.script, verdict.moves_cwd
+        kept_for_later.update(dict.fromkeys(verdict.stored))
         verdict = allowlist.assess(
             invocation,
             verdict,
@@ -384,8 +425,13 @@ def _assess(
                 cwd_unplaced=layer.moves_cwd or moved,
                 fed=True,
                 launched=False,
+                evidence=False,
             )
-    if not nested and not layer.untrusted:
+    # A prefix that no command claimed is judged like the shell's own variables.
+    kept_for_later.update(dict.fromkeys(in_prefixes.values()))
+    for code in kept_for_later:
+        assess_stored(code)
+    if evidence and not layer.untrusted:
         # Decision B′ only raises, so it needs no proof of the launch, just of the words.
         found = [
             n

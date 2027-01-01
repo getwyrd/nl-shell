@@ -553,7 +553,27 @@ Trusted:
   argument, not other commands (`env -u \  sudo true`). An alias, function or
   `PATH` set by an earlier command line is not seen, as for any other command (#192).
   An unelevated interpreter behind
-  an unknown wrapper may be missed, and stored code awaits #206. The gate rejects a builtin that
+  an unknown wrapper may be missed.
+  Code that a command stores for later is judged when it is stored, as if it ran then (policy-gate v1
+  §4.1, *Stored code*): the text of `trap`, `alias`, `complete -C`, `compgen -C`, `mapfile -C`,
+  `bind -x` and `PROMPT_COMMAND`, and an exported function (`env 'BASH_FUNC_ls%%=() { … }'`). So
+  `trap 'sudo -i' EXIT` is `privileged`, and `alias ls='sudo -S true'` is rejected. Text that the gate
+  cannot read, a prompt string that can run code and the file of `BASH_ENV` or `ENV` make the command
+  at least `destructive`. In a script from a feed, a `sudo` in such code counts as reading that feed,
+  and in an environment entry or a prefix assignment, as reading the feed of its command
+  (`PROMPT_COMMAND='sudo ls' bash -i <<<x`).
+  Residual gaps:
+  - a value that a builtin writes by name (`read PROMPT_COMMAND`) has only the session-altering class;
+  - what stored code changes for other commands, and the directory in which it runs (#192);
+  - word lists that bash expands at completion time (`complete -W '$(…)'`), macros of `bind`, and a
+    word that is itself the option, or the option with its code (`mapfile "$o" a`, `compgen $o`);
+  - a pipe into the storing command or its group (`echo x | { trap 'sudo ls' EXIT; }`) or into a command
+    that gets one of the variables, and the feed of a later command that inherits an exported one
+    (`export PROMPT_COMMAND='sudo ls'; bash -i <<<x`): the command is `privileged`, but the gate does not
+    reject the feed;
+  - the text of a plain `bash -c '…'` keeps the floor above and shows no elevation.
+
+  The gate rejects a builtin that
   writes or exports `SUDO_PROMPT` or `SUDO_ASKPASS` by a literal name (`export NAME`, `read NAME`,
   `printf -v NAME`), also behind a reviewed forwarding script (policy-gate v1 §3 *Written names*, §5).
   Residual gaps:
