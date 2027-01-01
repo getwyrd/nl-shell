@@ -88,7 +88,8 @@ contiguous span.
   or `{` is a list or an object written on one line: its contents through the matching
   bracket are one payload, and the strings of a list are payloads too; so is, at any
   depth inside it, the string that follows a quoted key with a credential name, and each
-  string of a list that follows such a key. A quoted value
+  string of a list that follows such a key; for a header name among those keys, the
+  header's own seeds as well (see Headers). A quoted value
   or a bracket that nothing closes on its line runs through the end of the line. A name
   that directly follows an opening quote stands inside a quoted argument, as in
   `-e "KEY=value"`, and its unquoted value ends at the quote that closes the argument.
@@ -172,7 +173,11 @@ contiguous span.
   Check bare basenames only in a clearly file-operand position, or with explicit
   relative-path syntax. Exactly two positions count: a word after the command word
   `cat`, `head`, `tail`, `less` or `more` that does not start with `-`; and the value
-  of a long option named `file` or ending in a `file` component (`--key-file`). An
+  of a long option named `file` or ending in a `file` component (`--key-file`). A
+  command ends, and the next command word starts, at an unquoted `|`, `;`, `&`,
+  parenthesis or backquote, also inside a word: in `cat id_user|wc` the operand is
+  `id_user`, and in `echo ok;cat id_user` and `$(cat id_user)` the command word is
+  `cat`. The `&` of a redirection (`2>&1`, `&>file`) ends no command. An
   ordinary word in prose or a search pattern such as `git grep id_user` is not a
   file operand. Separately, mask `~`, `~/…` and absolute paths at or below the session's home
   directory only in collected env values and captured output, including their derived

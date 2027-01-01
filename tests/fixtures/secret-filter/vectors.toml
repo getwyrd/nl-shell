@@ -298,6 +298,11 @@ expect = ['{"headers": {"Authorization": "[REDACTED]", "Accept": "*/*"}}']
 [[scrub.case]]
 spans = ["- Cookie: session=invented-cookie"]
 expect = ["- Cookie: [REDACTED]"]
+[[scrub.case]]
+# A header inside an object that is masked as one payload: its argument and its cookie
+# values are seeds, as they are for a header that stands alone.
+spans = ['{"credentials":{"Authorization":"Bearer invented-nested-auth","Cookie":"sid=invented-nested-sid"}}\ninvented-nested-auth invented-nested-sid\n']
+expect = ['{"credentials":{[REDACTED]}}\n[REDACTED] [REDACTED]\n']
 
 [[scrub]]
 id = "file-names"
@@ -478,6 +483,21 @@ id = "reader-operand"
 [[scrub.case]]
 spans = ["+ cat id_ed25519\n+ grep id_ed25519 notes.txt\n+ tail -n 3 credentials.json | wc -l\n+ cat notes.txt\n+ less \"id_rsa\"\n+ /etc/sudoers.d/90-x\n"]
 expect = ["+ cat [REDACTED]\n+ grep id_ed25519 notes.txt\n+ tail -n 3 [REDACTED] | wc -l\n+ cat notes.txt\n+ less \"[REDACTED]\"\n+ [REDACTED]\n"]
+
+[[scrub.case]]
+# A command ends, and the next one starts, also where no blank stands: at `|`, `;`, `&`,
+# a parenthesis or a backquote inside a word.
+spans = ["+ cat id_ed25519|wc -l\n+ echo ok;cat server.pem\n+ echo $(cat id_ed25519) `tail id_rsa`\n+ true&&cat server.pem||(head id_rsa)\n+ echo x |cat id_rsa\n"]
+expect = ["+ cat [REDACTED]|wc -l\n+ echo ok;cat [REDACTED]\n+ echo $(cat [REDACTED]) `tail [REDACTED]`\n+ true&&cat [REDACTED]||(head [REDACTED])\n+ echo x |cat [REDACTED]\n"]
+[[scrub.case]]
+# The `&` of a redirection ends no command, and what follows another command's name is
+# no reader operand.
+spans = ["+ cat 2>&1 id_rsa\n+ cat &>out id_rsa\n+ cat notes.txt|grep id_rsa\n+ echo cat;ls id_rsa\n"]
+expect = ["+ cat 2>&1 [REDACTED]\n+ cat &>out [REDACTED]\n+ cat notes.txt|grep id_rsa\n+ echo cat;ls id_rsa\n"]
+[[scrub.case]]
+# Quoted parts are left whole when a word is divided.
+spans = ['+ cat "id_rsa"|wc', '+ echo "a;b";cat server.pem', '+ cat "notes (old)"|cat id_rsa']
+expect = ['+ cat "[REDACTED]"|wc', '+ echo "a;b";cat [REDACTED]', '+ cat "notes (old)"|cat [REDACTED]']
 
 [[scrub]]
 id = "reader-operand-quoted"
@@ -852,6 +872,18 @@ kind = "command"
 expect = "covered"
 [[check.case]]
 text = "cat ./id_ed25519"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "cat id_ed25519|wc -l"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "echo ok;cat server.pem"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "echo $(cat id_ed25519)"
 kind = "command"
 expect = "covered"
 [[check.case]]

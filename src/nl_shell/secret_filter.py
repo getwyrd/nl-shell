@@ -1292,6 +1292,8 @@ def _bracketed(line: str, at: int, limit: int, quotes: _Quotes) -> _Value:
                 if key is not None:
                     if _is_payload(text, key):
                         strings.append(text)
+                        if key.is_header:
+                            strings.extend(_header_payloads(key.normalized, text))
                     if depth != key_list:
                         key = None
                 elif is_list and depth == 1:
@@ -1502,11 +1504,13 @@ def _match_reader_operands(line: str, mode: _Mode, places: _Places, found: _Foun
     word after the command word ``cat``, ``head``, ``tail``, ``less`` or ``more`` that
     does not start with `-`.
 
-    The line is read as whitespace-separated words. A word that holds a quote or a
-    backslash is also read as bash reads it, so that ``"private key.pem"`` is one operand
-    (``_match_quoted_operand``), and a `|`, `;`, `&` or `)` inside it does not end the
-    operands. The words inside such an operand are still checked one by one: quoting only
-    ever adds a match here."""
+    The line is read as whitespace-separated words, and a word is divided where bash ends
+    a command inside it (``_command_parts``): in ``cat .env|wc`` the operand is ``.env``,
+    and in ``echo ok;cat x.pem`` and ``$(cat x.pem)`` the command word is ``cat``. A part
+    that holds a quote or a backslash is also read as bash reads it, so that
+    ``"private key.pem"`` is one operand (``_match_quoted_operand``), and a `|`, `;`, `&`
+    or `)` inside it does not end the operands. The words inside such an operand are
+    still checked one by one: quoting only ever adds a match here."""
     reading = False
     search = 0
     operand_end = 0  # the end of the last operand that was read with its quotes
@@ -1514,18 +1518,55 @@ def _match_reader_operands(line: str, mode: _Mode, places: _Places, found: _Foun
     for word in line.split():
         start = line.find(word, search)
         search = start + len(word)
-        if not reading:
-            reading = word.rsplit("/", 1)[-1] in _READERS
-            continue
-        if word[0] in "|;&)" and start >= quoted_end:
-            reading = False
-            continue
-        if start >= operand_end and ('"' in word or "'" in word or "\\" in word):
-            operand_end, quoted_end = _match_quoted_operand(line, start, mode, places, found)
-        kept = word.rstrip("|;&)")
-        _match_bare_operand(line, start, start + len(kept), mode, places, found)
-        if len(kept) != len(word) and search > quoted_end:
-            reading = False
+        for part, part_end, ends_command in _command_parts(line, start, search, quoted_end):
+            if part_end > part:
+                text = line[part:part_end]
+                if not reading:
+                    reading = text.rsplit("/", 1)[-1] in _READERS
+                else:
+                    if part >= operand_end and ('"' in text or "'" in text or "\\" in text):
+                        operand_end, quoted_end = _match_quoted_operand(
+                            line, part, mode, places, found)
+                    _match_bare_operand(line, part, part_end, mode, places, found)
+            if ends_command:
+                reading = False
+
+
+# Where bash ends a command inside a word, so that the next part is a command word: the
+# control operators, the parentheses of a subshell or a command substitution, and a
+# backquote.
+_COMMAND_ENDS = frozenset("|;&()`")
+
+
+def _command_parts(line: str, start: int, end: int, quoted_end: int):
+    """Divide the word ``line[start:end]`` at the unquoted characters that end a command.
+    Yields ``(part start, part end, a command ends after it)``; a part can be empty.
+    Nothing before ``quoted_end`` is divided: that text is inside a quoted operand. An
+    `&` of a redirection (``2>&1``, ``&>file``) ends no command. A quote that does not
+    close inside the word opens an operand of several words, and the rest of the word is
+    one part. One pass over the word."""
+    part = start
+    at = max(start, min(quoted_end, end))
+    while at < end:
+        char = line[at]
+        if char == "\\":
+            at += 2
+        elif char in _QUOTES:
+            close = at + 1
+            while close < end and line[close] != char:
+                close += 2 if char == '"' and line[close] == "\\" else 1
+            if close >= end:
+                break
+            at = close + 1
+        elif char in _COMMAND_ENDS and not (
+                char == "&" and (line[at - 1:at] in ("<", ">") and at > part
+                                 or line.startswith(">", at + 1))):
+            yield part, at, True
+            at += 1
+            part = at
+        else:
+            at += 1
+    yield part, end, False
 
 
 def _match_quoted_operand(line: str, start: int, mode: _Mode, places: _Places,
