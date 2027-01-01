@@ -13,6 +13,11 @@ process. A protocol violation puts the session in degraded mode (§4.2) until
 ``nl_shell.session_terminal``); the REPL is later work (#78). The prompt rule reads Linux
 ``/proc``.
 
+The rcfile exports a ``SUDO_PROMPT`` value chosen for this start (ADR-0015 point 2,
+``Session.sudo_prompt``). ``run(…, approval=…)`` takes the gate's result for exactly the
+command text; only for a ``privileged`` one can a privilege prompt in the output start
+sudo passthrough (``nl_shell.sudo_prompt.Passthrough``, ``CommandResult.passthrough``).
+
 Between commands a thread of the session keeps reading the PTY (§6.6). What a background
 job writes once bash waits for its next line is held in a bounded buffer
 (``background_waiting``, ``take_background_output``), never written to the real terminal
@@ -40,7 +45,7 @@ from typing import Callable
 
 import ptyprocess
 
-from nl_shell import render
+from nl_shell import render, sudo_prompt
 from nl_shell.pty_protocol import (
     MAX_RECORD,
     PASTE_END,
@@ -54,6 +59,7 @@ from nl_shell.pty_protocol import (
 )
 
 __all__ = [
+    "Approval",
     "BACKGROUND_HEADER",
     "BACKGROUND_LIMIT",
     "CommandRefused",
@@ -170,6 +176,11 @@ _V_VARS = (
 #   rule fires, at start no baseline arrives and `Session.start` raises (a plain `return`:
 #   with `builtin` disabled `\builtin return` would fail too, and every later `\builtin`
 #   would run bash's command-not-found handler).
+# - `SUDO_PROMPT` is exported after ~/.bashrc with this start's value (ADR-0015 point 2;
+#   `_spawn` puts it in). It is not in H: sudo-rs prints it inside its own wrapper, and the
+#   session looks for exactly that. If the export fails (~/.bashrc made the name readonly)
+#   or the value is changed later, sudo asks with another prompt, which is not recognised,
+#   so the rule for every command holds: capture stops at the first forwarded key.
 # - the terminal settings are not bash state: nl-shell reads them from outside (spec §3).
 # - last before E, `__nls_snap` drains bash's stdin (`read -N`, non-canonical, so a partial
 #   line goes too) until 50 ms pass with nothing to read: input forwarded while the command
@@ -181,6 +192,7 @@ RCFILE = (
 [ -f ~/.bashrc ] && . ~/.bashrc
 set +H
 unset HISTFILE
+\builtin declare -x SUDO_PROMPT='@NLS_SUDO_PROMPT@' 2>/dev/null || \builtin :
 for __nls_c in PS4 MAILCHECK; do
   __nls_v=$(\builtin declare -p "$__nls_c" 2>/dev/null); __nls_v=${__nls_v#declare -}
   if [[ ${__nls_v%% *} == *r* ]]; then \builtin eval "nl_shell_unpinned_$__nls_c() { :; }"; fi
@@ -307,6 +319,11 @@ _LINE_ACCEPTED = b"\x1b[?2004l"
 
 # Where the rcfile prints the end-of-output marker's token; `_spawn` puts a random one in.
 _END_TOKEN = "@NLS_END@"
+
+# Where the rcfile exports SUDO_PROMPT; `_spawn` puts this start's value in
+# (`sudo_prompt.make_session_prompt`: fixed text and 16 hex digits, so it needs no quoting
+# inside the single quotes).
+_SUDO_PROMPT_TOKEN = "@NLS_SUDO_PROMPT@"
 
 
 def _end_marker(token: str) -> bytes:
@@ -456,6 +473,24 @@ class _ProcUnreadable(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
+class Approval:
+    """What the caller of ``Session.run`` states about the command it hands over: the
+    policy gate classed exactly ``command`` as ``verdict`` (a ``nl_shell.gate.Result``),
+    and the user confirmed that text. Edited text needs a new result.
+
+    It is the only way into sudo passthrough (ADR-0015 point 1): nothing the command
+    prints, no model answer and no other classifier takes its place. ``pam_prompt`` says
+    the command runs ``su`` or ``pkexec``, which ask with PAM's prompt instead of the
+    session's sudo prompt; the gate's result does not name the program, so the caller that
+    holds the gate's walk says it.
+    """
+
+    command: str | bytes
+    verdict: object
+    pam_prompt: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class CommandResult:
     """One command, as the control channel reported it."""
 
@@ -468,11 +503,15 @@ class CommandResult:
     snapshot: Snapshot
     variables_changed: bool  # the snapshot's V differs from the baseline's
     before: Snapshot  # the snapshot bash reported last before this command was pasted
-    # Real-terminal input reached the command (§6.1); output after it is not captured.
+    # Real-terminal input reached the command (§6.1). Output after it is not captured,
+    # except after the password line of a sudo passthrough (below).
     input_forwarded: bool = False
     # Some of the output was captured but never reached the real terminal: the copy was
     # dropped because the terminal did not take it (§6.2).
     mirror_dropped: bool = False
+    # Sudo passthrough happened (ADR-0015, §6.1): a privilege prompt was recognised while a
+    # command the gate classed privileged ran. That prompt's line is not in ``output``.
+    passthrough: bool = False
 
     @property
     def text(self) -> str:
@@ -696,8 +735,14 @@ class Session:
         max_output: int = MAX_OUTPUT,
         proc_root: str = "/proc",
         tiocsti_path: str = TIOCSTI_PATH,
+        sudo_implementation: str | None = None,
     ):
         """Prefer :meth:`start`. ``on_record`` sees every control record.
+
+        ``sudo_implementation`` is the name the selected target declares
+        (``[sudo] implementation`` in ``target.toml``). It says how sudo prints the
+        session's prompt value; without it, or with a name whose form is not known, no
+        sudo prompt is recognised.
 
         ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd`` and ``fdinfo``
         are read (the prompt rule, the stopped check and the outside checks, §3-§4.2); if
@@ -710,6 +755,8 @@ class Session:
         self.max_output = max_output
         self.proc_root = proc_root
         self.tiocsti_path = tiocsti_path
+        self._sudo_implementation = sudo_implementation or ""
+        self._sudo_prompt: str | None = None  # this start's SUDO_PROMPT value
         self._env = dict(os.environ if env is None else env)
         if self._env.get("TERM", "dumb") == "dumb":
             # Readline turns bracketed paste off on a dumb terminal (§5.1 needs it).
@@ -786,6 +833,7 @@ class Session:
             self._ctl = None
         self._ctl_open = False
         self._prompt_termios = self._fds = None
+        self._sudo_prompt = None
         self._remove_rcfile()
 
     def __enter__(self) -> "Session":
@@ -805,8 +853,15 @@ class Session:
         rcfile = os.path.join(self._rcdir, "rc.bash")
         token = secrets.token_hex(16)
         self._end = _end_marker(token)
+        self._sudo_prompt = sudo_prompt.make_session_prompt()
+        if "'" in self._sudo_prompt or "\n" in self._sudo_prompt:
+            raise SessionError("the session's sudo prompt value cannot be quoted")
         with open(rcfile, "w", encoding="utf-8") as fh:
-            fh.write(RCFILE.replace(_END_TOKEN, token))
+            fh.write(
+                RCFILE.replace(_END_TOKEN, token).replace(
+                    _SUDO_PROMPT_TOKEN, self._sudo_prompt
+                )
+            )
         ctl_read, ctl_write = os.pipe()
 
         def wire_fd3() -> None:  # runs in the child, after fork
@@ -933,6 +988,13 @@ class Session:
     def snapshot(self) -> Snapshot | None:
         return self._tracker.snapshot
 
+    @property
+    def sudo_prompt(self) -> str | None:
+        """The ``SUDO_PROMPT`` value this start's rcfile exported (ADR-0015 point 2), new
+        at every start and restart; None when there is no bash. It is not a secret: every
+        process in the session has it in its environment."""
+        return self._sudo_prompt
+
     # ----- background output (§6.6) --
 
     @property
@@ -1013,7 +1075,12 @@ class Session:
         return True
 
     def run(
-        self, command: str | bytes, *, timeout: float | None = None, terminal=None
+        self,
+        command: str | bytes,
+        *,
+        timeout: float | None = None,
+        terminal=None,
+        approval: Approval | None = None,
     ) -> CommandResult:
         """Paste one confirmed command (§5) and wait for its done record and snapshot.
 
@@ -1022,10 +1089,19 @@ class Session:
         input forwarded, output mirrored, window size followed, and its settings put back
         on every way out. Call it on the main thread for ``SIGWINCH`` to be followed.
 
+        ``approval`` is the gate's result for this command (:class:`Approval`). With a
+        ``privileged`` one and a ``terminal``, a privilege prompt in the output starts
+        sudo passthrough (ADR-0015, §6.1): its line is left out of the capture, and
+        ``CommandResult.passthrough`` says that it happened. Without one, whatever the
+        command prints, the run is as any other: capture stops at the first forwarded key.
+        An approval for other text, or one whose result is rejected or is not a gate
+        result, refuses the command.
+
         Raises :class:`CommandRefused` or :class:`SessionDegraded` (nothing written unless
         the command's own run degraded the session), or :class:`SessionTimeout`.
         """
         data = check_command(command)
+        privileged = _privileged(data, approval)
         self._raise_if_closed()
         self._raise_if_degraded()
 
@@ -1055,6 +1131,15 @@ class Session:
             before = self._tracker.snapshot
             assert before is not None
             owner = None if terminal is None else terminal.own(self._proc.fd)
+            if owner is not None and privileged and self._sudo_prompt is not None:
+                assert approval is not None
+                owner.protect(
+                    sudo_prompt.Passthrough(
+                        self._sudo_prompt,
+                        sudo_implementation=self._sudo_implementation,
+                        allow_pam=approval.pam_prompt is True,
+                    )
+                )
             try:
                 if owner is not None:
                     owner.begin()
@@ -1269,6 +1354,7 @@ class Session:
             before=before,
             input_forwarded=owner is not None and owner.forwarded,
             mirror_dropped=owner is not None and owner.mirror_dropped,
+            passthrough=owner is not None and owner.passthrough,
         )
 
     # ----- the prompt rule (§4.2, brief decision 7) --
@@ -1609,6 +1695,30 @@ class Session:
             self._tracker.eof()
             return []
         return self._tracker.feed(data)
+
+
+def _privileged(data: bytes, approval: Approval | None) -> bool:
+    """Whether ``approval`` is the gate's ``privileged`` result for exactly the command
+    bytes ``data``, which alone lets the run enter sudo passthrough (ADR-0015 point 1).
+    False without an approval or for any other class. An approval that does not fit the
+    command is a caller's error, and the command is refused before anything is written:
+    a result that is not the gate's, one the gate rejected, or one for other text."""
+    if approval is None:
+        return False
+    from nl_shell import gate  # here, so that a session without approvals loads no gate
+
+    verdict = getattr(approval, "verdict", None)
+    if not isinstance(approval, Approval) or type(verdict) is not gate.Result:
+        raise CommandRefused("the approval handed in with the command is not a gate result")
+    if verdict.rejected or verdict.cls not in gate.CLASSES:
+        raise CommandRefused("the gate rejected the command this approval is for")
+    try:
+        approved = check_command(approval.command)
+    except (CommandRefused, AttributeError, TypeError, ValueError):
+        approved = None
+    if approved != data:
+        raise CommandRefused("the approval handed in is for other text than the command")
+    return verdict.cls == "privileged"
 
 
 def _blind_builtins(baseline: Snapshot) -> list[str]:
