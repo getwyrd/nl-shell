@@ -28,6 +28,14 @@ typed (decision 7 of #10). Forwarded input that the command did not read is disc
 the prompt hook before bash reads its next line (decision 6, the drain in
 ``nl_shell.session.RCFILE``).
 
+The one exception is sudo passthrough (ADR-0015, spec §6.1): for a command the gate classed
+``privileged``, the session hands :meth:`_Ownership.protect` a
+``nl_shell.sudo_prompt.Passthrough``. It takes the privilege prompt line out of the
+capture, and after the session's own sudo prompt it lets the capture go on from the next
+line, if the password and Enter were all that was typed. It is told how many bytes each
+write forwarded, where their first line end was and whether the PTY had echo off just
+before, never the bytes.
+
 The real terminal is given by its fds, so tests can use an ``os.openpty()`` pair. Only
 the standard library is imported here.
 """
@@ -477,7 +485,8 @@ class _Ownership:
     :meth:`begin` before the paste, :meth:`read_fds` / :meth:`write_fds` /
     :meth:`pump` at each turn of its loop, :meth:`stop` at the ``D`` record, passes the
     command's output through :meth:`mirror`, and through :meth:`capture` up to the first
-    end-of-output marker (§6.2), and calls :meth:`end` on every way out."""
+    end-of-output marker (§6.2), and calls :meth:`end` on every way out. For a privileged
+    command it calls :meth:`protect` first."""
 
     def __init__(self, terminal: Terminal, master_fd: int) -> None:
         self._terminal = terminal
@@ -497,6 +506,19 @@ class _Ownership:
         self._winch_installed = False
         self._alt = _AltScreen()
         self.forwarded = False  # a byte reached the PTY: capture stopped (decision 7)
+        # Sudo passthrough for this run (``nl_shell.sudo_prompt.Passthrough``); None for
+        # every command the gate did not class privileged. It then decides what is captured.
+        self._passthrough = None
+
+    def protect(self, passthrough) -> None:
+        """Before the paste: the gate classed this command privileged, so a privilege
+        prompt in its output starts sudo passthrough (ADR-0015 point 1)."""
+        self._passthrough = passthrough
+
+    @property
+    def passthrough(self) -> bool:
+        """A privilege prompt was recognised in this run's output."""
+        return self._passthrough is not None and self._passthrough.happened
 
     # ----- the window --
 
@@ -597,6 +619,9 @@ class _Ownership:
         if check_control() or not self._forwarding:
             self.stop()
             return
+        # Asked before the write: whether these bytes can be echoed (sudo passthrough).
+        echo_off = (self._passthrough is not None and self._passthrough.open
+                    and self._echo_is_off())
         try:
             written = os.write(self._master, self._pending[:CHUNK])
         except (BlockingIOError, InterruptedError):
@@ -606,7 +631,26 @@ class _Ownership:
             return
         if written:
             self.forwarded = True
+            if self._passthrough is not None:
+                # It learns how many bytes went and where the first line end was. The
+                # bytes are read in place: no copy of typed input is made for this.
+                ends = [
+                    index
+                    for index in (
+                        self._pending.find(b"\r", 0, written),
+                        self._pending.find(b"\n", 0, written),
+                    )
+                    if index >= 0
+                ]
+                self._passthrough.forwarded(written, min(ends, default=-1), echo_off=echo_off)
             del self._pending[:written]
+
+    def _echo_is_off(self) -> bool:
+        """The session's PTY does not echo input right now. False if that cannot be read."""
+        try:
+            return not termios.tcgetattr(self._master)[3] & termios.ECHO
+        except (termios.error, OSError):
+            return False
 
     def _drop_pending(self) -> None:
         for i in range(len(self._pending)):
@@ -698,12 +742,19 @@ class _Ownership:
 
     def capture(self, data: bytes) -> bytes:
         """What of ``data`` the result may keep: nothing on the alternate screen, and
-        nothing once a byte has been forwarded."""
+        nothing once a byte has been forwarded. In a run that may enter sudo passthrough,
+        the passthrough decides instead of that second rule: it takes out the prompt
+        line, and applies the rule to every key that was not typed at the prompt."""
+        if self._passthrough is not None:
+            return self._alt.filter(self._passthrough.output(data))
         kept = self._alt.filter(data)
         return b"" if self.forwarded else kept
 
     def flush(self) -> bytes:
-        """At the end of the output: the bytes held back in case they started a sequence."""
+        """At the end of the output: the bytes held back in case they started a sequence
+        or a prompt."""
+        if self._passthrough is not None:
+            return self._alt.filter(self._passthrough.end_of_output()) + self._alt.flush()
         kept = self._alt.flush()
         return b"" if self.forwarded else kept
 

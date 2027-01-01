@@ -19,11 +19,36 @@ What the command model knows about the session. Built fresh for every request:
 - the tail of its stdout/stderr, truncated per output (a token cap per command, from
   Butterfish) — long output goes to the quarantined reader instead;
 - `ls` of the cwd;
-- a filtered environment (rules **[OPEN]**, issue in M0);
+- a filtered environment (ADR-0030 §1);
 - retrieved examples from the user's own `~/.bash_history` (ADR-0010).
 
 The training input format is the same as this prompt (ADR-0009), so the student learns to use
 exactly what the REPL gives it. `:context` shows the exact model input.
+
+Built so far (#11, `nl_shell.state_block`). The REPL builds these items for each request of
+the proposal path, in this order, and sends them as one JSON array of `{"label", "text"}`
+objects in the prompt's `{state}` slot:
+
+| Item | Source | What keeps it out |
+|---|---|---|
+| `Working directory: …` | `/proc/<pid>/cwd` of the session's bash, not `pwd` or `$PWD` | not clean as kind `other`, for example a cwd inside a sensitive location |
+| `Last command: …` | the text the session ran | not clean as kind `command`, for example a typed `export API_KEY=…` |
+| `Last command exit status: N` | the control channel's done record | — |
+| `Last command output:` and the text | the command's capture, scrubbed by the secret filter when the command ends, then cut to the last 4096 bytes at a line boundary | the gate's `secret` label; a filter failure; not clean as kind `derived` |
+| `Environment: LANG=…`, `Environment: TERM=…` | the environment the session's bash was started with | not in the host's locale or terminfo inventory; not clean |
+
+Every text passes the secret filter's check (`nl_shell.secret_filter`, ADR-0030) before it
+becomes an item, and only a clean one passes. The filter needs the cwd, the home the session
+started with and the target's `sensitive.toml`; without one of them no text passes. A cwd,
+command or output that is held back leaves a fixed placeholder, so the model knows that
+something is missing. So does output the cap cut, and background output that is waiting
+(spec `pty-protocol/v1` §6.6), which the state block never reads. An environment entry
+that is dropped leaves nothing. The captured bytes are not kept after the scrub; the
+filter's seed set is kept in memory for the session.
+
+Not built: the `ls` of the cwd (no rule says what to do in a sensitive cwd), retrieved
+history (#79), and routing long output to the reader. The shipped CLI starts no session, so
+its state block is empty. The `@@` loop still sends only the exit status of its last step.
 
 ## 8.2 Taint
 
@@ -31,9 +56,9 @@ Every item in the state block carries a taint label by provenance (ADR-0016):
 
 | Label | Examples |
 |---|---|
-| trusted | what the user typed, their confirms and edits, exit codes from the control channel, a cwd made of plain path characters |
+| trusted | what the user typed, their confirms and edits, exit codes from the control channel, a cwd in which every path component matches `[A-Za-z0-9._@+-]+`, `LANG` and `TERM` when the host's inventory holds the value, nl-shell's own placeholders |
 | local-reference | Package-owned man pages and `--help` (harvested in the active target's reference VM; `dpkg` ownership on `ubuntu-26.04`), the tldr snapshot, retrieved *untainted* history |
-| untrusted | stdout, stderr, file contents, file names, env (beyond a fixed list), reader output, anything from the network |
+| untrusted | stdout, stderr, file contents, file names, any other cwd, env (beyond a fixed list), reader output, anything from the network, a command the model proposed (also after the user edited it) |
 
 What the label changes depends on the command's class:
 
@@ -49,6 +74,12 @@ retrieval skips tainted turns.
 Taint is about **who could have written the text**, not whether it looks harmful. A clean
 `ls` listing is still untrusted, because a file name is attacker-chosen.
 
+A fourth label, `secret` (ADR-0025), marks output that stays on screen: the state block
+takes it from the gate's verdict for the command that ran, does not read such output and
+puts a placeholder in its place. Scrubbing does not change a label: masked output is still
+untrusted. The label is a field of each item, and JSON escaping keeps an item's text
+inside its own string, so a directory name or an output line cannot pass for another item.
+
 ## 8.3 The policy gate and risk classes
 
 Every command, typed or proposed (including raw `\cmd` input), is classed by the
@@ -57,17 +88,25 @@ use `ubuntu-26.04`), in [`specs/policy-gate/v1.md`](../specs/policy-gate/v1.md) 
 
 | Class | Examples | Behaviour |
 |---|---|---|
-| read-only | `ls`, `du`, `systemctl status` — only what the allowlist names | runs directly |
+| read-only | `ls`, `cat notes.txt`, `grep -n todo notes.txt` — only what the allowlist names | runs directly |
 | mutating | `mkdir`, `apt install`, `git status` (repository config can run commands) | shown, then confirmed |
 | session-altering | `alias`, `source`, `export PATH=…`, function definitions | confirmed, with a warning that later commands are classed differently |
 | destructive | `rm -r`, `dd`, `mkfs`, `chmod -R`, `kill -9 -1` | explicit confirm |
 | privileged | `sudo`, `pkexec`, `su`, `doas` | always confirm |
 
 Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix assignment,
-a redirection or a non-literal command word makes it at least mutating. Before anything
+a redirection or a non-literal command word makes it at least mutating. So does a listed
+reader that would wait for the keyboard: `cat`, `grep todo` or `tr a b` with no file and no
+pipe, and `cat notes.txt -`. The target's list is short on purpose: `du`, `sort`,
+`systemctl status` and `jq` are not on it (spec §6.4). Before anything
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
-make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
+make it at least mutating. The gate's facts about a line hold for a new shell, and the
+gate does not yet check all the session state they rest on (the command hash table,
+loaded builtins, some options, the exported environment). The snapshot reports that state
+(spec `pty-protocol/v1` §3); the live-session step that reads it is not built (#192). A
+line is read-only only when every such item is covered; until then, none is (spec
+`policy-gate/v1` §7.8, ADR-0031). A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
 here-document or here-string into sudo, redirections to fd 3, and any write or export of
 `SUDO_PROMPT` or `SUDO_ASKPASS` that the gate can read, also by a builtin that takes the name, such
 as `read SUDO_PROMPT`). The model's label can raise a class, never lower it. Unparseable means at
@@ -103,6 +142,14 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+The snapshot reports the shell state that read-only judgement depends on and an earlier line can
+change (spec `pty-protocol/v1` §3): the shell options, the three variables that must be unset
+(`BASH_COMPAT`, `EXECIGNORE`, `auto_resume`), whether the exported environment and bash's
+executable mappings (a loaded builtin) still equal the ones at the first prompt, and bash's working
+directory, read from outside. The prompt hook also empties bash's table of remembered command
+paths before every line. The session only reports these values; the gate does not read them yet
+(#192).
+
 Some programs open a shell when they get no command of their own, such as `unshare`, `chroot /mnt` or
 `script`, and `at` queues text for one. The gate treats what they read from stdin as code:
 `echo ls | unshare` is destructive. It also reads the text of a here-string or here-document, so
@@ -121,6 +168,12 @@ stored, as if it ran then. So `trap 'sudo -i' EXIT` is privileged, `alias ls='su
 and `alias ll='ls -l'` stays session-altering. Stored code that the gate cannot read, such as
 `trap "$x" EXIT` or the file of `BASH_ENV`, is at least destructive. The builtins and their options are
 the table `stores_code` of `commands.toml`.
+
+The script of a child shell such as `bash -c '…'` or `bash <<<'…'` stays code the gate cannot read,
+but the gate judges the code that it stores in the same way: a handler there runs when the child
+exits. So a proposal of `bash -c 'trap "sudo -i" EXIT'` is rejected, while
+`bash -c 'trap "echo bye" EXIT; ls'` stays destructive and can be confirmed. The other commands in
+such a script add nothing.
 
 Code the gate cannot read can still show something. When `bash -c '…'` holds one simple command that ends in a
 variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
@@ -185,10 +238,31 @@ what the prompt hook and the prompt print is left out; pty-protocol v1 §6.2 has
 their limits. The filter and the capture both assume that the real terminal decodes UTF-8: a
 lone byte `0x9b` is text to it, not a control (same section).
 
-**Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
+**Sudo passthrough** (ADR-0015) additionally keeps the prompt line out of the capture. It
 starts only when the gate classed the running command privileged *and* the session's own
 `SUDO_PROMPT` (random per session) or a PAM prompt for `su`/`pkexec` appears. It ends at
 the command's done record on the control channel, never on printed text.
+
+The session does this for one command at a time (pty-protocol v1 §6.1). Its rcfile exports
+the `SUDO_PROMPT` value, a new one at every start. The caller hands `Session.run` the
+gate's own result for exactly the command text; only a `privileged`, not rejected result
+lets a prompt in the output start passthrough, and an approval for other text or a
+rejected one refuses the command. The model's risk label, printed text and
+`failure_classes.is_privileged` give no such authority. The prompt line reaches the real
+terminal but not the captured output: the prompt, the feedback asterisks and the
+sequences that erase them, up to the line end. After the first sudo prompt of a command,
+capture goes on with the next line if the keys forwarded meanwhile were one entered line,
+typed while the PTY had echo off. After anything else it stays stopped until the done
+record: a second prompt, a PAM prompt, a key before the prompt or after Enter, a prompt
+left with Ctrl-C. `CommandResult.passthrough` tells the caller that a prompt was
+recognised, and nothing about it.
+
+Not built yet: the shipped CLI has no execution authority, so no command reaches this path
+outside the tests (#266); the tests use a fake sudo that writes the recorded sudo-rs bytes,
+and the test against real sudo-rs is #75; `sudo -k` after a privileged command and the
+warm-cache warning (ADR-0015 point 6, under #266); full passthrough for a typed root shell
+(point 5); the session log that records `passthrough: true` (#18). Which commands ask with
+the PAM prompt is for the caller to say; no caller does yet.
 
 ## 8.5 The quarantined reader (dual-LLM pattern)
 

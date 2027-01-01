@@ -14,17 +14,17 @@ import json
 import shutil
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TextIO
 
-from nl_shell import agent, confirm, gate, input_modes, proposal, render
+from nl_shell import agent, confirm, gate, input_modes, proposal, render, secret_filter, state_block
 from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.model_state import ModelState
 from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
-from nl_shell.session import CommandRefused, SessionError
+from nl_shell.session import Approval, CommandRefused, SessionError
 
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
@@ -40,8 +40,10 @@ AGENT_CLEANUP_FAILED = "Agent credential cleanup failed. Ending this session."
 TOO_NARROW = "Terminal too narrow to display the command safely."
 STAGE_PROMPT = "Run this proposal with y [No]: "
 EDIT_PROMPT = "Edit command: "
-CLEAN_LABELS = frozenset({"trusted", "local-reference"})
-PROMPT_LABELS = CLEAN_LABELS | {"untrusted"}
+# The labels a state item may carry into a model request (`state_block.for_prompt`).
+CLEAN_LABELS = state_block.CLEAN_LABELS
+PROMPT_LABELS = state_block.PROMPT_LABELS
+_UNREAD = object()  # the target's sensitive locations have not been loaded yet
 NO_BACKEND = (
     "No model backend is configured, so nl-shell can't answer this yet: "
     "the model client arrives with #77."
@@ -92,10 +94,15 @@ class Authorization:
 
     A privileged assessment must also provide the protected terminal path. The
     classification-only gate must not be wrapped as complete authority.
+
+    ``pam_prompt`` says the command runs ``su`` or ``pkexec``, which ask with PAM's
+    prompt (ADR-0015 point 1). The gate's result does not name the program, so the
+    authority that holds the gate's walk says it.
     """
 
     assessment: confirm.Assessment
     terminal: Terminal | None = None
+    pam_prompt: bool = False
 
 
 class Authority(Protocol):
@@ -124,6 +131,11 @@ class Decision:
     session: Session | None = None
     snapshot: Snapshot | None = None
     terminal: Terminal | None = None
+    # The authority's own verdict for ``source``, before the model's label could raise its
+    # class (``assessment`` holds the raised one), and whether it said the command asks
+    # with PAM's prompt. None without execution authority.
+    gated: gate.Result | None = None
+    pam_prompt: bool = False
 
     @property
     def rejected(self) -> bool:
@@ -148,6 +160,17 @@ class Decision:
         )
 
 
+def _handoff(decision: Decision) -> dict[str, Approval]:
+    """What the session is told about a command the gate classed privileged: the gate's
+    own result, bound to the text it was given for (ADR-0015 point 1). The session lets a
+    privilege prompt start sudo passthrough only with it. A class that only the model's
+    label raised to privileged hands over nothing, and neither does any other class."""
+    gated = decision.gated
+    if isinstance(gated, gate.Result) and gated.cls == "privileged" and not gated.rejected:
+        return {"approval": Approval(decision.source, gated, pam_prompt=decision.pam_prompt)}
+    return {}
+
+
 class Repl:
     """One REPL session. ``read`` returns the next line or raises EOFError."""
 
@@ -167,6 +190,7 @@ class Repl:
         keep_credentials: bool = False,
         model_state: ModelState | None = None,
         while_reading: Callable[[Callable[[], None]], None] | None = None,
+        inventory: Callable[[], state_block.Inventory] | None = None,
     ) -> None:
         if backend is not None and prompts is None:
             raise ValueError("a Repl with a backend needs the prompts to build its input")
@@ -184,7 +208,19 @@ class Repl:
         self._edit = edit
         self._agent_cleanup = agent_cleanup
         self._keep_credentials = keep_credentials
-        self._status: int | None = None
+        # What the state block (nl_shell.state_block) needs between requests. All of it
+        # is kept in memory only, for the session it was read from:
+        # the last command that ran, with its output already scrubbed and cut;
+        self._last: state_block.LastCommand | None = None
+        # the secret filter's seed set, which starts from the session's spawn environment
+        # and grows with what each scrub finds (ADR-0030 §2);
+        self._seeds = secret_filter.seeds_from_env({})
+        self._seeded: object | None = None
+        # the host's locale and terminfo names, read at the first request that needs them;
+        self._inventory = inventory if inventory is not None else state_block.host_inventory
+        self._host: object | None = None
+        # and the target's sensitive locations (ADR-0025), which the filter matches paths on.
+        self._locations: object = _UNREAD
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
         # Whether the model answers. Whoever builds the session passes the state it also
@@ -368,7 +404,13 @@ class Repl:
                         assessment, verdict=replace(verdict, cls=label)
                     )
                 return Decision(
-                    source, assessment, session, snapshot, authorization.terminal
+                    source,
+                    assessment,
+                    session,
+                    snapshot,
+                    authorization.terminal,
+                    gated=verdict,
+                    pam_prompt=getattr(authorization, "pam_prompt", False) is True,
                 )
         assessment = confirm.Assessment(
             gate.classify(source, origin=origin, label=label, target_id=self._target_id)
@@ -463,22 +505,111 @@ class Repl:
             or (still_current is not None and not still_current())
         ):
             return AUTHORITY_UNAVAILABLE
+        ran_in = self._cwd(session)  # before the command can change it
         try:
-            result = session.run(approved, terminal=decision.terminal)
+            result = session.run(approved, terminal=decision.terminal, **_handoff(decision))
         except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
             return "Command submission did not complete."
         if not result.ran:
             return "No command ran."
-        self._status = result.status
+        self._record(
+            session,
+            approved,
+            result,
+            decision.assessment.verdict,
+            typed=candidate is None,
+            ran_in=ran_in,
+        )
         if on_run is not None:
             on_run(result, decision)
         return f"Command exited with status {result.status}."
 
+    def _filter_facts(
+        self, session: Session
+    ) -> tuple[Mapping[str, str] | None, secret_filter.SeedSet]:
+        """The environment ``session``'s bash was started with, and the seed set. A new
+        session starts a new seed set and has no last command. A session that does not
+        give its spawn environment gets a seed set no filter call accepts."""
+        env = getattr(session, "spawn_env", None)
+        if not isinstance(env, Mapping):
+            env = None
+        if self._seeded is not session:
+            self._seeded = session
+            self._seeds = secret_filter.seeds_from_env(env)  # type: ignore[arg-type]
+            self._last = None
+        return env, self._seeds
+
+    def _filter_context(
+        self, cwd: str | None, env: Mapping[str, str] | None
+    ) -> secret_filter.Context | None:
+        """What the secret filter needs to know about this request, or None if a part is
+        missing: the cwd, the home the session's bash started with, and the target's
+        sensitive locations."""
+        if self._locations is _UNREAD:
+            self._locations = state_block.sensitive_locations(self._target_id)
+        home = env.get("HOME") if env is not None else None
+        return state_block.context_for(cwd, home, self._locations)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _cwd(session: Session) -> str | None:
+        """The working directory of ``session``'s bash right now, or None."""
+        return state_block.read_cwd(
+            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
+        )
+
+    def _record(
+        self,
+        session: Session,
+        source: str,
+        result: CommandResult,
+        verdict: gate.Result,
+        *,
+        typed: bool,
+        ran_in: str | None,
+    ) -> None:
+        """Keep what the next request's state block shows of the command that just ran:
+        ``source`` as the session ran it, and ``typed`` False when the model proposed it.
+        Its output is scrubbed and cut here; the captured bytes are not kept. Output that
+        ``verdict`` labels ``secret`` is not read at all.
+
+        ``ran_in`` is the session's cwd from before the command was submitted. A command
+        such as ``cat .ssh/config; cd /tmp`` names its file below that directory, so the
+        command and its output are checked with it as well as with the cwd of now."""
+        env, seeds = self._filter_facts(session)
+        kept, self._seeds = state_block.keep_output(
+            result.output,
+            truncated=result.output_truncated,
+            # A verdict without the field is read as secret.
+            output_label=getattr(verdict, "output_label", state_block.SECRET),
+            context=self._filter_context(self._cwd(session), env),
+            started=self._filter_context(ran_in, env),
+            seeds=seeds,
+        )
+        self._last = state_block.LastCommand(source, typed, result.status, kept, ran_in)
+
     def _state_items(self) -> Sequence[StateItem]:
-        """Prelabelled items for the current request, before prompt selection."""
-        if self._status is None:
+        """The labelled items of the current request, before prompt selection: the
+        session's cwd, the last command with its status and output, and the admitted
+        environment (``nl_shell.state_block``). Without a session there are none."""
+        session = self._session
+        if session is None:
             return ()
-        return (StateItem("trusted", f"Last command exit status: {self._status}"),)
+        env, seeds = self._filter_facts(session)
+        cwd = self._cwd(session)
+        if self._host is None and state_block.env_candidates(env):
+            try:
+                self._host = self._inventory()
+            except Exception:
+                self._host = state_block.Inventory()  # no inventory: nothing is admitted
+        return state_block.build(
+            cwd=cwd,
+            last=self._last,
+            env=env,
+            inventory=self._host,
+            background_waiting=getattr(session, "background_waiting", False) is True,
+            context=self._filter_context(cwd, env),
+            seeds=seeds,
+        )
 
     def _propose(self, request: str, *, staged: bool = False) -> str:
         if self._backend is None or self._prompts is None:
@@ -487,17 +618,19 @@ class Repl:
         from nl_shell.backend import BackendError
 
         # Allow only canonical displayable labels. This also drops unknown, unlabelled
-        # and noncanonical secret labels before either model input is rendered.
-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
+        # and noncanonical secret labels before either model input is rendered. The
+        # selection and its text come from one call, which the prompt regression tests
+        # use too (#264).
+        state = state_block.for_prompt(self._state_items(), PROMPT_LABELS)
         while True:
+            items = state.items
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
-            state = json.dumps([{"label": item.label, "text": item.text} for item in items])
             # Nothing is built or sent while the model is unavailable, so `:context`
             # keeps the last input that was really sent.
             waiting = self._model.waiting_reason()
             if waiting is not None:
                 return MODEL_UNAVAILABLE.format(reason=waiting)
-            messages = prompts.build(self._prompts, request, state=state if items else "")
+            messages = prompts.build(self._prompts, request, state=state.text)
             self._last_input = messages
             try:
                 raw = self._backend.complete(messages)
@@ -517,7 +650,7 @@ class Repl:
                     return REJECTED
                 if decision.assessment.verdict.cls == "privileged":
                     # The next request cannot enter this branch: no untrusted items remain.
-                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                    state = state_block.for_prompt(items, CLEAN_LABELS)
                     continue
             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
 

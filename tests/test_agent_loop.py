@@ -81,7 +81,7 @@ class Recorder:
             terminal=TERMINAL if level == "privileged" else None,
         )
 
-    def run(self, source, *, terminal=None):
+    def run(self, source, *, terminal=None, approval=None):
         self.trace.append(submitted(source, terminal))
         self.cache_at_submit.append((source, self.warm))
         if terminal is TERMINAL:

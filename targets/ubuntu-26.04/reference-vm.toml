@@ -1,0 +1,70 @@
+# The reference VM of the ubuntu-26.04 target (#22): what scripts/reference_vm.py builds a
+# disposable guest from. How to use it: docs/reference-vm.md. Only that script and
+# tests/test_reference_vm.py read this file; nl-shell itself never does.
+#
+# schema_version = 1, then:
+#
+#   [media]     the installer the guest is built from, as a volume in a libvirt pool
+#     name      the file name the hash below belongs to (for the reader; the volume to use
+#               is named on the command line)
+#     size      its size in bytes
+#     sha256    its SHA-256, as published in https://releases.ubuntu.com/26.04/SHA256SUMS.
+#               `build` reads the volume through libvirt and creates nothing unless the
+#               bytes have this hash.
+#     kernel, initrd
+#               the installer's kernel and initrd inside the image. `build` boots them
+#               directly so that it can put `autoinstall` on the kernel command line.
+#
+#   [guest]     the shape of the virtual machine
+#     osinfo    the libosinfo name given to virt-install. There is no `ubuntu26.04` entry
+#               yet; this was the newest Ubuntu entry on the build host on 2027-01-01.
+#     machine   the QEMU machine type (`pc` is i440fx with BIOS firmware, which lets
+#               libvirt keep the snapshot inside the qcow2 disk)
+#     vcpus, memory_mib, disk_gib
+#
+#   [packages]
+#     ubuntu    Ubuntu packages installed on top of the installer's standard server
+#               install, by name. The archive decides the versions, so two builds can
+#               differ. The Python requirements are not listed here: `build` reads them
+#               from pyproject.toml ([project].dependencies and the `dev` extra).
+#
+#   [snapshot]
+#     required_files
+#               files that must exist and be non-empty in the guest before the snapshot is
+#               taken: the command-not-found database ([command_provider] in target.toml)
+#               and the Unicode data tests/test_charsafety.py reads.
+
+schema_version = 1
+
+[media]
+name = "ubuntu-26.04-live-server-amd64.iso"
+size = 2918598656
+sha256 = "dec49008a71f6098d0bcfc822021f4d042d5f2db279e4d75bdd981304f1ca5d9"
+kernel = "casper/vmlinuz"
+initrd = "casper/initrd"
+
+[guest]
+osinfo = "ubuntu25.10"
+machine = "pc"
+vcpus = 4
+memory_mib = 8192
+disk_gib = 25
+
+[packages]
+ubuntu = [
+    "openssh-server",
+    "python3",
+    "python3-venv",
+    "python3-pip",
+    "bash",
+    "sudo-rs",
+    "command-not-found",
+    "unicode-data",
+    "git",
+]
+
+[snapshot]
+required_files = [
+    "/var/lib/command-not-found/commands.db",
+    "/usr/share/unicode/UnicodeData.txt",
+]

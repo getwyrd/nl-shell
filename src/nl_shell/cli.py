@@ -109,7 +109,8 @@ def main(
             target_id=selection.target.id,
             model_state=model,
         ).run()
-    session = Session.start()
+    # The target says which sudo it has, and so how the session's sudo prompt is printed.
+    session = Session.start(sudo_implementation=selection.target.sudo_implementation)
     try:
         return Repl.interactive(
             status_lines=status_lines,

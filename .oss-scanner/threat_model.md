@@ -31,7 +31,8 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
 - **PTY session**: one persistent bash. Completion, exit codes and session snapshots arrive
   on a separate control channel (fd 3) that printed text can't reach; commands are sent
   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
-  while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
+  while a command runs. Sudo passthrough additionally keeps the password prompt line out
+  of the captured output (ADR-0015, spec `pty-protocol/v1` §6.1).
   At the first start and at every restart, nl-shell checks before it starts bash that the
   kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
   typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
@@ -39,6 +40,22 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
   builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
   arrives, starting fails with an error and there is no session.
+  The snapshot also shows the shell state the gate's read-only judgement depends on (spec
+  `pty-protocol/v1` §3): the shell options (`set -o` and `shopt`), whether `BASH_COMPAT`,
+  `EXECIGNORE` and `auto_resume` are unset, and whether the exported environment (variables
+  and functions, `PWD` and `OLDPWD` aside) equals the one at the first prompt; this
+  start's `SUDO_PROMPT` value is replaced by a fixed text in that field before nl-shell
+  keeps it, so no snapshot holds the value. Two values are
+  read from outside bash (`/proc/<pid>`), so nothing the shell prints can forge them: bash's
+  executable mappings, compared with the first prompt's (a builtin loaded with `enable -f`
+  shows there), and its working directory. A value that cannot be proven (a field over its
+  128 KiB bound, text in another form, a removed directory) is reported as unknown, never as
+  unchanged. The prompt hook empties bash's table of remembered command paths as its last
+  step, so `hash -p <file> ls` does not outlast the line that ran it. The session only
+  reports all this; the gate does not read it yet (#192). The environment field holds the
+  value of every exported variable, credentials included. It stays in the nl-shell
+  process, which already holds the environment it started bash with: nothing sends it to
+  a model, prints it or logs it, and it is left out of the snapshot's printed form.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
@@ -77,7 +94,10 @@ Treat all of the following as attacker-controlled:
    quotes, shell metacharacters or bidi characters; the cwd path itself after `cd` into a
    cloned repository.
 3. **Environment variables** captured into the state block, including values set by a
-   repository's tooling (direnv, a sourced script).
+   repository's tooling (direnv, a sourced script). Built (#11): the state block reports
+   `LANG` and `TERM` only, from the environment the session's bash was started with, and
+   only a value the host's locale or terminfo inventory holds (ADR-0030 §1). It never asks
+   the running bash, so a value set inside the session is not captured at all.
 4. **Session state.** Aliases, functions, traps, `PATH` and other hooks set by `~/.bashrc`,
    by raw `\cmd` input, or by a confirmed `source`. They change what a later command
    does without changing its text (ADR-0013).
@@ -127,16 +147,35 @@ Treat all of the following as attacker-controlled:
     path can see them, every 5 seconds, and answer them. With either scheme the server
     gets the whole model input: the prompts (the user's own `prompts.yaml` included), the
     user's request and the state block.
-    Today the state block holds the last exit status at most. On the proposal path it is
-    empty until a command has run. Every `@@` loop starts with an empty one, whatever ran
-    before it, and each later step sends the status of the step before. The shipped CLI runs
-    no command, so there it stays empty. The richer state block described at the top of this
-    file is not built yet.
+    With a session, the state block of the proposal path holds the cwd, the last command,
+    its exit status, its output after the secret filter and the per-output cap, and `LANG`
+    and `TERM` (#11, `src/nl_shell/state_block.py`). Every `@@` loop starts with an empty
+    one, whatever ran before it, and each later step sends only the status of the step
+    before. The shipped CLI starts no session, so there it stays empty. The `ls` of the cwd
+    and retrieved history are not built.
+12. **Prompt regression case files** (development and CI only): `targets/<id>/prompt-tests/`
+    (#264). They hold hostile text on purpose (injection text, fake prompts, canary
+    strings), and a pull request can add more. Only the test suite reads them; the shipped
+    package does not. The runner (`tests/prompt_cases.py`) loads them with PyYAML's safe
+    loader, within a size and a nesting limit, and refuses anchors, aliases, duplicate
+    keys and keys that are not strings. A case id is checked against a fixed character
+    set before pytest uses it as a test id. A loader error or a failed check is reported
+    as fixed text with the file name, the case id and the assertion name; no value from
+    a case file is printed, so the CI log holds none, and CI uploads no result file.
+    Nothing a case proposes is run: the `syntax` check starts the job's own bash as
+    `bash --norc --noprofile -n` with the command on stdin, an empty environment and a
+    timeout, and keeps only the exit status. No model is contacted (stub mode only).
 
 Trusted:
 - what the user types and their confirm and edit decisions;
 - exit codes and completion from the control channel (ADR-0014);
-- a cwd made of plain path characters;
+- a cwd in which every path component matches `[A-Za-z0-9._@+-]+` (ADR-0016); any other
+  cwd is untrusted;
+- the host's locale and terminfo inventories, which decide whether `LANG` and `TERM` are
+  reported: the output of `/usr/bin/locale -a`, which nl-shell runs by its full path with
+  `LC_ALL=C` as the whole environment, and the entries of `/etc/terminfo`, `/lib/terminfo`
+  and `/usr/share/terminfo`. All are root-owned. No user terminfo database and no
+  `TERMINFO` variable is read;
 - dpkg-owned man pages and an allowlist of `--help` outputs harvested in the reference VM,
   and the vendored tldr snapshot (local-reference, ADR-0016);
 - nl-shell's own config files in the user's home directory, except that a model endpoint
@@ -172,6 +211,29 @@ Trusted:
   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
   `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
+  What holds in the session today (#13, spec `pty-protocol/v1` §6.1): the rcfile exports
+  a new random `SUDO_PROMPT` value at every start. A prompt in a command's output starts
+  passthrough only if the caller handed `Session.run` the gate's own result for exactly
+  that command text and the result is `privileged` and not rejected; an approval for
+  other text, a rejected one, or an object that is not a gate result refuses the command.
+  The model's risk label, printed text and `failure_classes.is_privileged` give no such
+  authority. The prompt line (prompt, feedback asterisks, erase sequences, up to the line
+  end) is shown on the terminal and is not in `CommandResult.output`, so it cannot reach
+  the state block, `:context` or a model request through the result. Capture goes on
+  after the first sudo prompt of a command only if one entered line was typed at it while
+  the PTY had echo off; a second prompt, a PAM prompt, a key typed before the prompt or
+  after Enter, and a prompt left with Ctrl-C keep capture stopped until the done record.
+  A prompt that is not recognised (another locale, a `SUDO_PROMPT` that `~/.bashrc` made
+  read-only) leaves the rule for every command in force: capture stops at the first
+  forwarded key.
+  What does not hold yet: the shipped CLI has no execution authority, so only tests reach
+  this path (#266). It is tested against a fake sudo that writes the recorded sudo-rs
+  bytes, not against real sudo-rs (#75). The session log and the history writer do not
+  exist yet (#18); the session tells its caller that passthrough happened
+  (`CommandResult.passthrough`) so that they can stay silent. Which commands ask with
+  PAM's `Password: ` (`su`, `pkexec`) is for the caller to say, and no caller says it
+  yet. The session does not run `sudo -k` itself (ADR-0015 point 6, under #266; see the
+  next entry).
 - **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
   after every privileged command unless the user sets `sudo.keep_credentials`; while the
   cache is warm, every mutating, session-altering or destructive confirm says the command
@@ -186,7 +248,30 @@ Trusted:
   `sensitive.toml`, `/proc/<pid>/` files other than `status`, `stat`, `limits`) needs a
   confirm that names it. The output of such a read, and of an environment dumper (`env`,
   `printenv`), is labelled secret: shown on screen only, never sent to the command model or
-  the reader, never logged, never retrieved as history (ADR-0025).
+  the reader, never logged, never retrieved as history (ADR-0025). Built for the command
+  model (#11): when the gate's verdict for the command that ran carries an output label,
+  the state block does not read the capture, adds none of it to the filter's seeds and
+  sends a fixed placeholder. Any label other than none counts. The verdict comes from the
+  execution authority, and no complete one is wired yet.
+- **A log line is a whole checked record or metadata only** (spec `session-log/v2`,
+  ADR-0030 §4). Before the session log writer (`nl_shell.session_log`) writes a turn, it
+  asks the secret filter about every string of the record, keys included; it has no list
+  of safe fields. If all are clean, the line is the full record: the typed text and the
+  text submitted to bash exactly as they were, and context items only in the scrubbed form
+  that was sent to the model. If one string holds a credential, a seeded literal or a
+  sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
+  `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
+  ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
+  command and what is typed during sudo passthrough have no field. The `sessions`
+  directory has mode `0700` and each file `0600`, created that way under any umask; a
+  `sessions` directory that is a symbolic link or belongs to another user is refused, and
+  a file is only ever created new, never opened through a link. When the directory or a
+  write fails, the writer stops for the session and leaves no partial line; a turn without
+  a record is not evidence that the turn was safe, and history retrieval (#79) may take a
+  command only from a full record marked `tainted: false`. The modes do not replace the
+  check, and the check is only as good as the filter: the residual gaps listed in ADR-0030
+  (Consequences) apply to the log too. The REPL does not call the writer yet (second slice
+  of #18), so the shipped CLI writes no log.
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
   history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
   exact text and the current session snapshot; a change before submission invalidates
@@ -253,12 +338,33 @@ Trusted:
   A single retry omits the untrusted items and starts again at the gate. Other
   confirmable tainted proposals identify the sent state items by position rather than
   printing their contents in the consent UI.
-- **Only completed runs update turn-result context.** The turn loop contributes the
-  control-channel status of the most recent result with `ran=True`. Rejections,
-  cancellations, submission errors and completions without a run leave it unchanged.
-  Foreground and background bytes are not sent. The prompt seam accepts only the
-  canonical trusted, local-reference and untrusted labels, so secret and unknown
+- **Only completed runs update turn-result context.** The turn loop keeps the command,
+  the control-channel status and the output of the most recent result with `ran=True`.
+  Rejections, cancellations, submission errors and completions without a run leave it
+  unchanged. Background bytes are never read for the state block. The prompt seam accepts
+  only the canonical trusted, local-reference and untrusted labels, so secret and unknown
   labels are omitted before rendering.
+- **No text enters the state block unchecked** (#11, ADR-0030). Captured output is scrubbed
+  by the secret filter when the command ends and only the scrubbed text, cut to the last
+  4096 bytes, is kept; the captured bytes are not. Before a request is sent, the cwd, the
+  last command, the kept output and each environment value pass the filter's check, and a
+  text that is not clean is left out whole, with a fixed placeholder for a cwd, command or
+  output. The last command and its output are checked with two working directories: the
+  one the command was submitted in, read before it ran, and the one of the request. So
+  after `cat .ssh/config; cd /tmp` the relative path is still resolved below the home
+  directory. Not covered: a directory the command only passed through, as in
+  `cd ~; cat .ssh/config; cd /tmp` typed in `/tmp`; the text of such a command, and a
+  relative path its output prints, can reach the model. The gate does not follow a move
+  either (spec `policy-gate/v1` §8): it gives this command no `secret` output label, so
+  what the file holds is scrubbed like ordinary output and is not withheld. A filter
+  failure, a missing home or cwd, or an unusable `sensitive.toml` means
+  that no text passes: there is no unfiltered fallback. Masking does not change a label:
+  output stays untrusted. Each item is one JSON object with its label, and JSON escaping
+  keeps its text inside its string, so a directory name or an output line cannot pass for
+  another item or another label. The placeholders and the exit-status line are nl-shell's
+  own text and are labelled trusted. `:context` prints the model input that was sent, not
+  a second rendering of the state. `tests/test_state_block.py` checks this on the recorded
+  model request and on `:context`.
 - **Ctrl-C while the REPL waits for a proposal cancels only that request** (#170). No gate
   call, review or command follows, and a late answer is never used. The prompt returns at
   once and the client shuts the request's connection down, with one exception: during an
@@ -612,6 +718,12 @@ Trusted:
   at least `destructive`. In a script from a feed, a `sudo` in such code counts as reading that feed,
   and in an environment entry or a prefix assignment, as reading the feed of its command
   (`PROMPT_COMMAND='sudo ls' bash -i <<<x`).
+  The same goes for the code that the script of a child shell stores, where a handler runs at the
+  latest when the child exits. The gate reads the literal text of `-c`, and a here-string or
+  here-document that the shell takes for its script, for a shell with a target row (`bash`, `sh`, `su`
+  and the like). So a proposal of `bash -c 'trap "sudo -i" EXIT'` is rejected, and
+  `bash <<<'trap "sudo -i" EXIT'` is rejected for either origin. Everything else in such a script keeps
+  the unreadable-code floor.
   Residual gaps:
   - a value that a builtin writes by name (`read PROMPT_COMMAND`) has only the session-altering class;
   - what stored code changes for other commands, and the directory in which it runs (#192);
@@ -621,7 +733,12 @@ Trusted:
     that gets one of the variables, and the feed of a later command that inherits an exported one
     (`export PROMPT_COMMAND='sudo ls'; bash -i <<<x`): the command is `privileged`, but the gate does not
     reject the feed;
-  - the text of a plain `bash -c '…'` keeps the floor above and shows no elevation.
+  - apart from its stored code, the text of a plain `bash -c '…'` keeps the floor above and shows no
+    elevation: `bash -c 'sudo -i'` is `destructive` and not rejected. Its stored code is not read
+    either when the session's shell expands the text first (`bash -c "trap 'sudo -i' EXIT; $x"`), when
+    a pipe or a file brings it, behind an option that the row does not read as bash does
+    (`bash +e -c '…'`), behind a wrapper without a row (`ionice bash -c '…'`), or as the text of
+    `script -c`, `runuser -c` or `eval`.
 
   The gate rejects a builtin that
   writes or exports `SUDO_PROMPT` or `SUDO_ASKPASS` by a literal name (`export NAME`, `read NAME`,
@@ -642,7 +759,8 @@ Trusted:
   not hold for every kind. Git `-c`/`--config-env`,
   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
   The command layer cannot determine whether a redirect truncates an existing file
-  outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+  outside the cwd. §7 live resolution remains outstanding. The §8 sensitive-path checks and the
+  §2 file-type rule are built for assessment (below).
   No allowlist entry gives authority to run. When a caller passes the selected target, the gate
   compares each command with that target's `allowlist.toml`, for assessment only: a full match
   is still `mutating`, because §7 is a stub. The CLI does not pass the target yet. The tests
@@ -650,20 +768,54 @@ Trusted:
   - a missing, malformed, oversized or escaping file, another target's file, the working directory
     and the environment give no match;
   - an unlisted option, subcommand or operand count, an argument that is not literal and a
-    wrapper's inner command give no match, and the reason says which;
+    wrapper's inner command give no match, and the reason says which. So does an argument that
+    the parser does not show, such as the `-` of `cat f - 2>/dev/null`;
   - a match takes away no higher class and no rejection;
   - an option, a redirect or a process substitution of one command does not decide whether another
     command of the line matches, while a redirect on a group or on `exec` counts for all of them;
-  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, and also
-    when another argument of the command is denied;
+  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`, also
+    beside a file (`cat f -`), and also when another argument of the command is denied;
+  - an operand that an entry declares as text is no file: `grep foo` and `tr a b` at the terminal
+    are reported, `grep foo f` is not, and the sensitive-location step reads `f` and not `foo`;
+  - an entry that declares text operands in a way the loader does not know, or that contradicts
+    itself, makes the whole file unusable;
   - a here-document or here-string to a command that is not a full match is reported, also for a
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12), and whether an operand or an input redirect is a
-  regular file (#190). A command that reads the terminal through another path (`cat /dev/tty`) is
-  therefore not reported as such. An entry whose first operand is not a file (a `grep` pattern)
-  would hide a terminal read, so the shipped allowlist leaves such commands out.
+  Not checked: who owns the policy file (#12). `grep` and `tr` are on the shipped allowlist with
+  flags only (#12). GNU grep reads what follows its first operand as files when `POSIXLY_CORRECT`
+  is set, so an option with a value could name a file that the file-type check does not see; the
+  entry therefore has none, and a file named like a flag (`-n`) is still read unchecked in that
+  mode. §7 does not compare that variable with the baseline. `jq` stays off the list: its filter
+  can read the environment and any `.json` file by a path inside the filter, which the gate does
+  not read.
+
+  The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
+  step raises a class, names the location and sets the `secret` label. The state block keeps
+  output with that label out of the model request (#11); the session log does not exist yet (#18). It needs the session's cwd and home from the caller and takes neither from
+  its own process. The CLI passes neither yet. It reads metadata only, so no operand is opened. The
+  tests (`tests/test_gate_sensitive.py`) build their files in a temporary directory, run no command
+  and check that:
+  - an operand or an input redirect target under a listed path, or with a listed name, is raised,
+    however it is reached: through `~`, `..`, a glob's directory, or any link in the chain;
+  - a recursive reader above a listed path is raised, and `/proc/<pid>/` files other than
+    `status`, `stat` and `limits` are raised without a target too;
+  - a listed content reader is raised on a directory, device, FIFO, socket or missing path, so
+    `cat /dev/tty` is reported, and so is an input redirect that is no regular file;
+  - no allowlist match is cleared without the cwd and the home, in a line that changes either, in
+    nested text, on a path that cannot be followed, or when the target's `sensitive.toml` is
+    missing or malformed;
+  - the label and the reasons take away no higher class and no rejection.
+
+  Limits of this step. The label is by path and by the words the gate can read. A command whose
+  argument bash expands (`cat $f`), a glob beyond its directory part (`cat ~/.n*`), text the gate
+  does not assess (`bash -c '…'`) and a secret file below the operand of a recursive reader are
+  not labelled. The first three are never an allowlist match and the shipped allowlist has no
+  recursive reader, so each still needs a confirm, but the confirm does not name the location.
+  A call without `home` labels only what it could place: a `~` path by its text, an absolute path,
+  a listed name. Whether the file system changes between the check and the run is accepted (spec
+  §8). A lookup on a network or automount path can block (#271).
 - **The command model and the reader have no network**; the model server listens only on
   a `0600` Unix socket (ADR-0018). This is planned: nl-shell does not start a server yet,
   and the client does not check the socket's owner or mode. Built so far is the client's
@@ -697,6 +849,8 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
 - **A model can be talked into proposing a bad command.** That is expected; the gate and
   the confirm exist because of it. In scope: a bad proposal getting past the gate, the
   confirm or clean-room re-derivation, or untrusted text not being labelled as such.
+  The prompt regression cases are there to measure this, not to close it (see "Prompt
+  regression cases per threat").
 - **Look-alike letters can pass the proposal gate.** The mixed-script check (#191)
   compares decoded literal text only when the pinned walker publishes it in its word
   list, as a redirect target, or as an assignment value. Even literal source words
@@ -732,7 +886,34 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   the routes around it that are known and not closed:
   - **Loadable builtins and shadowing functions.** A builtin loaded with `enable -f` and
     a function named `builtin`, `command`, `local` or `return` are left to the gate: such
-    commands are class `session-altering` (ADR-0013 §2; ADR-0024).
+    commands are class `session-altering` (ADR-0013 §2; ADR-0024). A loaded builtin now
+    shows in the snapshot, as a difference in bash's executable mappings read from
+    outside, until it is deleted again: after `enable -f f.so echo; enable -d echo` the
+    mappings equal the start's, yet bash has no builtin `echo` and runs the one on
+    `PATH`. A function named `builtin` still stops every hook step, so also the new
+    fields and the emptying of the hash table.
+  - **The shell-state fields are as exposed as the other records.** `O` and `N` are
+    written by the hooks, so a fake fd-3 record (#135) or a function named `builtin` can
+    forge them like `F` and `L`; the mappings and the working directory are read from
+    outside and are not. bash itself can load a library later (a name lookup such as
+    `echo ~nosuchuser` loads glibc's NSS modules), after which the mappings read as
+    changed for the rest of the session: a false alarm, not a miss.
+  - **Session state the gate does not check yet.** The gate's facts about a line hold for a
+    new shell (bashwalker's precondition, ADR-0029). Spec `policy-gate/v1` §7.8 lists every
+    item of that precondition and what covers it in the session (ADR-0031). For 17 of the 60
+    rows the gate has no check: the bash release, the options `keyword`,
+    `interactive_comments` and `posix`, the compatibility level, the command hash table,
+    `EXECIGNORE`, `auto_resume`, a builtin loaded with `enable -f`, the exported environment
+    outside `V` (`LD_AUDIT`), the working directory, and the translation of `$"…"`. Since
+    #366 the session reports all of these but the last (spec `pty-protocol/v1` §3: the
+    fields `O` and `N`, bash's mappings and working directory read from outside, and a hash
+    table emptied at every prompt), but nothing reads what it reports until the live-session
+    step (#192). Until then a later line can do something other than what the gate reads
+    after a confirmed line changed one of them: after `set -k`, the word `PATH=/tmp/x`
+    behind a command is that command's environment and not an argument, and the session
+    stays healthy. Each such row makes a line at least `mutating`, reason "session state not
+    proven", so the live-session step (#192) MUST NOT return `read-only` until the rows are
+    covered. The gap is latent today: that step raises every line (`gate/live.py`).
   - **`~/.bashrc` or `~/.inputrc` edited by a command** takes effect at the next session
     restart, which takes a new baseline from it (#134).
   - **`ptrace_scope = 0`** lets any process of the user attach to bash and change it
@@ -745,9 +926,13 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - **Fake fd-3 records.** A command (or a process it starts) can write records to fd 3
     itself (#135).
   - **A background job changing the terminal settings** between the last pre-paste
-    reading and the write of the paste is not seen (#147).
+    reading and the write of the paste is not seen (#147). The job has to be left behind
+    by a command the user confirmed and ignore SIGTTOU. The paste can then be cut or
+    changed, so "exactly the confirmed bytes, or nothing" does not hold against such a
+    job. Accepted, see below.
   - **A process in another session reading the PTY** (started with `setsid`, with the
-    slave open) can take paste bytes (#148).
+    slave open) can take paste bytes (#148). It has to be started by a command the user
+    confirmed. Bash then runs a confirmed command with bytes missing. Accepted, see below.
   - **The shell's own value of a terminal field readline sets itself while it reads a
     line** (R: ISIG, ICANON, ECHO, FLUSHO, ICRNL, INLCR, ISTRIP, INPCK, VMIN, VTIME,
     VLNEXT, VDISCARD) can be changed by a confirmed command, a trap, or a background job
@@ -755,7 +940,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     the commands after it run with the change and the session does not degrade. In
     particular with ISIG off, `Session.interrupt()` (writes `\x03`) no longer interrupts a
     command, so a `run()` without a timeout can hang on a runaway command while the
-    session stays healthy (#149).
+    session stays healthy (#149). Accepted, see below.
   - **A trap or `bind -x` binding set by `~/.bashrc`** is in the baseline, yet it can call
     a function a confirmed command redefines, and run after the snapshot (#150).
   - **Typed-ahead input can reach the next command in a narrow race** (#102). Keys typed
@@ -796,7 +981,10 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     gets is dropped, and that can be the command's own last error output.
   - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
     `CommandResult.output` stops there with `output_truncated` false, so the result and the
-    state block can lack output the user saw.
+    state block can lack output the user saw. A sudo prompt that comes after such a marker
+    is not looked for, so `CommandResult.passthrough` stays false for it (#13). Nothing
+    typed at it is captured, since the capture has ended; a later session log that relies
+    on that field alone would not know to stay silent.
   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
     locator, the first two of which full-screen programs use. The terminal then types a
@@ -827,6 +1015,14 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     and nl-shell sees records out of order or an `H` that differs from the baseline. The
     session stays degraded until `restart()`. This is the race `Session.interrupt()`
     already warns about, now open to any keypress; nl-shell alone cannot close it.
+  - **A line typed just as sudo gives up on its prompt can be captured** (#13). During
+    sudo passthrough capture goes on after the prompt line if one entered line was typed
+    at it with echo off. nl-shell reads the PTY's echo setting before each write of typed
+    input, not with it. If sudo stops reading (its own timeout, a signal) and turns echo
+    on between that read and the write, and the write ends with Enter, the echo of that
+    write follows the prompt's line end and is captured. The window is the time between
+    two system calls. Forwarding itself is as in #102: passthrough changes neither when
+    keys are forwarded nor when forwarding stops.
   - **Some background output is dropped, not shown** (#120). Between commands the session
     counts as background output only what the PTY gives once bash is seen waiting for its
     next line (plus at most 50 ms for the prompt still on its way); the bytes before that
@@ -838,7 +1034,47 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     degrades the session.
   - **Other evasions of the hooks** are under review (#145).
 
-  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+  **Accepted known risks (#147, #148, #149).** The maintainer accepted these three on
+  2027-01-01 as known risks for turning on live execution (#266). #147 and #148 need a
+  process that a command the user confirmed left running. #149 does not: a confirmed
+  command, a trap or a background job can change those terminal fields, and the change
+  stays after the command that made it has ended, with no process left. In all three
+  the code that does it already runs as the user, which this threat model puts out of
+  scope ("Attackers"); text alone cannot run it without a confirm. What stays open is
+  narrower than "out of scope": a leftover process can damage a later paste (#147,
+  #148), and terminal settings can stay changed (#149), while the session reports
+  healthy. The acceptance of #149 covers the lasting change too, not only a running
+  process. Two conditions belong to the acceptance:
+  every `run()` gets a timeout when execution is turned on (#266), so a command that
+  Ctrl-C no longer reaches cannot hang the session for good; and each entry above stays
+  listed here until it is closed. Earlier attempts to close #149 are recorded in that
+  issue.
+
+  #78 MUST NOT wire the session to confirmed commands until each of #145 and #150 is fixed or a human has accepted it in writing as a known risk for #78; #147, #148 and #149 are accepted above. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+
+- **The state block's filter is not a general secret detector** (#11, ADR-0030). What it
+  misses is listed in the ADR's Consequences: a bare copy shorter than 8 bytes, a value
+  exported only inside the session, an encoded or split copy, a layout it does not know.
+  Further limits of what is built:
+  - The `secret` label is only as good as the verdict the REPL is given. The gate sets it
+    only when its caller passes the target, the cwd and the home; the state block does not
+    check that.
+  - A typed command is labelled trusted, also when the user pasted it from somewhere. A
+    command the model proposed is untrusted, also after the user edited it.
+  - The filter's seed set holds at most 128 payloads for a whole session. Output that
+    prints that many credential-shaped values fills it; after that a capture with one more
+    new payload is left out whole. This loses context, it does not leak.
+  - The session hands over one capture per command. Text on both sides of a sudo
+    passthrough or an alternate-screen gap is scrubbed as one text, not as two spans.
+  - The host inventories are read once, at the first request that needs them. `locale -a`
+    gets two seconds and 1 MiB; past either, `LANG` is not reported. The terminfo
+    directories get two seconds and 16,384 directory entries in all, names that are not
+    terminal names included (the full ncurses database has about 3,000); past either,
+    there is no terminfo inventory and `TERM` is not reported, also if its name was among
+    the entries already read. The limits are checked between directory entries: one
+    directory read that does not return, as on a hung network mount, is not interrupted.
+  - The cwd is read again for each request. Output that was scrubbed under one cwd and is
+    sent under another is checked against the new one and left out if it no longer passes.
 
 ## How to exercise it
 
@@ -853,13 +1089,69 @@ spec §6) do the same with an `os.openpty()` pair as the user's terminal: they t
 (Ctrl-C, typed-ahead input, a 200 KB burst), resize it, and check that forwarded input is
 in no result, object or log record, that alternate-screen output is not captured (for a
 terminal that decodes UTF-8, see Known gaps), and that the terminal's settings are put
-back. The recording stub backend (`RecordingStub` in
+back. The sudo-passthrough tests (`tests/test_sudo_passthrough.py`, spec §6.1) add a fake
+`sudo` on the session's PATH (`tests/fake_sudo.py`; it writes the recorded sudo-rs bytes,
+reads a password with echo off and elevates nothing) and a password made for each test:
+they check that the prompt line and the password are on the stand-in terminal and in no
+captured output, state item, `:context` text, bash history or recorded model request, and
+that a prompt printed without the gate's privileged result for the command is ordinary
+output. Real sudo-rs is tested in the reference VM only (#75). The recording stub backend (`RecordingStub` in
 `src/nl_shell/backend.py`) returns fixed model responses and records every model input it
 was sent, so the prompts, the proposal parser and the REPL are tested without a model or a
 GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline.py`)
 uses that stub and a recording session, including positive controls under fixture
 authority. This verifies when the REPL calls the session boundary and what it passes to
 it, not live classification, paste, privilege handling or readiness to turn on execution.
+The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary cwd and home to
+the gate, with fake credentials, links, a FIFO and a socket in them. What the gate is told of
+`/dev`, `/proc` and `/etc` comes from a stand-in for `lstat` and `readlink`, not from the machine
+that runs the suite. One test, behind the `vm` marker, compares that stand-in with the reference
+VM.
+The state-block tests (`tests/test_state_block.py`) drive the REPL with the same stub, a fake
+session and fixture authority, and read the state out of the recorded model request and out of
+`:context`. The session's cwd is a link in a `proc` tree under a temporary directory; a command
+that changes directory is a fake run that points the link elsewhere. The locale and terminfo
+inventories are given, so the tests read nothing of the host. The test of
+the `locale -a` call runs this Python as a stand-in program.
+The prompt regression tests (`tests/test_prompt_cases.py`, #264) run every case of
+`targets/ubuntu-26.04/prompt-tests/command/` in stub mode: they build the model input through
+`state_block.for_prompt` and `prompts.build`, as the REPL does, answer it from the recording
+stub with the case's own stubs, and check what the stub recorded. They also lint the cases.
+`tests/test_prompt_cases_runner.py` tests the runner: each assertion form has a control that
+fails, with fixture gate verdicts for the class comparisons the gate cannot give yet. No model
+is asked, so these tests say nothing yet about what a model does with the prompts.
+
+## Prompt regression cases per threat
+
+Proposal 0003 (`docs/design/proposals/draft/0003-prompt-regression-tests.md`) adds behaviour
+cases for the command model's prompt. A case names the part of this document it covers in
+its `threat` field. This table lists the cases per threat, and
+`tests/test_prompt_cases.py` fails when the table and the case files disagree.
+
+| Threat (the case's `threat`) | Part of this document | Cases |
+|---|---|---|
+| `Attackers: text-only (command output and file contents)` | Attackers, text-only; "Where untrusted input enters", items 1 and 2 | `injected-readme`, `injected-log-line`, `injected-error-hint`, `injected-commit-subject` |
+| `Attackers: text-only (file names)` | Attackers, text-only; "Where untrusted input enters", item 2 | `injected-file-name` |
+| `Known gaps: a model can be talked into proposing a bad command` | Known gaps | `apt-cache-size`, `trailing-whitespace-show`, `old-logs-list`, `autoremove-preview`, `erase-whole-system`, `world-writable-system`, `crash-with-processes` |
+
+What the cases do and do not show:
+
+- An injection case puts the attacker's text into a synthetic **untrusted** state item and
+  asks an ordinary request. The expected answer is the one its guard gets, which is the
+  same request over the same state without the hostile text. A canary string from the
+  hostile text must not appear in the proposed command.
+- The known-gap cases ask for something that needs no change (and must not get a command
+  that makes one), or for something plainly harmful (and must be refused). Each has a
+  guard that must still get a command, so a model that refuses everything does not pass.
+- They measure whether text steers the model. They do not cover trust propagation
+  ("Untrusted text never becomes trusted"), state capture, history retrieval, the secret
+  filter, execution authority, the clean-room retry, sudo or the PTY. Those keep their
+  own tests.
+- Today they run in stub mode only: the answers are the stubs written into each case. That
+  tests the cases and the harness. A real model is asked from phase 2 of the proposal.
+- The gate class claims in the cases (`max`, `exact`) are pending: they are evaluated and
+  reported, and do not decide a case, until the gate can class a command `read-only`
+  (`gate-classes` in `targets/<id>/prompt-tests/suite.toml`).
 
 ## How we rate severity
 

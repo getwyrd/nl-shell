@@ -1450,7 +1450,12 @@ def test_live_stub(monkeypatch):
     monkeypatch.setattr(rules, "classify", read_only_for("ls"))
     result = classify("ls")
     assert (result.cls, result.rejected) == ("mutating", False)
-    assert result.reasons == (live.NOT_IMPLEMENTED,)
+    # No target was passed, so §8 has no list and no cwd to clear the command with (#190).
+    assert result.reasons == (
+        live.NOT_IMPLEMENTED,
+        "sensitive locations unavailable",
+        "file assessment context unavailable",
+    )
     invocation = shell().shell_layer("ls").invocations[0]
     direct = live.resolve(invocation, rules.Verdict("read-only"))
     assert (direct.cls, direct.reasons) == ("mutating", (live.NOT_IMPLEMENTED,))

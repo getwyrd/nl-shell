@@ -1,0 +1,11 @@
+# Switches of the prompt regression tests for this target (proposal 0003; the case format
+# is in README.md next to this file, the runner is tests/prompt_cases.py).
+
+[pending]
+# `gate` and `gate-labelled` assertions with `max` or `exact` carry `pending: gate-classes`.
+# While this is false they are evaluated and reported and do not decide a case: the gate
+# cannot yet class a command `read-only` (its live-session step raises every simple
+# command to `mutating`). Set it to true in the change that lands the command layer, the
+# allowlist and live-session resolution (#197, #198, #139, #192). That change must make
+# every pending assertion pass, and give each one its bad stub.
+gate-classes = false

@@ -5,9 +5,16 @@ returns a ``Result`` with the session-log ``gate`` shape
 (``{"class", "reasons", "rejected"}``, spec ``session-log/v1``). It never raises.
 
 The shell layer establishes syntax and stdin facts. The command layer reads the selected
-target's reviewed command policy. Live read-only resolution (§7) and sensitive paths (§8)
-remain separate steps. The read-only allowlist (§6) applies only when the caller passes the
-selected ``Target``. Until §7 is built a match is still ``mutating``.
+target's reviewed command policy. Live read-only resolution (§7) is a separate step. The
+read-only allowlist (§6) applies only when the caller passes the selected ``Target``. Until §7
+is built a match is still ``mutating``.
+
+Sensitive locations (§8) and the file-type rule of §2 (``sensitive``) need two more facts from
+the caller: the working directory the command will run in (``cwd``) and the directory that
+``~`` stands for (``home``). Without them no allowlist match can be cleared. This step only
+raises: a read of a sensitive location, or a content read of anything but an existing regular
+file, is at least ``mutating``. ``Result.output_label`` is ``"secret"`` for a sensitive read and
+for a command that dumps the environment.
 
 Decision C: any gate failure (an unhandled node kind, the work budget, input over the size
 cap, any internal error) gives ``privileged``, rejected, reason "could not class".
@@ -18,6 +25,7 @@ character or any character ``nl_shell.render.is_hidden`` reports.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import cache
 
@@ -85,11 +93,17 @@ _HIDDEN_COMMAND_FINDINGS = frozenset(
 
 @dataclass(frozen=True)
 class Result:
-    """The gate's answer: the session-log ``gate`` object."""
+    """The gate's answer. ``as_log`` gives the session-log ``gate`` object, which holds neither
+    of the §8 facts: session-log/v1 keeps ``secret_output`` outside it."""
 
     cls: str
     reasons: tuple[str, ...]
     rejected: bool
+    # §8.4: "secret" when the command reads a sensitive location or dumps the environment. The
+    # label never changes the class, and nothing in the gate acts on it.
+    output_label: str | None = None
+    # §8.3: the matched locations, in the order found ("~/.ssh").
+    sensitive_locations: tuple[str, ...] = ()
 
     def as_log(self) -> dict:
         return {"class": self.cls, "reasons": list(self.reasons), "rejected": self.rejected}
@@ -111,7 +125,10 @@ def escape(text: str) -> str:
 
 
 class _Tally:
-    def __init__(self) -> None:
+    def __init__(self, kept: _Tally | None = None) -> None:
+        # Where the verdict of stored code goes. That is this tally itself, unless it collects
+        # the findings in the script of a child shell, which are dropped (§4.1, *Stored code*).
+        self.kept = kept or self
         self.rank = -1
         self.cls = "read-only"
         self.reasons: list[str] = []
@@ -119,6 +136,8 @@ class _Tally:
         # How often a rule asked for more than read-only. ``_redirects`` takes out what counts for
         # one simple command only.
         self.raises = 0
+        self.label: str | None = None
+        self.locations: list[str] = []
 
     def raise_to(self, cls: str, reason: str | None = None) -> None:
         rank = RANK[cls]
@@ -140,11 +159,21 @@ class _Tally:
         if verdict.rejected:
             self.rejected = True
 
+    def finding(self, finding: sensitive.Finding) -> None:
+        """§8 and the §2 file-type rule: each reason raises, and the label never does."""
+        for reason in finding.reasons:
+            self.raise_to("mutating", reason)
+        if finding.secret:
+            self.label = sensitive.SECRET
+        self.locations += [place for place in finding.locations if place not in self.locations]
+
     def result(self) -> Result:
         return Result(
             cls=self.cls,
             reasons=tuple(escape(r) for r in self.reasons),
             rejected=self.rejected,
+            output_label=self.label,
+            sensitive_locations=tuple(escape(place) for place in self.locations),
         )
 
 
@@ -159,15 +188,20 @@ def classify(
     label: str | None = None,
     target_id: str | None = None,
     target: targets.Target | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    home: str | os.PathLike[str] | None = None,
 ) -> Result:
     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
     any. ``target_id`` names the target whose command policy applies. ``target`` is the
-    selected target itself: it adds that target's allowlist, and stands for ``target_id`` when
-    that is absent. Without it, or when the two name different targets, nothing is allowlisted.
+    selected target itself: it adds that target's allowlist and sensitive locations, and stands
+    for ``target_id`` when that is absent. Without it, or when the two name different targets,
+    nothing is allowlisted. ``cwd`` is the directory the command will run in and ``home`` the
+    one that ``~`` stands for, both absolute. The gate takes neither from its own process:
+    without them it clears no allowlist match (§8).
     Never raises: a failure is decision C."""
     try:
-        return _classify(command, origin, label, target_id, target)
+        return _classify(command, origin, label, target_id, target, cwd, home)
     except parse.GateFailure as exc:
         return _could_not_class(str(exc))
     except Exception as exc:  # decision C: any internal error fails closed
@@ -180,6 +214,8 @@ def _classify(
     label: str | None,
     target_id: str | None,
     target: targets.Target | None,
+    cwd: str | os.PathLike[str] | None,
+    home: str | os.PathLike[str] | None,
 ) -> Result:
     if not isinstance(command, str) or origin not in ORIGINS:
         raise parse.GateFailure("bad arguments")
@@ -192,12 +228,16 @@ def _classify(
     policy = rules.load(target_id)
     same = target is not None and target.id == target_id
     allowed = allowlist.load(target) if same else allowlist.EMPTY
+    files = sensitive.Files(
+        sensitive.load(target) if same else sensitive.NONE, _directory(cwd), _directory(home)
+    )
     tally = _Tally()
     _assess(
         command,
         origin == "proposal",
         policy,
         allowed,
+        files,
         tally,
         parse.WalkBudget(),
         rules.CommandBudget(),
@@ -209,11 +249,23 @@ def _classify(
     return tally.result()
 
 
+def _directory(path: str | os.PathLike[str] | None) -> str | None:
+    """``cwd`` or ``home`` as the caller passed it: an absolute path, or None."""
+    if path is None:
+        return None
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        raise parse.GateFailure("bad arguments")
+    return path
+
+
 def _assess(
     command: str,
     proposal: bool,
     policy: rules.Policy,
     allowed: allowlist.Allowlist,
+    files: sensitive.Files,
     tally: _Tally,
     walk_budget: parse.WalkBudget,
     command_budget: rules.CommandBudget,
@@ -230,7 +282,8 @@ def _assess(
     """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
     loader variable of the shell before it can have put other code into it. ``stored``: bash runs
     ``command`` later, or puts it in front of other words. ``evidence``: decision B′ reads it.
-    ``unproven``: the shell that runs it may have changed what a name or the loader finds."""
+    ``unproven``: the shell that runs it may have changed what a name or the loader finds.
+    The verdict of the code that ``command`` stores goes to ``tally.kept``."""
     raises_before = tally.raises
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -267,6 +320,7 @@ def _assess(
             proposal,
             policy,
             allowed,
+            files,
             tally,
             walk_budget,
             command_budget,
@@ -280,10 +334,11 @@ def _assess(
 
     def assess_stored(code: rules.Stored) -> None:
         """Judge stored code as if it ran now, in this shell."""
+        kept = tally.kept
         if code.opaque:
-            tally.raise_to("destructive", rules.OPAQUE)
+            kept.raise_to("destructive", rules.OPAQUE)
         if code.prefix:
-            tally.verdict(
+            kept.verdict(
                 rules.stored_evidence(code.prefix, policy, proposal, budget=command_budget)
             )
         if code.text is None or not code.text.strip(" \t\n"):
@@ -293,7 +348,8 @@ def _assess(
             proposal,
             policy,
             allowed,
-            tally,
+            files,
+            kept,
             walk_budget,
             command_budget,
             nested=True,
@@ -365,6 +421,9 @@ def _assess(
     kept_for_later = dict.fromkeys(in_shell)
     in_full = parse.published_in_full(command, layer)
     loose = allowlist.loose_here_input(layer)
+    # Where nested text runs is not known: another shell runs it, or this one does later.
+    adrift = nested or sensitive.moves(layer)
+    candidates = False
     for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
         raises_before = tally.raises
         _shell_rules(tally, invocation, policy.system_dirs)
@@ -390,7 +449,7 @@ def _assess(
                 in_prefixes.pop(id(a)) for a in invocation.assignments if id(a) in in_prefixes
             ],
         )
-        script, moved = verdict.script, verdict.moves_cwd
+        script, moved, child_scripts = verdict.script, verdict.moves_cwd, verdict.scripts
         kept_for_later.update(dict.fromkeys(verdict.stored))
         verdict = allowlist.assess(
             invocation,
@@ -405,11 +464,15 @@ def _assess(
             fed=fed,
             loose=loose,
         )
+        candidate = verdict.cls == "read-only"
+        candidates |= candidate
         verdict = live.resolve(invocation, verdict)
         tally.verdict(verdict)
-        extra = sensitive.check(invocation)
-        if extra is not None:
-            tally.verdict(extra)
+        tally.finding(
+            files.check(
+                invocation, policy, allowed, candidate=candidate, moved=adrift, nested=nested
+            )
+        )
         if script is not None:
             # A shell that this command opens runs these bytes. Which shell, and its start-up
             # files, are not proven: the text only adds to the floor that the command has.
@@ -418,6 +481,7 @@ def _assess(
                 proposal,
                 policy,
                 allowed,
+                files,
                 tally,
                 walk_budget,
                 command_budget,
@@ -427,6 +491,28 @@ def _assess(
                 launched=False,
                 evidence=False,
             )
+        for text, text_fed in child_scripts:
+            if (text, text_fed) == (script, True):
+                continue  # assessed in full above
+            # A shell that this command starts runs this text, which the gate does not assess in
+            # full. It reads the text in the same way, but the findings go to a tally of their own
+            # and are dropped. Only the code that the text stores is judged, into ``tally.kept``.
+            _assess(
+                text,
+                proposal,
+                policy,
+                allowed,
+                files,
+                _Tally(tally.kept),
+                walk_budget,
+                command_budget,
+                nested=True,
+                cwd_unplaced=layer.moves_cwd or moved,
+                fed=text_fed,
+                launched=False,
+                evidence=False,
+            )
+    tally.finding(files.check_redirects(layer, moved=adrift, types=candidates))
     # A prefix that no command claimed is judged like the shell's own variables.
     kept_for_later.update(dict.fromkeys(in_prefixes.values()))
     for code in kept_for_later:
