@@ -68,10 +68,11 @@ a redirection or a non-literal command word makes it at least mutating. Before a
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
 make it at least mutating. The gate's facts about a line hold for a new shell, and the
-snapshot does not yet show all the session state they rest on (the command hash table,
-loaded builtins, some options, the exported environment). A line is read-only only when
-every such item is covered; until the snapshot has them, none is (spec `policy-gate/v1`
-§7.8, ADR-0031). A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
+gate does not yet check all the session state they rest on (the command hash table,
+loaded builtins, some options, the exported environment). The snapshot reports that state
+(spec `pty-protocol/v1` §3); the live-session step that reads it is not built (#192). A
+line is read-only only when every such item is covered; until then, none is (spec
+`policy-gate/v1` §7.8, ADR-0031). A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
 here-document or here-string into sudo, redirections to fd 3, and any write or export of
 `SUDO_PROMPT` or `SUDO_ASKPASS` that the gate can read, also by a builtin that takes the name, such
 as `read SUDO_PROMPT`). The model's label can raise a class, never lower it. Unparseable means at

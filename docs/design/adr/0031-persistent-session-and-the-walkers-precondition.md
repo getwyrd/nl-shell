@@ -114,7 +114,8 @@ sound. None is built by this record.
 | 27 | alias positions | §7.1 expands wherever bash does, or raises | #192; stated in §7.8 |
 
 `pty-protocol/v1` is not changed here. The fields, the rcfile line and the two outside
-readings are follow-up work (#366).
+readings were follow-up work (#366) and are in `pty-protocol/v1` §3 now. The §7 checks
+that read them are not (#192).
 
 **What we reject.**
 
@@ -154,7 +155,7 @@ no verdict changes.
 - Follow-up work, in this order:
   1. #366 for `pty-protocol/v1` and the session: the options field, the
      environment field, `hash -r` in the hook, and the outside readings of the mappings
-     and the working directory;
+     and the working directory (built since);
   2. #192: the §7 checks on the old and new fields, the `$"…"` rule, alias expansion
      wherever bash expands, and the function check on the whole command word (bash runs a
      function named `/usr/bin/ls` for that word);
@@ -177,7 +178,8 @@ no verdict changes.
 ### For the maintainer to confirm
 
 Each has two sound answers that trade convenience against soundness. The first is what this
-record recommends.
+record recommends. Points 4, 5 and 7 were built as their first answer with #366, before
+this record was accepted; to choose the second answer there means to change that code.
 
 1. **[OPEN] `extglob`.** Leave it as the user has it and rely on the walker's finding
    (measured: 14 pattern forms with `extglob` on, none `read-only`). Or turn it off in the
@@ -198,8 +200,10 @@ record recommends.
 4. **[OPEN] The hash table.** Empty it at every prompt (`hash -r`): no field, no check,
    and a user's `hash -p` shortcut does not survive a prompt. Or report `hash -l` and have
    §7.4 compare the entry for each command word.
-5. **[OPEN] Loadable builtins.** The outside reading of the mappings. It may raise a false
-   alarm if bash loads a system library late; none was seen. Or keep `enable -f` as a known
+5. **[OPEN] Loadable builtins.** The outside reading of the mappings. It raises a false
+   alarm when bash loads a system library late: a name lookup such as `echo ~nosuchuser`
+   loads glibc's NSS modules (found with #366), and the mappings then read as changed for
+   the rest of the session. Or keep `enable -f` as a known
    gap left to the confirm of the line that runs it, as the threat model says today. Then
    §7.8 row 51 keeps every line from `read-only`, because a loaded builtin can replace
    `echo`.
