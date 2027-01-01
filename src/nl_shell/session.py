@@ -47,13 +47,18 @@ import ptyprocess
 
 from nl_shell import render, sudo_prompt
 from nl_shell.pty_protocol import (
+    FIELD_LIMIT,
+    FIELD_TOO_LONG,
     MAX_RECORD,
     PASTE_END,
     PASTE_START,
+    STATE_VARIABLES,
     CommandRefused,
     Done,
+    Outside,
     Phase,
     ProtocolTracker,
+    ShellState,
     Snapshot,
     check_command,
 )
@@ -71,6 +76,7 @@ __all__ = [
     "SessionDegraded",
     "SessionError",
     "SessionTimeout",
+    "ShellState",
     "Snapshot",
 ]
 
@@ -112,6 +118,7 @@ HOOK_BUILTINS = (
     "declare",
     "enable",
     "eval",
+    "hash",
     "jobs",
     "printf",
     "read",
@@ -132,6 +139,10 @@ _V_VARS = (
     "PAGER MANPAGER SYSTEMD_PAGER GIT_PAGER LESSOPEN LESSCLOSE LD_PRELOAD LD_LIBRARY_PATH"
     " BASH_ENV ENV"
 )
+
+# The exported variables N leaves out (ADR-0031): bash itself changes them at every `cd`.
+# The working directory is read from outside instead (`Session._read_outside`).
+_N_EXEMPT = "PWD OLDPWD"
 
 # The rcfile: the spec's reference (§1.3, which explains it; H and V are §3). In short:
 # - PS0 writes S for every line bash reads, with no guard variable. nl-shell's hook is the
@@ -186,6 +197,18 @@ _V_VARS = (
 #   line goes too) until 50 ms pass with nothing to read: input forwarded while the command
 #   ran (§6.1) that it did not read never reaches readline. Before E, never after: nl-shell
 #   may paste the next command as soon as it reads E.
+# - O and N report the shell state the gate's read-only step depends on (spec §3, #366).
+#   O starts with lines no command can fill: `declare -p` of three readonly variables,
+#   whether `expand_aliases` comes back on after the hook, and one status line per name in
+#   STATE_VARIABLES. The status comes from a nested `$( … )` with stderr kept, never from a
+#   redirect: "unset" needs bash's own message, so a `declare` that could not run reads
+#   as "unknown". The variables' own text follows and is never parsed. N is `declare -px`
+#   and `declare -fx` in a subshell that first takes the export attribute off the names in
+#   `_N_EXEMPT`, so bash does the leaving out and nothing parses the text. Both go through
+#   `__nls_enc`'s bound (third argument): over it, the text is the words in FIELD_TOO_LONG.
+# - `hash -r` is the very last step, after E and the `expand_aliases` restore: nothing of
+#   the hooks runs after it, so the next line starts with an empty table. With `set +h`
+#   bash refuses `hash -r` (and does not use the table), so the step is skipped then.
 # - what this protects is the closed list in spec §1 and §3; nothing else is claimed (#145).
 RCFILE = (
     r"""# nl-shell session rcfile (pty-protocol v1 §1.3). Written by nl-shell; do not edit.
@@ -211,6 +234,7 @@ __nls_enc() {
   (
     \builtin declare LC_ALL=C 2>/dev/null || \builtin :
     __nls_v=$2
+    if [[ -n ${3-} && ${#__nls_v} -gt ${3-} ]]; then __nls_v='@NLS_TOO_LONG@'; fi
     __nls_v=${__nls_v//'\'/'\\'}
     __nls_v=${__nls_v//$'\n'/'\n'}
     __nls_v=${__nls_v//$'\r'/'\r'}
@@ -288,6 +312,33 @@ __nls_snap() {
       \builtin declare -p "$__nls_c" 2>&1 || \builtin printf '%s unset\n' "$__nls_c"
     done 2>&1
   )"
+  __nls_enc O "$( {
+    \builtin declare -p BASH_VERSINFO SHELLOPTS BASHOPTS
+    __nls_v=off; if [[ :$2: == *:expand_aliases:* ]]; then __nls_v=on; fi
+    \builtin printf 'expand_aliases %s\n' "$__nls_v"
+    \builtin set --
+    for __nls_c in """
+    + " ".join(STATE_VARIABLES)
+    + r"""; do
+      if __nls_v=$(\builtin declare -p "$__nls_c" 2>&1); then
+        \builtin printf '%s set\n' "$__nls_c"
+      elif [[ -n $__nls_v ]]; then
+        \builtin printf '%s unset\n' "$__nls_c"
+      else
+        \builtin printf '%s unknown\n' "$__nls_c"
+      fi
+      \builtin set -- "$@" "$__nls_v"
+    done
+    \builtin printf '%s\n' "$@"
+  } 2>&1 )" @NLS_FIELD_LIMIT@
+  __nls_enc N "$( {
+    \builtin declare -g +x """
+    + _N_EXEMPT
+    + r""" || \builtin :
+    \builtin declare -px || \builtin :
+    \builtin printf 'exported functions:\n'
+    \builtin declare -fx || \builtin :
+  } 2>&1 )" @NLS_FIELD_LIMIT@
   __nls_enc F "$(\builtin compgen -A function 2>&1)"
   __nls_enc L "$(\builtin alias -p 2>&1)"
   __nls_enc T "$1"
@@ -306,12 +357,13 @@ __nls_snap() {
   \builtin printf 'E\n' >&3
   PS1='\$ ' PS2='> '
   if [[ :$2: == *:expand_aliases:* ]]; then \builtin shopt -s expand_aliases; fi
+  if [[ $- == *h* ]]; then \builtin hash -r || \builtin :; fi
 }
 \builtin unset PROMPT_COMMAND
 PROMPT_COMMAND=('' '\__nls_done; \__nls_snap "$(\builtin trap -p 2>&1)"')
 builtin eval "$__nls_ea"; builtin unset __nls_ea
 """
-)
+).replace("@NLS_TOO_LONG@", FIELD_TOO_LONG).replace("@NLS_FIELD_LIMIT@", str(FIELD_LIMIT))
 
 # Readline writes this when it hands a finished line to bash (bracketed paste mode off),
 # just before PS0 runs. Before it is readline's echo of the paste.
@@ -373,6 +425,10 @@ _TAIL_MAX = 0.05
 # shows that it is the command's. The command's own bytes come first and fit: a PTY nobody
 # reads takes far less (15 to 22 KB, measured on Linux 7.3).
 _TAIL_LIMIT = 256 * 1024
+
+# At most this much of `/proc/<pid>/maps` is read for the mappings reading. A stock bash
+# has under 4 KB there; one with more than this limit is reported as not the baseline's.
+_MAPS_LIMIT = 1 << 20
 
 # System call numbers for reading `/proc/<pid>/syscall`. readline waits for a line in
 # `pselect6` with nfds 1 (fd 0 only); the `read` builtin reads fd 0 with `read`.
@@ -469,7 +525,8 @@ class SessionTimeout(SessionError, TimeoutError):
 
 
 class _ProcUnreadable(Exception):
-    """``/proc/<pid>/syscall`` could not be read: the prompt rule cannot be applied."""
+    """A file under ``/proc/<pid>`` could not be read, so the check that needs it (the
+    prompt rule, an outside reading) cannot be applied."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -744,9 +801,10 @@ class Session:
         session's prompt value; without it, or with a name whose form is not known, no
         sudo prompt is recognised.
 
-        ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd`` and ``fdinfo``
-        are read (the prompt rule, the stopped check and the outside checks, §3-§4.2); if
-        one cannot be read the session degrades with a reason naming the file.
+        ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd``, ``fdinfo``,
+        ``cwd`` and ``maps`` are read (the prompt rule, the stopped check, the outside
+        checks and the outside readings, §3-§4.2); if one cannot be read the session
+        degrades with a reason naming the file.
         ``tiocsti_path`` is read before bash is started, at the start and at every
         restart: unless it holds ``0`` no bash is started and the session is degraded.
         """
@@ -771,7 +829,7 @@ class Session:
         self._ctl: int | None = None
         self._ctl_open = False
         self._rcdir: str | None = None
-        self._tracker = ProtocolTracker(on_record)
+        self._tracker = ProtocolTracker(on_record, self._read_outside)
         self._end = b""  # this start's end-of-output marker (_end_marker)
         self._tty_rdev: int | None = None  # device number of the PTY slave (bash's fd 0)
         # The outside readings at start (spec §3, outside checks): the terminal settings
@@ -809,7 +867,7 @@ class Session:
         baseline, not degraded, or degraded with no bash if the kernel allows TIOCSTI now.
         Restoring the cwd and logging the restart (spec §4.4-§4.5) land with #121."""
         self.close()
-        self._tracker = ProtocolTracker(self._on_record)
+        self._tracker = ProtocolTracker(self._on_record, self._read_outside)
         try:
             self._spawn(timeout)
         except BaseException:
@@ -856,6 +914,8 @@ class Session:
         self._sudo_prompt = sudo_prompt.make_session_prompt()
         if "'" in self._sudo_prompt or "\n" in self._sudo_prompt:
             raise SessionError("the session's sudo prompt value cannot be quoted")
+        # N lists the exported SUDO_PROMPT; no record or snapshot is to hold this value.
+        self._tracker.masked = self._sudo_prompt.encode()
         with open(rcfile, "w", encoding="utf-8") as fh:
             fh.write(
                 RCFILE.replace(_END_TOKEN, token).replace(
@@ -1467,6 +1527,8 @@ class Session:
         pre-paste reading could not tell readline's settings from the shell's."""
         settings = self._read_termios()
         fds = self._read_fds()
+        # The baseline of the readings the gate gets (bash's mappings and directory).
+        self._tracker.first_prompt(self._read_outside())
         if settings is None or fds is None:
             return
         self._prompt_termios, self._fds = settings, fds
@@ -1481,6 +1543,23 @@ class Session:
                 " sets while it reads a line: " + _r_diff(expected, values),
                 "outside-check",
             )
+
+    def _read_outside(self) -> Outside:
+        """The outside readings a snapshot carries for the gate (spec §3): bash's working
+        directory and its executable mappings, from ``/proc``. Taken at the first prompt
+        for the baseline and at every later ``E``; bash runs no command between an ``E``
+        and the next paste. A difference from the baseline is only reported
+        (``Snapshot.state``). If a file cannot be read the session degrades, as for the
+        other outside checks."""
+        assert self._proc is not None
+        base = os.path.join(self.proc_root, str(self._proc.pid))
+        try:
+            return Outside(
+                cwd=_read_cwd(os.path.join(base, "cwd")),
+                mappings=_read_mappings(os.path.join(base, "maps")),
+            )
+        except _ProcUnreadable as exc:
+            return Outside(error=str(exc))
 
     def _prompt_check(self) -> None:
         """Just before a paste, while readline holds the terminal (part 2 of spec §3):
@@ -1736,6 +1815,59 @@ def _blind_builtins(baseline: Snapshot) -> list[str]:
     if "__nls_snap" not in baseline.functions:
         blind.add("compgen")
     return sorted(blind.intersection(HOOK_BUILTINS))
+
+
+def _read_cwd(link: str) -> str | None:
+    """The directory ``link`` (``/proc/<pid>/cwd``) points to, as a path, or None when no
+    path names it: the kernel's text for a removed directory ends in `` (deleted)``, which
+    a live directory can be called too, and one outside nl-shell's mount namespace has no
+    path here. So the text counts only if it is absolute and names the very directory the
+    link leads to. Raises :class:`_ProcUnreadable` if the link cannot be read."""
+    try:
+        path = os.readlink(link)
+        there = os.stat(link)
+    except OSError as exc:
+        raise _ProcUnreadable(
+            f"cannot read {link} ({exc.__class__.__name__}), so the shell's working"
+            " directory is unknown"
+        ) from exc
+    if not path.startswith("/"):
+        return None
+    try:
+        named = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return path if os.path.samestat(there, named) else None
+
+
+def _read_mappings(path: str) -> frozenset[str] | None:
+    """The executable mappings in ``path`` (``/proc/<pid>/maps``): every line with ``x``
+    in its permissions, whole (address range, offset, device, inode, file), so a library
+    mapped later is a new entry whatever its file is. None when the file holds more than
+    ``_MAPS_LIMIT`` bytes: that is not the first prompt's bash. Raises
+    :class:`_ProcUnreadable` if the file cannot be read or shows no executable mapping,
+    as it does while bash exits."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(_MAPS_LIMIT + 1)
+    except OSError as exc:
+        raise _ProcUnreadable(
+            f"cannot read {path} ({exc.__class__.__name__}), so whether the shell loaded"
+            " code cannot be checked"
+        ) from exc
+    if len(data) > _MAPS_LIMIT:
+        return None
+    found = set()
+    for line in data.decode("utf-8", "surrogateescape").split("\n"):
+        fields = line.split(None, 5)
+        if len(fields) >= 5 and "x" in fields[1]:
+            found.add(" ".join(fields))
+    if not found:
+        raise _ProcUnreadable(
+            f"{path} shows no executable mapping (the shell is exiting?), so whether the"
+            " shell loaded code cannot be checked"
+        )
+    return frozenset(found)
 
 
 def _pty_slave_rdev(master_fd: int) -> int | None:

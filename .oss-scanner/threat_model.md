@@ -40,6 +40,22 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
   builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
   arrives, starting fails with an error and there is no session.
+  The snapshot also shows the shell state the gate's read-only judgement depends on (spec
+  `pty-protocol/v1` §3): the shell options (`set -o` and `shopt`), whether `BASH_COMPAT`,
+  `EXECIGNORE` and `auto_resume` are unset, and whether the exported environment (variables
+  and functions, `PWD` and `OLDPWD` aside) equals the one at the first prompt; this
+  start's `SUDO_PROMPT` value is replaced by a fixed text in that field before nl-shell
+  keeps it, so no snapshot holds the value. Two values are
+  read from outside bash (`/proc/<pid>`), so nothing the shell prints can forge them: bash's
+  executable mappings, compared with the first prompt's (a builtin loaded with `enable -f`
+  shows there), and its working directory. A value that cannot be proven (a field over its
+  128 KiB bound, text in another form, a removed directory) is reported as unknown, never as
+  unchanged. The prompt hook empties bash's table of remembered command paths as its last
+  step, so `hash -p <file> ls` does not outlast the line that ran it. The session only
+  reports all this; the gate does not read it yet (#192). The environment field holds the
+  value of every exported variable, credentials included. It stays in the nl-shell
+  process, which already holds the environment it started bash with: nothing sends it to
+  a model, prints it or logs it, and it is left out of the snapshot's printed form.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
@@ -706,7 +722,18 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   the routes around it that are known and not closed:
   - **Loadable builtins and shadowing functions.** A builtin loaded with `enable -f` and
     a function named `builtin`, `command`, `local` or `return` are left to the gate: such
-    commands are class `session-altering` (ADR-0013 §2; ADR-0024).
+    commands are class `session-altering` (ADR-0013 §2; ADR-0024). A loaded builtin now
+    shows in the snapshot, as a difference in bash's executable mappings read from
+    outside, until it is deleted again: after `enable -f f.so echo; enable -d echo` the
+    mappings equal the start's, yet bash has no builtin `echo` and runs the one on
+    `PATH`. A function named `builtin` still stops every hook step, so also the new
+    fields and the emptying of the hash table.
+  - **The shell-state fields are as exposed as the other records.** `O` and `N` are
+    written by the hooks, so a fake fd-3 record (#135) or a function named `builtin` can
+    forge them like `F` and `L`; the mappings and the working directory are read from
+    outside and are not. bash itself can load a library later (a name lookup such as
+    `echo ~nosuchuser` loads glibc's NSS modules), after which the mappings read as
+    changed for the rest of the session: a false alarm, not a miss.
   - **`~/.bashrc` or `~/.inputrc` edited by a command** takes effect at the next session
     restart, which takes a new baseline from it (#134).
   - **`ptrace_scope = 0`** lets any process of the user attach to bash and change it
