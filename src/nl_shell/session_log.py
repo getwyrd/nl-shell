@@ -661,7 +661,7 @@ def _open_private_dir(directory: Path) -> int:
     return fd
 
 
-def _enter(parent: int, name: str, *, last: bool) -> int:
+def _enter(parent: int, name: str, *, last: bool, again: bool = False) -> int:
     """Open the directory ``name`` inside ``parent``, creating it if it is missing."""
     own_flags = _DIR_FLAGS | os.O_RDONLY | os.O_NOFOLLOW
     created = False
@@ -669,7 +669,15 @@ def _enter(parent: int, name: str, *, last: bool) -> int:
         # A directory above `sessions` is the user's: a link there is followed.
         fd = os.open(name, own_flags if last else _PASS_FLAGS, dir_fd=parent)
     except FileNotFoundError:
-        os.mkdir(name, DIRECTORY_MODE, dir_fd=parent)  # never wider than 0700
+        try:
+            os.mkdir(name, DIRECTORY_MODE, dir_fd=parent)  # never wider than 0700
+        except FileExistsError:
+            # Another session made it between the two calls. It is opened and checked
+            # like a directory that was there before, once: a name that exists and
+            # still cannot be opened (a dangling link) is an error.
+            if again:
+                raise
+            return _enter(parent, name, last=last, again=True)
         created = True
         try:
             fd = os.open(name, own_flags, dir_fd=parent)

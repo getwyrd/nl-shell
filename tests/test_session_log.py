@@ -11,6 +11,7 @@ missing module is a failing test, not a collection error.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -360,6 +361,30 @@ def test_a_sessions_directory_that_is_a_link_is_refused_for_the_whole_session(st
         log.write(typed_and_run("printf hello;"), filter_context=filter_context(),
                   seeds=seeds_of())
     assert list(sessions(state).iterdir()) == [] and list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("lost", ["state", "nl-shell", "sessions"])
+def test_a_directory_another_session_creates_first_is_used(state, monkeypatch, lost):
+    # Two sessions write their first record at once: both find the directory missing, one
+    # creates it, and the other's mkdir fails because it now exists.
+    real_mkdir = os.mkdir
+    raced = []
+
+    def mkdir(name, mode=0o777, *, dir_fd=None):
+        if name == lost and not raced:
+            raced.append(name)
+            real_mkdir(name, 0o755, dir_fd=dir_fd)  # the other session, with its own umask
+            raise FileExistsError(errno.EEXIST, "File exists", name)
+        return real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    record, _ = log_one(typed_and_run("printf hello;"))
+    assert raced == [lost]
+    assert_full(record)
+    # The sessions directory is checked on its descriptor as always; one above it is the
+    # user's and stays as the other session left it.
+    assert mode_of(sessions(state)) == 0o700
+    assert mode_of(state) == (0o755 if lost == "state" else 0o700)
 
 
 def test_a_dangling_link_or_a_file_in_place_of_the_directory_is_refused(state, tmp_path):
