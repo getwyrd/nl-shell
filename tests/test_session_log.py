@@ -721,6 +721,28 @@ def test_the_marker_is_opaque_in_derived_context_only(state):
     assert MARKER.encode() not in data
 
 
+def test_a_command_item_is_checked_with_the_rules_of_a_command(state):
+    # #273 item 4: a variable reference and a redirection are not payloads. The turn after
+    # such a command holds it as a context item, and keeps its full record.
+    for earlier in ('tool --token "$GH_TOKEN"', "gh auth login --with-token < token.txt"):
+        value = "Last command: " + earlier
+        record, _ = log_one(typed_and_run(
+            "echo done", context=[item("command", "trusted", value)]))
+        assert_full(record)
+        assert record["context"] == [{"kind": "command", "label": "trusted", "value": value}]
+        # The same text under any other kind is still judged as plain text.
+        record, data = log_one(typed_and_run(
+            "echo done", context=[item("listing", "untrusted", value)]))
+        assert_omitted(record, data)
+
+    # A literal payload is covered whichever rules apply.
+    literal = "Last command: tool --token abcdef0123456789abcdef"
+    record, data = log_one(typed_and_run(
+        "echo done", context=[item("command", "trusted", literal)]))
+    assert_omitted(record, data)
+    assert b"abcdef0123456789abcdef" not in data
+
+
 def test_the_home_rule_applies_to_derived_context_only(state):
     record, _ = log_one(typed_and_run("cd ~/src", context=[item("cwd", "trusted", CWD)]))
     assert_full(record)

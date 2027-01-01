@@ -941,6 +941,8 @@ class Session:
         # Open, but bash was not started because of a system setting (§4.2). Tells this
         # session without a process from a closed one.
         self._refused = False
+        # Whether the last `run` wrote its command to the PTY (`submitted`).
+        self._submitted = False
         self._ctl: int | None = None
         self._ctl_open = False
         self._rcdir: str | None = None
@@ -1178,6 +1180,14 @@ class Session:
         return self._start_notice
 
     @property
+    def submitted(self) -> bool:
+        """Whether the last ``run`` began to write its command to the PTY. False after a
+        ``run`` that was refused or failed before the paste: bash got nothing of that
+        command. True from the paste on, also when the write or the wait then failed, so
+        bash may have any part of the text."""
+        return self._submitted
+
+    @property
     def spawn_env(self) -> dict[str, str]:
         """A copy of the environment bash is started with, launch-time ``TERM`` included
         (ADR-0030 §1). Bash's own later changes are not in it."""
@@ -1294,7 +1304,9 @@ class Session:
 
         Raises :class:`CommandRefused` or :class:`SessionDegraded` (nothing written unless
         the command's own run degraded the session), or :class:`SessionTimeout`.
+        ``submitted`` says afterwards whether the command was written.
         """
+        self._submitted = False
         data = check_command(command)
         privileged = _privileged(data, approval)
         self._raise_if_closed()
@@ -1339,6 +1351,7 @@ class Session:
                 if owner is not None:
                     owner.begin()
                 self._tracker.command_sent()
+                self._submitted = True  # before the write: a write that fails may be partial
                 _write_all(self._proc.fd, PASTE_START + data + PASTE_END + b"\r")
                 result = self._wait_for_result(timeout, before, owner)
             finally:

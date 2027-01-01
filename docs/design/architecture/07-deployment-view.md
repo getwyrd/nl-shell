@@ -20,6 +20,10 @@ an assertion that these already ship.
 - **Target packaging (planned, #48, #50):** The package contains every target's runtime
   files: `target.toml`, `model.toml`, `allowlist.toml`, `sensitive.toml`,
   `gate-vectors.toml` and `prompts/`. Build-time `harvest.toml` and `eval/` are not shipped.
+  The package must install the target folders as root's alone: each file, and every directory
+  from `/` down to it, owned by root and not writable by a group or by others, with no
+  symbolic link on the way that is not root's. The gate checks this on every call and lets no
+  command run unconfirmed otherwise (built, spec `policy-gate/v1` §6.5).
 - **Model integrity (planned):** Weights are not stored in git or the package;
   `model.toml` records each file's URL, size, SHA-256, base model/license, training run
   (pipeline commit and dataset hash), and quantization where offered. The installer

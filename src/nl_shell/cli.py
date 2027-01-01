@@ -11,9 +11,11 @@ from pathlib import Path
 from nl_shell import (
     __version__,
     config,
+    model_state,
     os_release,
     prompts,
     render,
+    session_log,
     targets,
     teacher_client,
 )
@@ -89,18 +91,29 @@ def main(
     client = teacher_client.TeacherClient(
         endpoint, timeout_s=settings.model_timeout_s, model=settings.teacher_model
     )
+    # ADR-0018 point 7: whether the model answers, checked through the session's client.
+    model = model_state.ModelState.for_backend(client)
     lines = (
         *selection.status_lines(),
         *loaded.status_lines(),
         f"model endpoint: {teacher_client.describe_endpoint(endpoint)}",
         f"model backend: {_backend_kind(endpoint)}",
     )
-    status_lines = tuple(_constant(line) for line in lines)
+    status_lines = (*(_constant(line) for line in lines), model.status_line)
     authority = _execution_authority(selection.target)
+    # Every session is logged under $XDG_STATE_HOME/nl-shell/sessions/ (ADR-0020, spec
+    # session-log/v2). Making the writer touches no disk: the first record creates the
+    # file. No config key or flag turns the log off; none is specified.
+    log = session_log.SessionLog
     # The shipped assessment-only CLI has no reason to spawn bash.
     if authority is None:
         return Repl.interactive(
-            status_lines=status_lines, backend=client, prompts=loaded, target_id=selection.target.id
+            status_lines=status_lines,
+            backend=client,
+            prompts=loaded,
+            target_id=selection.target.id,
+            model_state=model,
+            log=log,
         ).run()
     # The target says which sudo it has, and so how the session's sudo prompt is printed.
     session = Session.start(sudo_implementation=selection.target.sudo_implementation)
@@ -116,6 +129,8 @@ def main(
             target_id=selection.target.id,
             session=session,
             authority=authority,
+            model_state=model,
+            log=log,
         ).run()
     finally:
         session.close()

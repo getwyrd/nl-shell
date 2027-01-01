@@ -1174,6 +1174,9 @@ def test_what_the_live_step_will_see(tmp_path, monkeypatch):
     from nl_shell import gate
 
     monkeypatch.setattr(gate.live, "resolve", lambda invocation, verdict: verdict)
+    # Only an installed policy that is root's alone can clear a command (spec §6.5), and a
+    # checkout is the developer's.
+    monkeypatch.setattr(gate.ownership, "_root_alone", lambda status: True)
     world = World(tmp_path)
     kwargs = {"target": shipped(), "cwd": str(world.cwd), "home": str(world.home)}
     for command in ("cat README.md", "ls /dev", "cat /proc/self/status", "printenv",

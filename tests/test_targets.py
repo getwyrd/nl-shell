@@ -26,6 +26,7 @@ RUNTIME_DIR = "/nonexistent/nl-shell-test-run"
 MODEL_LINES = (
     f"model endpoint: unix socket {RUNTIME_DIR}/nl-shell/model.sock\n"
     "model backend: local model server (chat-completions over the socket)\n"
+    "model: not contacted yet\n"
 )
 MISMATCH = "target does not match this OS"
 

@@ -37,7 +37,19 @@ What "update state block" means today (#11): when a command ends, the REPL scrub
 captured output with the secret filter, cuts it to the per-output cap and keeps only that
 text, or nothing if the gate labelled the output `secret` or the filter failed. At the next
 request it reads the session's cwd, builds the labelled items (section 8.1) and sends them
-with the request. Logging the turn and appending history are not built.
+with the request. The items end with the history examples for that request (#79): earlier
+turns from the session log whose records say they were untainted. Appending to
+`~/.bash_history` is not built.
+
+What "log turn" means today (#18): when a turn ends, the REPL hands its facts to the session
+log writer: the line as typed, the state items of the turn's request, the parsed proposal,
+the gate's result, what was decided, the text submitted to bash, and the sequence number and
+exit status of the done record. The writer checks every text with the secret filter and
+appends one line to the session's file under `$XDG_STATE_HOME/nl-shell/sessions/`: the full
+record, or the metadata-only record if a text is not clean (spec `session-log/v2`). An `@@`
+goal gets one record per model request. Captured output has no field, and neither has
+anything typed while a command runs. If the file cannot be written, the REPL says so once
+and the session goes on without a log.
 
 Ctrl-C while the REPL waits for the command model cancels the request. Nothing reaches the
 gate, and the REPL asks for the next line.

@@ -1,8 +1,8 @@
 """The read-only allowlist (spec ``policy-gate/v1`` §6) and the §2 rules that read it.
 
 ``load`` reads ``allowlist.toml`` from the folder of the target the caller selected. Anything
-wrong with that file gives the empty policy, so it can only take candidacy away. It does not
-verify who owns the file: a match is assessment only, never authority to run (#12).
+wrong with that file gives the empty policy, so it can only take candidacy away. That includes
+a file that another user could change (``ownership``, §6.5).
 
 ``assess`` compares one simple command with its entry. The argv is read by the command layer's
 own option grammar (``rules.read_shape``), so both steps see the same options and operands. A
@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from nl_shell import targets
-from nl_shell.gate import parse, rules
+from nl_shell.gate import ownership, parse, rules
 from nl_shell.gate.parse import Invocation, Word
 from nl_shell.gate.rules import NOT_ALLOWLISTED, Verdict
 
@@ -115,10 +115,13 @@ def _decode(contents: bytes) -> Allowlist:
     return MappingProxyType({name: _entry(entry) for name, entry in doc.items()})
 
 
-def read_file(target: targets.Target | None, name: str) -> bytes | None:
+def read_file(
+    target: targets.Target | None, name: str, report: ownership.Report | None = None
+) -> bytes | None:
     """The bytes of the file ``name`` in the folder of the selected target. None when the file is
-    missing, unreadable, too large or outside that folder, and when the folder cannot be trusted
-    to be the target's."""
+    missing, unreadable, too large or outside that folder, when the folder cannot be trusted
+    to be the target's, and when another user could change the file (§6.5). Only the last adds
+    a reason to ``report``."""
     # A relative folder would make the working directory choose the policy.
     if target is None or not target.folder.is_absolute():
         return None
@@ -130,17 +133,16 @@ def read_file(target: targets.Target | None, name: str) -> bytes | None:
             return None
         if not path.is_relative_to(folder) or not path.is_file():
             return None
-        with path.open("rb") as stream:
-            contents = stream.read(MAX_BYTES + 1)
-        return contents if len(contents) <= MAX_BYTES else None
+        contents = ownership.read(target.folder / name, path, report, MAX_BYTES)
+        return contents if contents is not None and len(contents) <= MAX_BYTES else None
     except (OSError, ValueError, RuntimeError):
         return None
 
 
-def load(target: targets.Target | None) -> Allowlist:
+def load(target: targets.Target | None, report: ownership.Report | None = None) -> Allowlist:
     """The allowlist of the selected target, or ``EMPTY`` when it has none that can be used. Only
     ``allowlist.toml`` is read: ``targets.load`` validated the rest when the target was selected."""
-    contents = read_file(target, ALLOWLIST_FILE)
+    contents = read_file(target, ALLOWLIST_FILE, report)
     if contents is None:
         return EMPTY
     try:

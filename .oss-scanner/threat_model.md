@@ -104,9 +104,11 @@ Treat all of the following as attacker-controlled:
 5. **The model's own output.** The proposal is untrusted *as a command*: wrong, steered,
    or hiding a privileged or destructive step. Everything the gate does assumes it is
    adversarial. The same holds for the `@@` loop's "goal reached" verdict.
-6. **Retrieved history.** nl-shell writes executed commands to `~/.bash_history` and
-   retrieves them as few-shot examples. A command steered by untrusted text could come
-   back looking clean.
+6. **Retrieved history.** nl-shell takes earlier turns from its session log and sends them
+   as few-shot examples (#79, `src/nl_shell/history.py`). A command steered by untrusted
+   text could come back looking clean, so only a turn whose record says it was untainted
+   is taken (see "What must hold"). `~/.bash_history` is not read: a line there has no
+   record of what was in the prompt.
 7. **Quarantined-reader output.** It is derived from attacker text, even though its shape
    is fixed (ADR-0017).
 8. **The local model socket** (`$XDG_RUNTIME_DIR/nl-shell/model.sock`, ADR-0018): meant to be
@@ -115,14 +117,21 @@ Treat all of the following as attacker-controlled:
    (`src/nl_shell/teacher_client.py`) talks to this socket and to the dev teacher (item 11),
    and whoever answers controls everything it reads: the status line, the reason phrase,
    the headers, the body, and the text of any exception that quotes them. That input takes
-   two paths:
+   three paths:
    - `message.content` of a 200 answer is model output (item 5) and goes to a strict parser;
-   - anything else is dropped or becomes text in a backend error. What happens to that
-     text depends on the caller. The REPL's proposal path shows it as an error line on the
-     user's terminal; this is the only path the shipped CLI has. The `@@` loop shows it too
-     (and its parser also accepts a stop verdict), but the loop needs a session and the
-     shipped CLI starts none. The quarantined reader drops it and gives "no diagnosis";
-     the reader is not wired into the REPL yet.
+   - anything else in the answer to a model request is dropped or becomes text in a backend
+     error. What happens to that text depends on the caller. The REPL's proposal path shows
+     it as an error line on the user's terminal; this is the only path the shipped CLI has.
+     When the error is a timeout or a connection error, the REPL also keeps the text as the
+     reason it shows, in `:status` and in later "Model unavailable" replies, until the model
+     is back. The `@@` loop does the same (and its parser also accepts a stop verdict), but
+     the loop needs a session and the shipped CLI starts none. The quarantined reader drops
+     it and gives "no diagnosis"; the reader is not wired into the REPL yet;
+   - of the answer to a recovery check (`GET /health`, sent only while the model is
+     unavailable; see "A model server that stops answering" under "What must hold") only
+     the status code is used: 200 says the model is back, anything else says it is not.
+     The body is never read, and no text from that answer is shown, stored or logged. So
+     whoever answers there decides when the session sends model requests again.
 9. **Downloaded artifacts at install time:** model weights and helper binaries. A
    malformed GGUF can attack llama.cpp's parser at load time, not only be "a model the
    attacker chose".
@@ -133,14 +142,21 @@ Treat all of the following as attacker-controlled:
     `http://` is plaintext and unauthenticated on the LAN unless tunnelled, and gives a
     start-up warning when the host is not loopback; `https://` checks the certificate and
     the host name. The client sends no API key or other credential. What comes back takes
-    the two paths in item 8. With either scheme the server gets the whole model input: the
-    prompts (the user's own `prompts.yaml` included), the user's request and the state block.
+    the paths in item 8. While the model is unavailable the client also sends its recovery
+    check there: `GET /health`, or `GET /v1/models` once `/health` has answered 404,
+    because a dev teacher may be a server of a kind that has no `/health`. These requests
+    have no body and hold nothing of the model input; on plain `http://` anyone on the
+    path can see them, every 5 seconds, and answer them. With either scheme the server
+    gets the whole model input: the prompts (the user's own `prompts.yaml` included), the
+    user's request and the state block.
     With a session, the state block of the proposal path holds the cwd, the last command,
     its exit status, its output after the secret filter and the per-output cap, and `LANG`
     and `TERM` (#11, `src/nl_shell/state_block.py`). Every `@@` loop starts with an empty
     one, whatever ran before it, and each later step sends only the status of the step
-    before. The shipped CLI starts no session, so there it stays empty. The `ls` of the cwd
-    and retrieved history are not built.
+    before. The shipped CLI starts no session, so there it stays empty. The state block
+    of the proposal path also holds up to three history examples (#79): a request and a
+    command of an earlier turn each, possibly of another session and another directory.
+    The `ls` of the cwd is not built.
 12. **Prompt regression case files** (development and CI only): `targets/<id>/prompt-tests/`
     (#264). They hold hostile text on purpose (injection text, fake prompts, canary
     strings), and a pull request can add more. Only the test suite reads them; the shipped
@@ -183,6 +199,15 @@ Trusted:
   target without fallback, and deny live read-only eligibility if verification fails.
   Eligibility still requires the complete gate and a reviewed execution environment.
   Current checkout selection and assessment do not establish or require this trust.
+  What the gate verifies today (spec `policy-gate/v1` §6.5, #12), on every call and before it
+  uses the contents: for `commands.toml`, `allowlist.toml` and `sensitive.toml`, the file, every
+  directory from `/` down to it, and every symbolic link on the way with the directory that
+  holds it. A file that an account other than root and the gate's own user could write or
+  replace is treated as missing, with a reason. That is enough to assess from a checkout.
+  A command can only be `read-only` when all of it is root's alone: owned by root, with no
+  write permission for a group or for others. Not verified yet: that the folder is the
+  installed package's `targets/` root (#48, #50), and `target.toml`, the target prompts and
+  the conformance inputs, none of which changes a class today (#192 for `target.toml`).
 
 ## What must hold
 
@@ -216,9 +241,11 @@ Trusted:
   forwarded key.
   What does not hold yet: the shipped CLI has no execution authority, so only tests reach
   this path (#266). It is tested against a fake sudo that writes the recorded sudo-rs
-  bytes, not against real sudo-rs (#75). The session log and the history writer do not
-  exist yet (#18); the session tells its caller that passthrough happened
-  (`CommandResult.passthrough`) so that they can stay silent. Which commands ask with
+  bytes, not against real sudo-rs (#75). The session tells its caller that passthrough
+  happened (`CommandResult.passthrough`). The session log (#18) records that as
+  `passthrough: true` and has no field for what was typed or printed in the span; a REPL
+  test runs a sudo turn through the fake sudo and searches the session file for the
+  password and the prompt line. The history writer does not exist yet (#17). Which commands ask with
   PAM's `Password: ` (`su`, `pkexec`) is for the caller to say, and no caller says it
   yet. The session does not run `sudo -k` itself (ADR-0015 point 6, under #266; see the
   next entry).
@@ -250,7 +277,13 @@ Trusted:
   sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
   `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
   ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
-  command and what is typed during sudo passthrough have no field. The `sessions`
+  command and what is typed during sudo passthrough have no field. The output of the
+  turn's own command is scrubbed before the record is checked, so a value that this output
+  shows to be a credential is a seed for the check of the typed and the submitted text.
+  This also holds for a command whose snapshot degraded the session; a command that gave
+  no done record has no output that could be scrubbed. A command the session did not
+  begin to write to the PTY (`Session.submitted` is false) is recorded without its text
+  as one that did not run, so history retrieval cannot offer it as an example. The `sessions`
   directory has mode `0700` and each file `0600`, created that way under any umask; a
   `sessions` directory that is a symbolic link or belongs to another user is refused, and
   a file is only ever created new, never opened through a link. When the directory or a
@@ -258,8 +291,19 @@ Trusted:
   a record is not evidence that the turn was safe, and history retrieval (#79) may take a
   command only from a full record marked `tainted: false`. The modes do not replace the
   check, and the check is only as good as the filter: the residual gaps listed in ADR-0030
-  (Consequences) apply to the log too. The REPL does not call the writer yet (second slice
-  of #18), so the shipped CLI writes no log.
+  (Consequences) apply to the log too.
+  The REPL hands the writer every turn, and every model request of an `@@` goal (#18). The
+  record's context is the state block of that turn's request as it was sent, and the
+  filter is asked with the session's home, its cwd at the start of the turn, the target's
+  sensitive locations and the session's seed set. A turn whose command output the filter
+  could not scrub, a turn in which the filter failed for a text of the state block (the
+  placeholder it leaves is the same as for a covered text, so the state block reports the
+  failure apart), and a turn that cannot be checked (no session, no readable cwd, no
+  target), get the omitted record. What answers a confirm is not logged, only how long it
+  took (`confirm_ms`). When the writer fails, the REPL says once, in one escaped and
+  bounded line, that the session is no longer logged, and the session goes on; it does not
+  try again. The shipped CLI switches the log on and has no key or flag to switch it off.
+  It starts no bash yet (#266), so today every record it writes is an omitted one.
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
   history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
   exact text and the current session snapshot; a change before submission invalidates
@@ -322,6 +366,37 @@ Trusted:
   caller only on request. The confirmation interaction accepts a pending flag and shows
   "background output waiting", which the turn loop passes through. The turn loop does not
   read the background buffer for display or state in this slice.
+- **History gives back only what an untainted turn of the user held** (ADR-0016 point 4,
+  spec `session-log/v2` §7, `src/nl_shell/history.py`). What can enter a model request
+  from history: the request and the command of an earlier turn, as one state item
+  labelled `local-reference`, never `trusted`. They are the `input.text` and the `final`
+  of a full record with `tainted: false` as a JSON boolean, a `decision` of `ran` or
+  `edited` and exit status 0, of a turn in which the user asked in words (`plain` or
+  `one`) and the model answered with a command. What cannot: anything of an omitted
+  record, of a line the reader skips (not JSON, `v` not 2, a repeated key, a `tainted`
+  that contradicts the labels in `context`), of a turn without a record, and of
+  `~/.bash_history`, which is never read; a typed command; a step of an `@@` goal; any
+  `context` value, `proposal` or other field, so an example that one request carried
+  cannot come back as the request or the command of a later one; output of any kind,
+  which the log does not hold. The trust argument: the files are the user's own and
+  private by mode (`0700`/`0600`); the request is what the user typed; the command is
+  what the model proposed for it from a prompt without any untrusted item, or the user's
+  own edit of that, and it passed the gate and ran, after the user's confirm unless the
+  gate classed it read-only. Each record was checked by the secret filter when it was
+  written, and each retrieved text is checked again before it is sent, with the seed set
+  and the sensitive locations of the current request; one that is not clean is absent,
+  and without a filter context nothing is retrieved. The reader opens the `sessions`
+  directory and each file without following a symbolic link, skips what is not the
+  user's own regular file or is writable by group or others, and stops at fixed budgets
+  (16 files, 1 MiB a file, 64 KiB a line, 4096 lines); what it skips is no error and no
+  record. Because an example is `local-reference`, it does not mark a proposal as
+  "suggested after reading untrusted text" and the clean-room request keeps it.
+  Not defended: a process of the same user that rewrites a session file or adds one (it
+  is out of scope, see Attackers; the file has no signature, and such a process can plant
+  any example); a request the user typed that was itself copied from untrusted text; an
+  old example that is wrong today. An example only shapes a proposal: the proposal still
+  goes through the gate and the confirm like any other. With `--dev-teacher` the examples
+  go to the teacher endpoint with the rest of the state block (item 11).
 - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
   The reader's answer is rejected whole, never repaired, on any schema failure (extra
@@ -406,14 +481,52 @@ Trusted:
   open after the prompt returns is in the Ctrl-C entry above.
   Limit: a name lookup that never returns leaves its thread behind, so threads can pile up
   although every request ends on time (#174).
+- **A model server that stops answering does not stop the shell** (#119, ADR-0018
+  point 7). A model request that ends at its deadline or in a connection error marks the
+  model unavailable for the session. A connection error is: no socket path, nothing
+  listening, a refused or reset connection, a failed TLS handshake, or a connection that
+  closes before the answer or in the middle of a chunked body. From then on a line that
+  needs the model (natural language, `@`, `@@`) gets "Model unavailable" and the reason at
+  once, and no request is sent. A typed command never looks at this state: it goes through
+  gate, confirm and session as before. An error status, a redirect, an oversized answer, an
+  answer that is not well-formed HTTP or JSON, and Ctrl-C leave the state as it was.
+  While the model is unavailable, and only while the REPL's loop runs, one background
+  thread sends a recovery check to the session's own endpoint every 5 seconds, the first
+  one 5 seconds after the failure. A check is `GET /health` under the same one deadline
+  and the same transport rules as a model request (next entry). Only status 200 counts as
+  recovered; any other status, a redirect, an error or a timeout does not, and the body is
+  never read. No check starts while an earlier one's worker thread is still alive, so a
+  name lookup that never returns stops the checks instead of adding a thread every
+  5 seconds. Nothing is checked before the first failure, after a recovery, or after the
+  loop has ended; a check that is running when the loop ends sends no further request
+  and changes nothing.
+  The local socket is asked `/health` and nothing else. Its server is llama.cpp's, which
+  answers 503 there while the model loads, at a time when `/v1/models` already answers 200.
+  A dev teacher may be an OpenAI-compatible server of another kind that has no `/health`.
+  If, and only if, its `/health` answers 404, the same check asks `GET /v1/models` under
+  the same deadline and takes status 200 as recovered; later checks of that session ask
+  only `/v1/models`. Without this, a session on such a server would stay unavailable after
+  one timeout.
+  When a check finds the model, the REPL writes one fixed line, "Model is back.", once per
+  outage: while it waits at its `nl> ` prompt, or just before the next one. It never
+  writes it into a model request, a confirm or a running command.
+  Limit: whoever answers at the endpoint chooses when that line appears, and can bring it
+  back again and again by answering the check with 200 and then letting the next request
+  run into its deadline. Each round costs the user one deadline. The server does not
+  choose the line's text.
+  Limit: a 200 answer cut short of its `Content-Length` is not seen as a closed
+  connection (#175): it is refused as malformed or accepted, as before, and the state
+  stays as it was.
 - **A request goes only to the endpoint chosen for the session** (#151). An `https://`
   endpoint never falls back to plain HTTP, no redirect is followed (a 3xx answer is an
   error), and no proxy variable is read.
 - **Only `--dev-teacher` moves a session off the default socket** (#152, ADR-0020 §3).
   Without the flag, a `teacher_url` in `config.toml`, a loopback one included, is refused
   with a message. When `XDG_RUNTIME_DIR` is unset, empty or not an absolute path, the
-  default socket has no path and no other path is tried: a session that uses it gets
-  "isn't running" for every request.
+  default socket has no path and no other path is tried: the first line that needs the
+  model gets "Model unavailable: no socket path: XDG_RUNTIME_DIR is not set.", and every
+  recovery check fails the same way without connecting anywhere, so the model stays
+  unavailable for that session.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
@@ -746,17 +859,58 @@ Trusted:
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12). `grep` and `tr` are on the shipped allowlist with
-  flags only (#12). GNU grep reads what follows its first operand as files when `POSIXLY_CORRECT`
+  `grep` and `tr` are on the shipped allowlist with flags only (#12). GNU grep reads what follows
+  its first operand as files when `POSIXLY_CORRECT`
   is set, so an option with a value could name a file that the file-type check does not see; the
   entry therefore has none, and a file named like a flag (`-n`) is still read unchecked in that
   mode. §7 does not compare that variable with the baseline. `jq` stays off the list: its filter
   can read the environment and any `.json` file by a path inside the filter, which the gate does
   not read.
 
+  Who can change the policy files is checked (spec §6.5, #12). The tests
+  (`tests/test_gate_policy_ownership.py`) build real files and folders in a temporary directory,
+  set their modes and read the gate's result. They check that:
+  - a policy file that its group or others can write, or one with an access control list, is not
+    used, and neither is one below a folder that they can write, at any depth;
+  - a sticky shared folder such as `/tmp` may be above the policy but may not hold it;
+  - a link is followed to the end, and the folder that holds the link counts too, also when
+    the link is on the way to the shipped `targets` folder that holds `commands.toml`;
+  - a file that is swapped between the check and the read is not used;
+  - the result is the one for a missing file (no allowlist match, sensitive locations
+    unavailable, decision C for `commands.toml`) and names the file and the failing part of the
+    path, with control characters escaped;
+  - with a live step that clears a candidate, a policy that is not root's alone still gives
+    `mutating`.
+
+  Limits of this check. Three cases need root to build, so the tests patch them in: a file of
+  another user (the gate's user ID is patched), a group with other members (the answer of the
+  user database is patched), and a policy that is root's alone. A group that others can write
+  through is accepted when the user database shows no other account in it. That holds the
+  members the database can list: a directory service that does not enumerate its users, or a
+  group password, is not seen. The answer is kept for one second. The gate waits at most
+  100 ms for it and asks in a worker thread, so a directory service that is slow or down
+  cannot hold a command. Until it answers in time, the group counts as one with other members
+  and the policy file as missing: every command needs a confirm, and is decision C when the
+  file is `commands.toml`. While a lookup hangs, no second one is started. An answer that
+  comes late changes no result that was already given and serves later calls only within
+  its one second. The tests hold a patched lookup back and check this, and that the waiting
+  thread does not keep the process from exiting. They reach no real directory service. The
+  accounts are listed through `ctypes` (`getpwent`), because Python's `pwd.getpwall` keeps
+  the interpreter lock while libc waits and no deadline could hold. `getpwent` gives a null
+  pointer at the end of the list and on an error; the gate reads `errno` to tell them apart
+  and takes a list that broke off, or one longer than 65,536 accounts, as a failed lookup.
+  One case it cannot tell apart: glibc leaves `ENOENT` at the ordinary end, and also when a
+  service named in `nsswitch.conf` is not running, so the accounts of a directory service
+  that is down at that moment are not seen. The tests give libc's answers through a
+  stand-in. Only the write bits, the
+  owner and an access control list are read, so a mount that maps owners differently, or a file
+  system without these semantics, is judged by what `lstat` reports. Where `/` does not belong
+  to root in the gate's view (some user-namespace sandboxes), every policy file fails and the
+  gate rejects everything.
+
   The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
   step raises a class, names the location and sets the `secret` label. The state block keeps
-  output with that label out of the model request (#11); the session log does not exist yet (#18). It needs the session's cwd and home from the caller and takes neither from
+  output with that label out of the model request (#11), and the session log records `secret_output: true` and none of the output (#18). It needs the session's cwd and home from the caller and takes neither from
   its own process. The CLI passes neither yet. It reads metadata only, so no operand is opened. The
   tests (`tests/test_gate_sensitive.py`) build their files in a temporary directory, run no command
   and check that:
@@ -795,7 +949,7 @@ In order:
 5. the confirm UI and output rendering filter;
 6. the reader's schema validation;
 7. the agent loop (`@@`, step limit, per-step confirm, `sudo -k`);
-8. session logging and history write-back (taint and secrets);
+8. session logging, history retrieval and history write-back (taint and secrets);
 9. the installer (signed weights, privilege use).
 
 Lower priority: the intent classifier (a wrong route still goes through the gate),
@@ -1094,13 +1248,25 @@ The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary c
 the gate, with fake credentials, links, a FIFO and a socket in them. What the gate is told of
 `/dev`, `/proc` and `/etc` comes from a stand-in for `lstat` and `readlink`, not from the machine
 that runs the suite. One test, behind the `vm` marker, compares that stand-in with the reference
-VM.
+VM. The policy-ownership tests
+(`tests/test_gate_policy_ownership.py`) change the modes of their own temporary files only;
+they need no root and read no account of the host.
 The state-block tests (`tests/test_state_block.py`) drive the REPL with the same stub, a fake
 session and fixture authority, and read the state out of the recorded model request and out of
 `:context`. The session's cwd is a link in a `proc` tree under a temporary directory; a command
 that changes directory is a fake run that points the link elsewhere. The locale and terminfo
 inventories are given, so the tests read nothing of the host. The test of
 the `locale -a` call runs this Python as a stand-in program.
+The history-retrieval tests (`tests/test_history_retrieval.py`) run one REPL session that
+writes a session file in the temporary state directory and a second one that is asked
+something, and read what the second sent to the stub. Records the writer would not make
+(a contradicted `tainted`, a repeated key, a record whose context holds a planted example)
+and hostile files (a symbolic link, a group-writable file, a FIFO, files past a budget) are
+written into that directory by hand. Each exclusion stands next to an example that is
+retrieved, and the test's bash history file holds lines that must never show up. A stalled
+file system is stood in for by a reader that does not return: the test checks that the
+request goes on without examples after the deadline, and that no second read is started
+while the first is out. No real network or FUSE mount is used.
 The prompt regression tests (`tests/test_prompt_cases.py`, #264) run every case of
 `targets/ubuntu-26.04/prompt-tests/command/` in stub mode: they build the model input through
 `state_block.for_prompt` and `prompts.build`, as the REPL does, answer it from the recording

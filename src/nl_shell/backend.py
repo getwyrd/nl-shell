@@ -13,6 +13,12 @@ quarantined reader (``nl_shell.reader``) names its own (ADR-0017 §5).
 A backend that cannot get an answer raises ``BackendError``; the REPL shows one fixed reply
 for it and keeps running. Its text is shown to the user, so a backend escapes any text
 that came from the server (``nl_shell.render.escape``) when it builds the error.
+
+A backend may also have a recovery check, ``healthy(stop) -> bool``: True only when the
+server is ready, and nothing more is sent once the event ``stop`` is set. The REPL's model
+state (``nl_shell.model_state``, ADR-0018 point 7) runs it in the background while the
+model is unavailable. ``TeacherClient`` has one; ``RecordingStub`` does not, and a session
+on a backend without one holds no request back.
 """
 
 from __future__ import annotations
