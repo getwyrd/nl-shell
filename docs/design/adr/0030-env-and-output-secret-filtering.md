@@ -431,7 +431,9 @@ metadata-only v2 form above, not a missing record.
   request that needs them, and neither they nor the seed set are rebuilt at a restart
   (the REPL restarts no session yet); `LANG` is matched with
   `/usr/bin/locale -a`, run with `LC_ALL=C` only, at most two seconds and 1 MiB, and
-  `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`;
+  `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`,
+  read for at most two seconds and 16,384 directory entries in all, and past either
+  limit no `TERM` is reported;
   the session hands over one joined capture, so the spans around a passthrough or
   alternate-screen gap are scrubbed as one text; nothing is routed to the reader; and
   the `@@` loop's own requests still carry the exit status only. The `secret` label is
