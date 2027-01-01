@@ -23,7 +23,7 @@ from suite_home import write_bashrc as _write_bashrc
 START_TIMEOUT = 5.0  # starting bash and reading its baseline snapshot
 RUN_TIMEOUT = 5.0  # one command
 
-SNAPSHOT_TYPES = (b"F", b"L", b"T", b"B", b"X", b"P", b"J", b"H", b"V")
+SNAPSHOT_TYPES = (b"F", b"L", b"T", b"B", b"X", b"P", b"J", b"H", b"V", b"O", b"N")
 
 
 def _session_module():
@@ -925,7 +925,7 @@ def test_record_with_carriage_return_is_malformed():
 
 
 def _baseline_records(hooks: bytes = b'declare -- __nls_seq="0"\\n') -> bytes:
-    return b"D 0 0 0\nF \nL \nT \nB \nX \nP \nJ 0\nH " + hooks + b"\nV \nE\n"
+    return b"D 0 0 0\nF \nL \nT \nB \nX \nP \nJ 0\nH " + hooks + b"\nV \nO \nN \nE\n"
 
 
 def test_unknown_record_types_are_ignored():
@@ -1906,8 +1906,8 @@ _NO_BASELINE_BUILTINS = {
     "builtin": "SessionTimeout",
 }
 _BLIND_START_BUILTINS = (
-    ":", "alias", "bind", "compgen", "enable", "eval", "jobs", "read", "shift", "shopt",
-    "trap",
+    ":", "alias", "bind", "compgen", "enable", "eval", "hash", "jobs", "read", "shift",
+    "shopt", "trap",
 )
 
 

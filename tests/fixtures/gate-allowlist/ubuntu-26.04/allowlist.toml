@@ -24,10 +24,26 @@ flags = ["-r", "--reverse"]
 options = ["-k", "--key"]
 stdin = true
 
+# The first operand is the pattern, unless -e or -f brings the patterns.
 [grep]
 flags = ["-i", "-n"]
-options = ["-e"]
+options = ["-e", "-f", "--file"]
 stdin = true
+text_operands = 1
+text_options = ["-e", "-f", "--file"]
+
+# Both operands are sets: tr reads no file.
+[tr]
+flags = ["-d"]
+max_operands = 2
+stdin = true
+text_operands = 2
+
+# The first operand is the filter. The shipped policy has no jq (#12).
+[jq]
+flags = ["-r", "-c"]
+stdin = true
+text_operands = 1
 
 [xxd]
 flags = ["-p"]

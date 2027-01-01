@@ -82,7 +82,7 @@ lands, it is canonical and this table points to it.
 | **Quarantined reader** | Separate model call that reads untrusted text and may only answer in a fixed schema |
 | **Reference VM** | A per-target VM (initially Ubuntu 26.04) used as source of truth and execution sandbox at build time |
 | **Risk class** | read-only, mutating, session-altering, destructive or privileged |
-| **Session snapshot** | Aliases, functions, traps, `PATH` and hook hashes reported after every command; the gate resolves command words against it |
+| **Session snapshot** | Aliases, functions, traps, `PATH`, the hooks' own state, the shell options, the exported environment, bash's executable mappings and its working directory, reported after every command; the gate resolves command words against it |
 | **State block** | What the command model knows about the session: cwd, last command, exit code, output tail, ls, filtered env, retrieved history examples (from the session log) — each item with its taint label |
 | **Student** | The small model that ships, fine-tuned from teacher-generated data |
 | **Taint** | Label on each context item saying who could have written it: trusted, local-reference or untrusted |

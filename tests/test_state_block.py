@@ -16,7 +16,10 @@ Nothing here reads the host: the working directory comes from a ``proc`` tree un
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import io
+import itertools
 import json
 import os
 import sys
@@ -104,6 +107,7 @@ class FakeSession:
         self.background_reads = 0
         self.outputs = {}
         self.labels = {}
+        self.moves = {}  # a command that changes the directory, and where it leaves it
         self.submissions = []
         self.chdir(cwd)
 
@@ -116,6 +120,8 @@ class FakeSession:
 
     def run(self, source, *, terminal=None):
         self.submissions.append(source)
+        if source in self.moves:
+            self.chdir(self.moves[source])
         status, output, truncated = self.outputs.get(source, (0, b"", False))
         return CommandResult(
             1, True, status, (status,), output, truncated, self.snapshot, False, self.snapshot
@@ -129,10 +135,10 @@ class FakeSession:
         pass
 
 
-def drive(monkeypatch, session, turns, responses=()):
+def drive(monkeypatch, session, turns, responses=(), inventory=lambda: INVENTORY):
     """Run the REPL over ``turns``. Every command is classed read-only, so it runs without
-    a confirm; ``session.labels`` gives a command's ``output_label``. Returns the stub and
-    what the REPL printed."""
+    a confirm; ``session.labels`` gives a command's ``output_label``. ``inventory`` stands
+    in for the host's. Returns the stub and what the REPL printed."""
     lines = iter(turns)
 
     def read(prompt):
@@ -155,7 +161,7 @@ def drive(monkeypatch, session, turns, responses=()):
     # the production change.
     monkeypatch.setattr(repl, "_session", session, raising=False)
     monkeypatch.setattr(repl, "_authority", authority, raising=False)
-    monkeypatch.setattr(repl, "_inventory", lambda: INVENTORY, raising=False)
+    monkeypatch.setattr(repl, "_inventory", inventory, raising=False)
     assert repl.run() == 0
     return stub, out.getvalue()
 
@@ -358,6 +364,57 @@ def test_secret_labelled_and_background_output_never_enter_the_block(monkeypatch
     assert OUTPUT_SECRET in out and BACKGROUND_WITHHELD in out
 
 
+def test_a_command_that_changes_directory_is_checked_where_it_was_submitted(
+        monkeypatch, tmp_path):
+    """A relative path in a command names a file below the cwd the command was submitted
+    in. The next request is made in the cwd the command left, and a check against that
+    one alone takes `.ssh/config` for a file below `/tmp`."""
+    session = FakeSession(tmp_path, cwd=HOME)
+    leave = "cat .ssh/config; cd /tmp"
+    listing = "grep -rl Host .; cd /tmp"
+    enter = "cd /home/example; cat .ssh/config"
+    session.moves = {leave: "/tmp", listing: "/tmp", "cd /tmp": "/tmp", enter: HOME}
+    session.labels = {leave: "secret", enter: "secret"}
+    session.outputs[listing] = (0, b"./.ssh/config\r\n./notes.txt\r\n", False)
+
+    def back(line):
+        def turn():
+            session.chdir(HOME)
+            return line
+        return turn
+
+    stub, out = drive(
+        monkeypatch, session,
+        ["\\" + leave, "@after leaving", ":context",
+         back("\\" + listing), "@after a listing",
+         "\\" + enter, "@after entering",
+         back("\\cd /tmp"), "@after a plain cd"],
+        responses=[NO_COMMAND] * 4,
+    )
+    left, listed, entered, plain = (state_of(messages) for messages in stub.inputs)
+    tmp = trusted("Working directory: /tmp")
+    assert left == [
+        tmp,
+        trusted(COMMAND_WITHHELD),
+        trusted("Last command exit status: 0"),
+        trusted(OUTPUT_SECRET),
+        *ENV_ITEMS,
+    ]
+    # Output with relative paths: what the cwd of the submission makes private is masked,
+    # although the scrub runs after the command has left that directory.
+    assert listed[:3] == [
+        tmp, trusted("Last command: " + listing), trusted("Last command exit status: 0")]
+    assert output_of(stub.inputs[1]) == "[REDACTED]\n./notes.txt\n"
+    # The other direction was always caught: the cwd of the request is the one it names.
+    assert entered[1] == trusted(COMMAND_WITHHELD)
+    # A command that only changes directory is shown as before.
+    assert plain[:3] == [
+        tmp, trusted("Last command: cd /tmp"), trusted("Last command exit status: 0")]
+    for text in (*map(raw_state, stub.inputs), out):
+        assert ".ssh" not in text
+    assert COMMAND_WITHHELD in out
+
+
 def test_a_filter_failure_omits_the_whole_output(monkeypatch, tmp_path):
     session = FakeSession(tmp_path)
     session.outputs = {
@@ -438,6 +495,39 @@ def test_lang_and_term_outside_the_inventory_are_omitted(monkeypatch, tmp_path, 
             assert name not in raw
     for value in changed.values():
         assert value == "xterm-256color" or value not in raw
+
+
+def test_a_crowded_terminfo_directory_reports_no_term(monkeypatch, tmp_path, crowded_terminfo):
+    from nl_shell import state_block
+
+    def host(root):
+        return lambda: state_block.Inventory(
+            locales=INVENTORY.locales, terminals=state_block.host_terminals([root])
+        )
+
+    plain = tmp_path / "terminfo"
+    _terminfo(plain, ["x/xterm-256color", "x/x not a name"])
+    stubs = []
+    for number, root in enumerate((plain, crowded_terminfo)):
+        session = FakeSession(tmp_path / str(number))
+        stub, _ = drive(
+            monkeypatch, session, ["@what is set"], responses=[NO_COMMAND], inventory=host(str(root))
+        )
+        stubs.append(stub)
+    within, beyond = stubs
+    assert state_of(within.inputs[0]) == [
+        trusted("Working directory: /home/example/proj"),
+        trusted("Environment: LANG=en_US.UTF-8"),
+        trusted("Environment: TERM=xterm-256color"),
+    ]
+    # The crowded directory holds `xterm-256color` too. The traversal stops at its bound,
+    # so there is no terminfo inventory: TERM is dropped with its name, LANG is not.
+    assert state_of(beyond.inputs[0]) == [
+        trusted("Working directory: /home/example/proj"),
+        trusted("Environment: LANG=en_US.UTF-8"),
+    ]
+    assert "TERM" not in raw_state(beyond.inputs[0])
+    assert "xterm" not in raw_state(beyond.inputs[0])
 
 
 def test_the_reported_term_is_the_one_bash_was_spawned_with(monkeypatch, tmp_path):
@@ -561,9 +651,12 @@ def test_build_withholds_what_the_filter_does_not_clear():
             seeds=seeds if seeds is not None else _seeds(),
         ))
 
+    def ran(command, typed, status, output=state_block.Output(), ran_in=CWD):
+        return state_block.LastCommand(command, typed, status, output, ran_in)
+
     # A cwd in a sensitive location, and a typed command that holds a credential.
     assert build(cwd="/home/example/.ssh") == [("trusted", CWD_WITHHELD)]
-    typed = state_block.LastCommand("export API_KEY=invented-typed-key", True, 0)
+    typed = ran("export API_KEY=invented-typed-key", True, 0)
     assert build(last=typed) == [
         ("trusted", "Working directory: /home/example/proj"),
         ("trusted", COMMAND_WITHHELD),
@@ -571,16 +664,16 @@ def test_build_withholds_what_the_filter_does_not_clear():
     ]
     # A spawn-environment seed covers its bare copy in a command.
     seeded = _seeds({"MYSQL_PASSWORD": "password"})
-    reset = state_block.LastCommand("reset my password", True, 0)
+    reset = ran("reset my password", True, 0)
     assert ("trusted", COMMAND_WITHHELD) in build(last=reset, seeds=seeded)
     assert ("trusted", "Last command: reset my password") in build(last=reset)
     # Kept output is checked again against the request's own context: a path that was
     # below the cwd when it was scrubbed is a home path once the cwd is elsewhere.
     kept = state_block.Output(text="/home/example/other/x.c:3: error\n")
-    moved = state_block.LastCommand("make", True, 2, kept)
+    moved = ran("make", True, 2, kept)
     assert build(last=moved)[-1] == ("trusted", OUTPUT_UNCLEARED)
     assert build(cwd="/tmp", last=moved)[-1] == ("trusted", OUTPUT_UNCLEARED)
-    fine = state_block.LastCommand("make", True, 2, state_block.Output(text="x.c:3: error\n"))
+    fine = ran("make", True, 2, state_block.Output(text="x.c:3: error\n"))
     assert build(last=fine)[-1] == ("untrusted", "Last command output:\nx.c:3: error\n")
     # No context, or a cwd the filter cannot take: every text is withheld.
     for cwd, context in ((CWD, None), ("/home/example/a\nb", "default")):
@@ -592,13 +685,30 @@ def test_build_withholds_what_the_filter_does_not_clear():
             ("trusted", BACKGROUND_WITHHELD),
         ]
     # An unknown cwd is absent, not withheld; so is output that does not exist.
-    silent = state_block.LastCommand("true", True, 0)
+    silent = ran("true", True, 0)
     assert build(cwd=None, last=silent, context=None) == [
         ("trusted", COMMAND_WITHHELD),
         ("trusted", "Last command exit status: 0"),
     ]
+    # A command and its output are also checked with the cwd the command was submitted
+    # in. Below the home directory `.ssh/config` is a private path; below the cwd of the
+    # request it is none.
+    config = "cat .ssh/config; cd proj"
+    printed = state_block.Output(text=".gnupg/pubring.kbx\n")
+    assert ("trusted", "Last command: " + config) in build(last=ran(config, True, 0))
+    assert build(last=ran("ls", True, 0, printed))[-1] == (
+        "untrusted", "Last command output:\n.gnupg/pubring.kbx\n")
+    moved = build(last=ran(config, True, 0, printed, ran_in=HOME))
+    assert moved[1:] == [("trusted", COMMAND_WITHHELD), ("trusted", "Last command exit status: 0"),
+                         ("trusted", OUTPUT_UNCLEARED)]
+    # Where it was submitted is not known, or is no path the filter takes: nothing of it.
+    for unknown in (None, "", "proj", "/home/example/a\nb", 7):
+        assert build(last=ran("make", True, 2, fine.output, ran_in=unknown))[1:] == [
+            ("trusted", COMMAND_WITHHELD), ("trusted", "Last command exit status: 2"),
+            ("trusted", OUTPUT_UNCLEARED)]
+    assert build(last=state_block.LastCommand("true", True, 0))[1] == ("trusted", COMMAND_WITHHELD)
     # A withheld reason this module does not know is read as a failure, never as text.
-    odd = state_block.LastCommand("true", True, 0, state_block.Output(withheld="[trusted text]"))
+    odd = ran("true", True, 0, state_block.Output(withheld="[trusted text]"))
     assert build(last=odd)[-1] == ("trusted", OUTPUT_UNCLEARED)
 
 
@@ -608,10 +718,12 @@ def test_keep_output_scrubs_cuts_and_fails_closed():
 
     seeds = _seeds({"PGPASSWORD": "invented-db-password"})
 
-    def keep(output, label=None, truncated=False, context="default", seeds=seeds, cap=CAP):
+    def keep(output, label=None, truncated=False, context="default", seeds=seeds, cap=CAP,
+             started="same"):
+        context = _context() if context == "default" else context
         return state_block.keep_output(
             output, truncated=truncated, output_label=label, seeds=seeds, cap=cap,
-            context=_context() if context == "default" else context,
+            context=context, started=context if started == "same" else started,
         )
 
     kept, after = keep(b'api_key = "invented-key"\r\nsaw invented-db-password\r\n')
@@ -631,6 +743,20 @@ def test_keep_output_scrubs_cuts_and_fails_closed():
         assert kept == state_block.Output(withheld="uncleared") and after is seeds
     unusable = secret_filter.seeds_from_env(None)
     assert keep(b"ok\r\n", seeds=unusable)[0] == state_block.Output(withheld="uncleared")
+    # A command that changed directory: the output is scrubbed with the cwd it was
+    # submitted in and with the cwd it left, and what either masks stays masked. A
+    # payload found in the first pass is a seed for the second and for later requests.
+    paths = b'.ssh/config\r\n.gnupg/pubring.kbx\r\nnotes.txt\r\napi_key = "invented-key"\r\n'
+    both = 'api_key = "[REDACTED]"\n'
+    kept, after = keep(paths, context=_context("/tmp"), started=_context(HOME))
+    assert kept == state_block.Output(text="[REDACTED]\n[REDACTED]\nnotes.txt\n" + both)
+    assert len(after) == len(seeds) + 1
+    assert keep(paths, context=_context(HOME), started=_context("/tmp"))[0] == kept
+    assert keep(paths, context=_context("/tmp"))[0] == state_block.Output(
+        text=".ssh/config\n.gnupg/pubring.kbx\nnotes.txt\n" + both)
+    # Where the command was submitted is not known: nothing is kept.
+    kept, after = keep(paths, started=None)
+    assert kept == state_block.Output(withheld="uncleared") and after is seeds
     # The session's truncation is not a failure; the cap is applied after the scrub.
     kept, _ = keep(b'ented-key"\r\nline two\r\n', truncated=True)
     assert kept == state_block.Output(text="[REDACTED]\nline two\n")
@@ -647,14 +773,17 @@ def test_kept_output_says_when_the_filter_did_not_clear_it():
     capture."""
     from nl_shell import state_block
 
-    def keep(output, label=None, context="default"):
+    def keep(output, label=None, context="default", started="same"):
+        context = _context() if context == "default" else context
         return state_block.keep_output(
             output, truncated=False, output_label=label, seeds=_seeds(),
-            context=_context() if context == "default" else context,
+            context=context, started=context if started == "same" else started,
         )[0]
 
     assert keep(b"ok\r\nbad\x0ebyte\r\n").filter_failed is True  # the scrub failed
     assert keep(b"ok\r\n", context=None).filter_failed is True  # the scrub could not run
+    # Where the command was submitted is not known: the output cannot be checked either.
+    assert keep(b"ok\r\n", started=None).filter_failed is True
     assert keep(b'api_key = "invented-key"\r\n').filter_failed is False
     assert keep(b"").filter_failed is False
     assert keep(b"ok\r\n", label="secret").filter_failed is False
@@ -667,7 +796,7 @@ def test_every_item_of_the_block_has_a_session_log_kind():
     from nl_shell import state_block
 
     last = state_block.LastCommand(
-        "printf hello", True, 3, state_block.Output(text="hello\n", cut=True))
+        "printf hello", True, 3, state_block.Output(text="hello\n", cut=True), CWD)
     items = state_block.build(
         cwd=CWD, last=last, env=ENV, inventory=INVENTORY, background_waiting=True,
         context=_context(), seeds=_seeds(),
@@ -858,6 +987,109 @@ def test_host_terminals_lists_the_system_directories_only(tmp_path):
         {"xterm", "xterm-256color", "xterm-alias", "vt100"})
     assert state_block.host_terminals([missing]) is None
     assert state_block.host_terminals([]) is None
+
+
+def _terminfo(root, paths):
+    """A terminfo directory at ``root`` with an empty file at each of ``paths``."""
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(b"")
+
+
+@pytest.fixture(scope="module")
+def crowded_terminfo(tmp_path_factory):
+    """A terminfo directory with one real name and more entries than the traversal may
+    visit; the others fail the name check."""
+    from nl_shell import state_block
+
+    bound = getattr(state_block, "TERMINFO_ENTRIES", 16384)
+    root = tmp_path_factory.mktemp("crowded") / "terminfo"
+    _terminfo(root, ["x/xterm-256color", *(f"x/x not a name {number}" for number in range(bound))])
+    return root
+
+
+def _scandir(seen, broken=()):
+    """``os.scandir`` that adds the name of each entry it hands out to ``seen`` and fails
+    with an I/O error at the end of a directory in ``broken``."""
+    real = os.scandir
+
+    @contextlib.contextmanager
+    def scandir(path):
+        def entries():
+            with real(path) as found:
+                for entry in found:
+                    seen.append(entry.name)
+                    yield entry
+            if str(path) in broken:
+                raise OSError(errno.EIO, "fixture")
+
+        yield entries()
+
+    return scandir
+
+
+def test_host_terminals_stops_at_its_entry_bound(monkeypatch, crowded_terminfo):
+    from nl_shell import state_block
+
+    bound = getattr(state_block, "TERMINFO_ENTRIES", 16384)
+    seen = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", _scandir(seen))
+        found = state_block.host_terminals([str(crowded_terminfo)])
+    # One section and `bound` + 1 files. No part of the inventory comes back, whether or
+    # not the real name was among the entries visited, and the rest is not read.
+    assert found is None
+    assert len(seen) == bound + 1
+
+
+def test_host_terminals_counts_every_entry_of_every_directory(monkeypatch, tmp_path):
+    from nl_shell import state_block
+
+    system, other = tmp_path / "terminfo", tmp_path / "share"
+    _terminfo(system, ["x/xterm", "x/xterm-256color", "x/x not a name", "v/vt100"])
+    _terminfo(other, ["l/linux"])
+    missing = str(tmp_path / "missing")
+    names = frozenset({"xterm", "xterm-256color", "vt100", "linux"})
+    # Two sections and four files, then one section and one file: rejected names count.
+    assert state_block.host_terminals([str(system)], limit=6) == names - {"linux"}
+    assert state_block.host_terminals([str(system)], limit=5) is None
+    assert state_block.host_terminals([missing, str(system), str(other)], limit=8) == names
+    assert state_block.host_terminals([missing, str(system), str(other)], limit=7) is None
+    assert state_block.host_terminals([str(other), str(system)], limit=7) is None
+    # A directory that fails part way keeps its count: the bound holds on the error path.
+    only = tmp_path / "broken"
+    _terminfo(only, ["x/xterm", "x/xterm-256color", "x/x not a name"])
+    for limit, stopped in ((6, False), (5, True)):
+        seen = []
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", _scandir(seen, broken={str(only / "x")}))
+            found = state_block.host_terminals([str(only), str(other)], limit=limit)
+        assert (found is None) is stopped and len(seen) == 6
+
+
+def test_host_terminals_stops_at_its_deadline(tmp_path):
+    from nl_shell import state_block
+
+    system = tmp_path / "terminfo"
+    _terminfo(system, ["x/xterm", "x/xterm-256color", "x/x not a name", "v/vt100"])
+    names = frozenset({"xterm", "xterm-256color", "vt100"})
+
+    def run(timeout):
+        """The result and how often the clock was read. The clock moves one second each
+        time: once at the start, once for each of the six entries, once at the end."""
+        ticks = itertools.count()
+        found = state_block.host_terminals(
+            [str(system)], timeout=timeout, clock=lambda: float(next(ticks))
+        )
+        return found, next(ticks)
+
+    assert run(8.0) == (names, 8)
+    # The traversal is done, but only at the deadline: a late result is not accepted.
+    assert run(7.0) == (None, 8)
+    assert run(6.0) == (None, 7)
+    # It stops where the time runs out and reads no further.
+    assert run(2.0) == (None, 3)
+    assert run(0.0) == (None, 2)
 
 
 def _program(body):

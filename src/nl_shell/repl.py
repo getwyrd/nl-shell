@@ -38,7 +38,7 @@ from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
-from nl_shell.session import Approval, CommandRefused, SessionError
+from nl_shell.session import Approval, CommandRefused, SessionDegraded, SessionError
 
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
@@ -656,18 +656,31 @@ class Repl:
         turn.final = approved
         turn.final_by_user = candidate is None or approved != candidate.command
         turn.secret_output = getattr(verdict, "output_label", state_block.SECRET) is not None
+        ran_in = self._cwd(session)  # before the command can change it
         try:
             result = session.run(approved, terminal=decision.terminal, **_handoff(decision))
         except CommandRefused:
             # The session refused the text before it wrote anything: nothing was submitted.
             turn.final, turn.final_by_user, turn.secret_output = None, False, False
             return "Command submission did not complete."
-        except (SessionError, OSError, KeyboardInterrupt):
-            # Submitted, and no done record came back. The record keeps the text and the
-            # decision of a command that was sent, with no sequence number and no status.
-            # Whether bash got the text is not known here: the session raises the same
-            # errors before the paste and after it.
-            turn.decision = sent
+        except (SessionError, OSError, KeyboardInterrupt) as exc:
+            done = exc.result if isinstance(exc, SessionDegraded) else None
+            if done is None:
+                # Submitted, and no done record came back. The record keeps the text and
+                # the decision of a command that was sent, with no sequence number and no
+                # status. Whether bash got the text is not known here: the session raises
+                # the same errors before the paste and after it.
+                turn.decision = sent
+            else:
+                # The command reached its done record, and the snapshot after it degraded
+                # the session. The record holds that done record, as for any command. The
+                # rest is as without one: the output is not kept for the next request and
+                # the user is told the same.
+                turn.result = done
+                if done.ran:
+                    turn.decision = sent
+                else:
+                    turn.secret_output = False
             return "Command submission did not complete."
         turn.result = result
         if not result.ran:
@@ -676,7 +689,12 @@ class Repl:
             return "No command ran."
         turn.decision = sent
         self._record(
-            session, approved, result, decision.assessment.verdict, typed=candidate is None
+            session,
+            approved,
+            result,
+            decision.assessment.verdict,
+            typed=candidate is None,
+            ran_in=ran_in,
         )
         if on_run is not None:
             on_run(result, decision)
@@ -710,7 +728,7 @@ class Repl:
 
     @staticmethod
     def _cwd(session: Session) -> str | None:
-        """The working directory of ``session``'s bash, or None when it cannot be read."""
+        """The working directory of ``session``'s bash right now, or None."""
         return state_block.read_cwd(
             getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
         )
@@ -723,24 +741,29 @@ class Repl:
         verdict: gate.Result,
         *,
         typed: bool,
+        ran_in: str | None,
     ) -> None:
         """Keep what the next request's state block shows of the command that just ran:
         ``source`` as the session ran it, and ``typed`` False when the model proposed it.
         Its output is scrubbed and cut here; the captured bytes are not kept. Output that
-        ``verdict`` labels ``secret`` is not read at all."""
+        ``verdict`` labels ``secret`` is not read at all.
+
+        ``ran_in`` is the session's cwd from before the command was submitted. A command
+        such as ``cat .ssh/config; cd /tmp`` names its file below that directory, so the
+        command and its output are checked with it as well as with the cwd of now."""
         env, seeds = self._filter_facts(session)
-        cwd = self._cwd(session)
         kept, self._seeds = state_block.keep_output(
             result.output,
             truncated=result.output_truncated,
             # A verdict without the field is read as secret.
             output_label=getattr(verdict, "output_label", state_block.SECRET),
-            context=self._filter_context(cwd, env),
+            context=self._filter_context(self._cwd(session), env),
+            started=self._filter_context(ran_in, env),
             seeds=seeds,
         )
         if kept.filter_failed:
             self._turn.filter_failed = True
-        self._last = state_block.LastCommand(source, typed, result.status, kept)
+        self._last = state_block.LastCommand(source, typed, result.status, kept, ran_in)
 
     def _examples(
         self, context: secret_filter.Context | None, seeds: secret_filter.SeedSet

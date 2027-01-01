@@ -698,8 +698,10 @@ def _one_redirect(redirect: JudgedRedirect) -> str | None:
 
 
 # What the grammar skips between two words although bash does not: an escaped blank, which is an
-# argument, and any blank that is part of a word to bash.
-_SKIPPED = re.compile(r"\\\s|[^\S \t\n]")
+# argument, and any blank that is part of a word to bash. It also drops a `-` that blanks divide
+# from a redirect with a descriptor (`cat f - 2>/dev/null`), without an error: to bash that `-`
+# is an argument.
+_SKIPPED = re.compile(r"\\\s|[^\S \t\n]|-[ \t]+[0-9]+[<>]")
 
 
 def shows_every_argument(source: str, invocation: Invocation) -> bool:

@@ -5,9 +5,10 @@ Each test drives the production REPL with scripted input and the recording stub 
 and reads the session file back from the test's temporary ``XDG_STATE_HOME`` with
 ``session_log.parse_line``. Most sessions are a fake at the paste boundary, as in
 ``tests/test_state_block.py``: its working directory is a ``proc`` tree under ``tmp_path``
-and no command runs. Two tests use a real bash on a PTY, because the record must equal
-what bash reported: the exit status and sequence number of the done record, and a sudo
-turn through the fake sudo of ``tests/fakes/sudo``.
+and no command runs. Three tests use a real bash on a PTY, because the record must equal
+what bash reported: the exit status and sequence number of the done record, also of a
+command that degrades the session, and a sudo turn through the fake sudo of
+``tests/fakes/sudo``.
 
 The writer is set on the REPL instance after it is built, so every test also runs on a
 tree without the production change. There the REPL writes no file and says nothing about
@@ -31,7 +32,9 @@ import pytest
 from nl_shell import cli, confirm, gate, prompts, session_log, targets
 from nl_shell.backend import RecordingStub
 from nl_shell.repl import Repl
-from nl_shell.session import CommandRefused, CommandResult, Session, SessionError, Snapshot
+from nl_shell.session import (
+    CommandRefused, CommandResult, Session, SessionDegraded, SessionError, Snapshot,
+)
 
 TARGET_ID = "ubuntu-26.04"
 SNAPSHOT = Snapshot(0, (), "", "", "", "", "/usr/bin", 0, "hook", "")
@@ -106,6 +109,8 @@ class FakeSession:
         self.submissions.append(source)
         outcome = self.outcomes.get(source, (0, b""))
         if isinstance(outcome, BaseException):
+            if isinstance(outcome, SessionDegraded):
+                self.degraded = True  # as the real session is from then on
             raise outcome
         ran = outcome is not NOTHING
         status, output = outcome if ran else (0, b"")
@@ -429,6 +434,129 @@ def test_a_command_without_a_done_record_keeps_its_text_and_no_status(monkeypatc
     assert all((r["exit"], r["pipestatus"]) == (None, []) for r in records)
 
 
+def test_a_command_that_degrades_the_session_keeps_its_own_done_record(monkeypatch, tmp_path):
+    # Two real sessions side by side. In the first the command runs to its done record and
+    # the snapshot after it degrades the session (`shopt -u promptvars`, as in
+    # `tests/test_session.py`): the session raises with the command's result. In the
+    # second the shell is gone before a done record: the session raises without one.
+    monkeypatch.delenv("VTE_VERSION", raising=False)
+    for source, done_record in (
+        ("shopt -u promptvars; true | (exit 5) | (exit 7)", True),
+        ("kill -KILL $$", False),
+    ):
+        for old in log_files():
+            old.unlink()
+        control: list[bytes] = []
+        session = Session.start(timeout=5.0, cwd=str(tmp_path), on_record=control.append)
+        outcomes = []
+        real_run = session.run
+
+        def run(text, **kwargs):
+            try:
+                outcomes.append(real_run(text, timeout=20.0, **kwargs))
+            except SessionError as exc:
+                outcomes.append(exc)
+                raise
+            return outcomes[-1]
+
+        monkeypatch.setattr(session, "run", run)
+        try:
+            out = drive(monkeypatch, session, ["\\true", "\\" + source, "\\echo after"])
+        finally:
+            session.close()
+        # The session raised for the second command, and the third was never handed to it.
+        assert len(outcomes) == 2, (source, outcomes)
+        raised = outcomes[1]
+        assert isinstance(raised, SessionDegraded), (source, raised)
+        assert (raised.result is not None) == done_record, source
+        # What the user is told is the same in both cases.
+        assert STOPPED not in out
+        assert out.splitlines() == [
+            "Command exited with status 0.",
+            "Command submission did not complete.",
+            "Command not submitted: execution authority unavailable.",
+        ], source
+        _, records = read_log()
+        first, degrading, after = records
+        assert summary(degrading)[:6] == (
+            "raw", "\\" + source, "ran", source, True, "read-only"), source
+        done = [tuple(int(field) for field in line.split()[1:])
+                for line in control if line.startswith(b"D ")]
+        if done_record:
+            # What bash wrote on the control channel for this command.
+            result = raised.result
+            assert (result.seq, result.status, *result.pipestatus) in done
+            assert (degrading["seq"], degrading["exit"], degrading["pipestatus"]) == (
+                result.seq, 7, [0, 5, 7])
+            assert degrading["seq"] not in (None, first["seq"])
+            assert summary(after) == (
+                "raw", "\\echo after", "none", None, False, "read-only", None)
+            assert (after["exit"], after["pipestatus"]) == (None, [])
+        else:
+            # Spec §2.4: submitted, and no `D` record.
+            assert max(entry[0] for entry in done) == first["seq"]
+            assert (degrading["seq"], degrading["exit"], degrading["pipestatus"]) == (
+                None, None, [])
+            # The shell is gone and its cwd with it: the later turn cannot be checked.
+            assert_omitted(after, seq=None)
+
+
+def test_a_degraded_turn_takes_its_flags_from_the_result_and_keeps_no_output(
+    monkeypatch, tmp_path
+):
+    def result(seq, ran, status, output, passthrough):
+        return CommandResult(seq, ran, status, (status,) if ran else (), output, False,
+                             SNAPSHOT, False, SNAPSHOT, passthrough=passthrough)
+
+    secret = gate.Result("read-only", (), False, output_label="secret")
+    rows = (
+        # typed text, the result the session raised with, the verdict for the text,
+        # then what the record holds: decision, seq, exit, passthrough, secret_output
+        ("sudo true", result(4, True, 3, b"degraded-canary\r\n", True), None,
+         ("ran", 4, 3, True, False)),
+        ("env", result(6, True, 0, b"degraded-canary\r\n", False), secret,
+         ("ran", 6, 0, False, True)),
+        # A done record that came without a start: nothing ran, so there was no output.
+        ("printenv", result(8, False, 0, b"", False), secret,
+         ("none", None, None, False, False)),
+        # No done record at all: the flags of a command that may have run.
+        ("env", None, secret, ("ran", None, None, False, True)),
+    )
+    for source, raised_with, verdict, held in rows:
+        for old in log_files():
+            old.unlink()
+        session = FakeSession(tmp_path)
+        session.outcomes = {
+            "echo earlier": (0, VISIBLE.encode() + b"\r\n"),
+            source: SessionDegraded("H differs", raised_with),
+        }
+        out = drive(
+            monkeypatch, session,
+            ["\\echo earlier", "\\" + source, "@what happened", "\\echo after"],
+            verdicts={source: verdict} if verdict else None, responses=[CLARIFY],
+        )
+        assert STOPPED not in out and "Command submission did not complete." in out
+        assert session.submissions == ["echo earlier", source], source
+        text, records = read_log()
+        _, degrading, asked, after = records
+        assert degrading["final"] == source and degrading["final_by_user"] is True
+        assert (degrading["decision"], degrading["seq"], degrading["exit"],
+                degrading["passthrough"], degrading["secret_output"]) == held, source
+        assert degrading["pipestatus"] == ([] if held[2] is None else [held[2]])
+        # As before this slice, the request after it is not shown the degrading command
+        # or its output: the last command is still the one that ran before it.
+        assert asked["context"] == [
+            CWD_ITEM,
+            {"kind": "command", "label": "trusted", "value": "Last command: echo earlier"},
+            {"kind": "exit", "label": "trusted", "value": "Last command exit status: 0"},
+            {"kind": "output", "label": "untrusted",
+             "value": "Last command output:\n" + VISIBLE + "\n"},
+            *ENV_ITEMS,
+        ], source
+        assert "degraded-canary" not in text
+        assert summary(after)[2:4] == ("none", None) and after["seq"] is None
+
+
 # --- what must not be in the file ----------------------------------------------------------
 
 
@@ -591,8 +719,9 @@ def test_a_turn_that_cannot_be_checked_gives_the_omitted_record(monkeypatch, tmp
     assert records[1]["omitted"] is False and "free text" not in text
 
 
+@pytest.mark.parametrize("degrades", [False, True], ids=["healthy", "degrades"])
 def test_a_sudo_turn_sets_passthrough_and_holds_nothing_of_the_password_line(
-        request, monkeypatch, tmp_path):
+        request, monkeypatch, tmp_path, degrades):
     import fake_sudo
     import test_sudo_passthrough as sudo_tests
 
@@ -610,14 +739,22 @@ def test_a_sudo_turn_sets_passthrough_and_holds_nothing_of_the_password_line(
     terminal = sudo_tests._terminal_module().Terminal(screen.fd)
     world = sudo_tests._World(session, screen, terminal, password, [])
 
-    source = "printf 'BE%s\\n' FORE; sudo printf 'AF%s\\n' TER; (exit 37)"
+    # In the second row the command also degrades the session at its own snapshot: the
+    # session raises with the command's result, and the flag comes from that result.
+    change = "shopt -u promptvars; " if degrades else ""
+    source = f"printf 'BE%s\\n' FORE; sudo printf 'AF%s\\n' TER; {change}(exit 37)"
     results = []
     real_run = session.run
 
     def run(text, **kwargs):
         typed = world.type_when(world.asked, world.keys)
-        results.append(real_run(text, timeout=sudo_tests.RUN_TIMEOUT, **kwargs))
-        typed.join(sudo_tests.RUN_TIMEOUT)
+        try:
+            results.append(real_run(text, timeout=sudo_tests.RUN_TIMEOUT, **kwargs))
+        except SessionDegraded as exc:
+            results.append(exc.result)
+            raise
+        finally:
+            typed.join(sudo_tests.RUN_TIMEOUT)
         return results[-1]
 
     monkeypatch.setattr(session, "run", run)
@@ -641,6 +778,7 @@ def test_a_sudo_turn_sets_passthrough_and_holds_nothing_of_the_password_line(
     shown = screen.wait_for_screen(sudo_tests.AFTER)
     assert world.asked + sudo_tests._feedback(len(password)) in shown
     assert len(results) == 1 and results[0].passthrough is True and results[0].status == 37
+    assert session.degraded is degrades
 
     text, records = read_log()
     ran, asked = records
@@ -649,14 +787,15 @@ def test_a_sudo_turn_sets_passthrough_and_holds_nothing_of_the_password_line(
     assert ran["passthrough"] is True and ran["exit"] == 37
     assert ran["confirm_ms"] is not None and ran["sudo_cache_warm"] is False
     assert asked["passthrough"] is False
-    # The request after it holds what the command printed outside the password line.
+    # The request after it holds what the command printed outside the password line. The
+    # output of a command that degraded the session is not kept for a request.
     printed = [item["value"] for item in asked["context"] if item["kind"] == "output"]
-    assert printed == ["Last command output:\nBEFORE\nAFTER\n"]
+    assert printed == ([] if degrades else ["Last command output:\nBEFORE\nAFTER\n"])
     # Nothing of the password line is in the file: not the password, not the session's
     # prompt value, not sudo's text around it, and no feedback byte in any spelling.
     for what in (password, world.value, "Password", "[sudo:", "*", "\\b", "\\u0008", "\x08"):
         assert what not in text, what
-    assert "BEFORE" in text and "AFTER" in text
+    assert ("BEFORE" in text, "AFTER" in text) == (not degrades, not degrades)
 
 
 # --- confirm_ms ------------------------------------------------------------------------------
