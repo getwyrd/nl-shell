@@ -118,4 +118,5 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
+| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is logged | built library; nothing calls it yet (state block #11, session log #18) |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |
