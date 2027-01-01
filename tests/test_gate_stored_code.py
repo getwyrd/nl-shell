@@ -2,6 +2,7 @@
 commands, completion commands, start-up files and exported functions.
 
 The policy gate judges it when it is stored, as if it ran then (policy-gate/v1 §4.1, *Stored code*).
+That also holds for the code that the script of a child shell stores (#363).
 Every sample is inert text for the classifier.
 """
 
@@ -458,11 +459,6 @@ def test_builtins_that_store_nothing(command, origin):
     assert OPAQUE not in result.reasons
 
 
-def test_a_plain_command_string_stays_at_the_floor(origin):
-    result = classify("bash -c 'trap \"sudo -i\" EXIT'", origin)
-    assert (result.cls, result.rejected) == ("destructive", False)
-
-
 @pytest.mark.parametrize("stored", ["trap ls EXIT", "trap -p", "alias"])
 def test_the_floor_in_a_script_stays(stored, origin):
     result = classify(f"{LAUNCHER} -c '{stored}'", origin)
@@ -496,6 +492,291 @@ def test_a_long_prompt_does_not_stall_the_gate():
     assert has_the_floor(result)
 
 
+# --- the script of a child shell (#363) ---------------------------------------------
+#
+# The gate does not assess the script of a plain shell in full, so the line keeps the floor. It
+# judges the code that the script stores: the child runs a handler at the latest when it exits.
+
+NOT_LISTED = "not allowlisted"
+TRAP = "trap \"sudo -i\" EXIT"
+# The same inside double quotes.
+QUOTED_TRAP = TRAP.replace('"', '\\"')
+CHILD_TEXTS = [
+    f"bash -c '{TRAP}'",
+    f"bash -c '{TRAP}; ls'",
+    "bash -c 'trap -- \"sudo -i\" EXIT'",
+    "bash -c 'trap \"sudo -i\" EXIT INT'",
+    # The handler in `$'…'`, and the whole text in it.
+    "bash -c 'trap $'\"'\"'sudo -i'\"'\"' EXIT'",
+    "bash -c $'trap \\'sudo -i\\' EXIT'",
+    # Quotes in the name are no other name.
+    "bash -c 'tr\"\"ap \"sudo -i\" EXIT'",
+    "bash -c '\\trap \"sudo -i\" EXIT'",
+    "bash -c 'command trap \"sudo -i\" EXIT'",
+    # The other places that store code.
+    "bash -c 'alias ls=\"sudo -i\"'",
+    "bash -c 'PROMPT_COMMAND=\"sudo -i\"'",
+    "bash -c 'export PROMPT_COMMAND=\"sudo -i\"'",
+    "bash -c 'complete -C \"sudo -i\" x'",
+    "bash -c 'mapfile -C \"sudo -i\" -c 1 a <f'",
+    "bash -c \"env 'BASH_FUNC_ls%%=() { sudo -i; }' bash\"",
+    # Two and three levels deep.
+    f"bash -c \"bash -c '{QUOTED_TRAP}'\"",
+    "bash -c 'sh -c \"bash -c \\\"trap \\\\\\\"sudo -i\\\\\\\" EXIT\\\"\"'",
+    "bash -c 'bash -c $'\"'\"'tr\\x61p \"sudo -i\" EXIT'\"'\"''",
+    # In the text, forms that the gate follows in any script: a launcher and a forwarding script.
+    f"bash -c \"{LAUNCHER} -c '{QUOTED_TRAP}'\"",
+    "bash -c 'sh -c \"\\\"\\$@\\\"\" _ trap \"sudo -i\" EXIT'",
+    # The other shells with a row, by name and by path.
+    f"sh -c '{TRAP}'",
+    f"dash -c '{TRAP}'",
+    f"rbash -c '{TRAP}'",
+    f"zsh -c '{TRAP}'",
+    f"ksh -c '{TRAP}'",
+    f"fish -c '{TRAP}'",
+    f"static-sh -c '{TRAP}'",
+    f"/bin/sh -c '{TRAP}'",
+    f"/usr/bin/bash -c '{TRAP}'",
+    # Bash and dash take `-c` for a flag, and the first operand for the text.
+    f"bash -e -c '{TRAP}'",
+    f"bash -ec '{TRAP}'",
+    f"bash -ce '{TRAP}'",
+    f"bash -c -e '{TRAP}'",
+    f"bash -c -- '{TRAP}'",
+    f"sh -c - '{TRAP}'",
+    f"bash -c '{TRAP}' name arg",
+    f"bash -c '{TRAP}' --version",
+    f"bash --foo -c '{TRAP}'",
+    # Behind a command that starts the shell.
+    f"env bash -c '{TRAP}'",
+    f"command bash -c '{TRAP}'",
+    f"exec bash -c '{TRAP}'",
+    f"timeout 5 bash -c '{TRAP}'",
+    f"unshare bash -c '{TRAP}'",
+    f"xargs bash -c '{TRAP}'",
+    f"find . -exec bash -c '{TRAP}' \\;",
+    f"ls; bash -c '{TRAP}'",
+    f"echo $(bash -c '{TRAP}')",
+    # The clean launcher with a stdin of its own is no launcher, just a shell.
+    f"{LAUNCHER} -c '{TRAP}' </dev/null",
+]
+# The shell reads the feed as its script, so the stored code has that feed as its stdin.
+CHILD_FEEDS = [
+    f"bash <<<'{TRAP}'",
+    f"bash <<'E'\n{TRAP}\nE",
+    f'bash <<"E"\n{TRAP}\nE',
+    f"bash <<E\n{TRAP}\nE",
+    f"sh <<<'{TRAP}'",
+    f"dash <<'E'\n{TRAP}\nE",
+    f"zsh <<<'{TRAP}'",
+    f"bash -x <<<'{TRAP}'",
+    f"bash -s <<<'{TRAP}'",
+    f"bash -s arg <<<'{TRAP}'",
+    f"bash - <<<'{TRAP}'",
+    f"bash -- <<<'{TRAP}'",
+    # The operand is the feed under another name, or may be no word at all.
+    f"bash /dev/stdin <<<'{TRAP}'",
+    f"bash $f <<<'{TRAP}'",
+    f"bash --foo x.sh <<<'{TRAP}'",
+    f"env bash <<<'{TRAP}'",
+    f"unshare bash <<<'{TRAP}'",
+    "bash <<<'alias ls=\"sudo -i\"'",
+    "bash <<<'PROMPT_COMMAND=\"sudo -i\"'",
+    # A shell in the text reads its own feed, and one with a text inherits that of the line.
+    "bash -c \"unshare <<<'trap \\\"sudo -i\\\" EXIT'\"",
+    "bash -c 'bash <<<\"trap \\\"sudo -i\\\" EXIT\"'",
+    f"bash -c '{TRAP}' <<<pw",
+    f"echo pw | bash -c '{TRAP}'",
+]
+
+
+@pytest.mark.parametrize("command", CHILD_TEXTS)
+def test_stored_elevation_in_the_text_of_a_child_shell(command, origin):
+    result = classify(command, origin)
+    assert result.cls == "privileged"
+    assert {SHELL, OPAQUE} <= set(result.reasons)
+    assert result.rejected == (origin == "proposal")
+    assert FEED not in result.reasons
+
+
+@pytest.mark.parametrize("command", CHILD_FEEDS)
+def test_stored_elevation_in_the_feed_of_a_child_shell(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True)
+    assert {ELEVATES, FEED, OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'trap \"sudo -S true\" EXIT'",
+        "sh -c 'alias s=\"sudo -S \"'",
+        "bash -c 'trap \"sudo -S true $x\" EXIT'",
+        "bash <<<'trap \"sudo -S true\" EXIT'",
+        # `su` is a shell with a row too. Its own row makes it `privileged`.
+        "su -c 'trap \"sudo -S true\" EXIT'",
+        "su --command='trap \"sudo -S true\" EXIT' bob",
+    ],
+)
+def test_a_refusal_in_a_child_shell_holds_for_both_origins(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True)
+    assert {OPTION, OPAQUE} <= set(result.reasons)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'trap \"rm -rf ~\" EXIT'",
+        "sh -c 'trap \"rm -rf ~\" EXIT; ls'",
+        "bash -c 'alias x=\"rm -rf ~\"'",
+        "bash -c 'PROMPT_COMMAND=\"rm -rf ~\"'",
+        "bash -c 'complete -C \"rm -rf ~\" x'",
+        "bash -c \"bash -c 'trap \\\"rm -rf ~\\\" EXIT'\"",
+        "bash <<<'trap \"rm -rf ~\" EXIT'",
+        "bash <<'E'\ntrap \"rm -rf ~\" EXIT\nE",
+    ],
+)
+def test_stored_removal_in_a_child_shell_shows(command, origin):
+    result = classify(command, origin)
+    assert result.cls == "destructive"
+    assert {REMOVAL, OPAQUE} <= set(result.reasons)
+    # A proposal that sets `PROMPT_COMMAND` is rejected for the parse finding, as before.
+    assert result.rejected == (origin == "proposal" and "PROMPT_COMMAND" in command)
+
+
+def test_a_completed_option_before_an_expansion_in_a_child_shell(origin):
+    result = classify("bash -c 'trap \"sudo -i $x\" EXIT'", origin)
+    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
+    assert {SHELL, OPAQUE} <= set(result.reasons)
+
+
+def test_a_rejected_redirect_in_a_stored_handler_of_a_child_shell(origin):
+    result = classify("bash -c 'trap \"date >&3\" EXIT'", origin)
+    assert (result.cls, result.rejected) == ("destructive", True)
+    assert any(r.startswith("redirection rejected") for r in result.reasons)
+
+
+# These keep exactly the floor that a child shell has without this rule, and gain no finding.
+AT_THE_FLOOR = [
+    # Harmless stored code, and builtins that store nothing.
+    "bash -c 'trap \"echo bye\" EXIT; ls'",
+    "sh -c 'trap \"echo bye\" EXIT INT TERM'",
+    "bash -c 'alias ll=\"ls -l\"; ll'",
+    "bash -c 'trap - EXIT; trap \"\" INT; trap -p; alias'",
+    "bash <<<'trap \"echo bye\" EXIT'",
+    # Code that the gate cannot read: it is neither cleared nor rejected.
+    "bash -c 'trap \"$x\" EXIT'",
+    "bash -c 'trap \"$(cat f)\" EXIT'",
+    "bash -c 'alias \"$x\"'",
+    # Decision B′ reads a `bash -c TEXT` only in code that the line itself stores.
+    "bash -c 'trap \"bash -c \\\"sudo -i \\$x\\\"\" EXIT'",
+    # The session's shell expands the text or the feed before the child gets it.
+    "bash -c \"trap '$x' EXIT\"",
+    "bash -c \"trap 'sudo -i' EXIT; $x\"",
+    "bash <<<\"trap 'sudo -i' EXIT; $x\"",
+    "bash <<E\ntrap 'sudo -i' EXIT; $x\nE",
+    # The rest of the script stays unread.
+    "bash -c 'sudo -i'",
+    "bash -c 'f() { sudo -i; }; f'",
+    "bash <<<'sudo -i'",
+    "bash -c 'echo trap; sudo -i'",
+    # A pipe or a file brings text that the walk does not show.
+    "echo 'trap \"sudo -i\" EXIT' | bash",
+    "bash <script.sh",
+    # The feed is data: the script is the text, or the file that the operand names.
+    f"bash -c 'cat' <<<'{TRAP}'",
+    f"bash x.sh <<<'{TRAP}'",
+    f"bash - x.sh <<<'{TRAP}'",
+    # No shell with a row runs this text.
+    f"python3 -c '{TRAP}'",
+]
+# No shell starts: the words are data, or the shell only prints its version.
+NO_SHELL = [
+    f"echo bash -c '{TRAP}'",
+    f"cat <<<\"bash -c '{TRAP}'\"",
+    f"bash --version <<<'{TRAP}'",
+]
+
+
+@pytest.mark.parametrize("command", AT_THE_FLOOR)
+def test_what_stays_at_the_floor_of_a_child_shell(command, origin):
+    result = classify(command, origin)
+    reasons = (NOT_LISTED, OPAQUE, HERE) if "<<" in command else (NOT_LISTED, OPAQUE)
+    assert (result.cls, result.rejected, result.reasons) == ("destructive", False, reasons)
+
+
+@pytest.mark.parametrize("command", NO_SHELL)
+def test_words_that_start_no_shell_store_nothing(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("mutating", False)
+    assert {OPAQUE, ELEVATES}.isdisjoint(result.reasons)
+
+
+def test_a_file_run_later_in_front_of_a_child_shell_is_unchanged(origin):
+    result = classify("BASH_ENV=/tmp/x bash -c true", origin)
+    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
+    assert OPAQUE in result.reasons
+    assert any(RUNS_AS_CODE in r for r in result.reasons)
+    assert {ELEVATES, SHELL, FEED}.isdisjoint(result.reasons)
+
+
+@pytest.fixture
+def walks(monkeypatch):
+    """What each walk reads, and the allowance it starts with."""
+    from nl_shell.gate import parse
+
+    walk, seen = parse.walk, []
+
+    def observe(source, *args, **kwargs):
+        seen.append((source, kwargs["limits"].max_work))
+        return walk(source, *args, **kwargs)
+
+    monkeypatch.setattr(parse, "walk", observe)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'echo hi; ls'",
+        "bash -c 'sudo -i'",
+        "bash <<<'sudo -i'",
+        "sh -c 'PS1=x; ENV=/tmp/x; BASH_ENV=/tmp/x'",
+        "bash -c 'printf %s\\\\t x'",
+        # Nor does the gate walk the line again to learn the stdin of such a shell.
+        "echo x | bash -c 'ls' </dev/stdin",
+    ],
+)
+def test_a_script_that_can_store_no_code_is_not_walked(walks, command, origin):
+    classify(command, origin)
+    assert [source for source, _ in walks] == [command]
+
+
+def test_a_child_script_is_walked_once_with_its_stored_code(walks, origin):
+    command = f"bash -c '{TRAP}; ls'"
+    classify(command, origin)
+    assert [source for source, _ in walks] == [command, f"{TRAP}; ls", "sudo -i"]
+
+
+def test_a_child_script_spends_the_shared_walker_allowance(monkeypatch, walks, origin):
+    import bashwalker
+
+    from nl_shell import gate
+    from nl_shell.gate import parse
+
+    command = f"bash -c '{TRAP}'"
+    expected = classify(command, origin)
+    assert expected.cls == "privileged"
+    needed = sum(bashwalker.walk(source).work for source in (command, TRAP, "sudo -i"))
+    monkeypatch.setattr(parse.WalkBudget.__init__, "__defaults__", (needed,))
+    assert classify(command, origin) == expected
+    monkeypatch.setattr(parse.WalkBudget.__init__, "__defaults__", (needed - 1,))
+    result = gate.classify(command, origin=origin, target_id=TARGET)
+    assert (result.cls, result.rejected) == ("privileged", True)
+    assert result.reasons == (gate.COULD_NOT_CLASS, "work budget exceeded")
+
+
 # --- the target's data --------------------------------------------------------------
 
 
@@ -505,6 +786,43 @@ def test_the_vectors_hold_both_samples_for_both_origins():
     found = {(v.command, v.origin) for v in vectors.load_target(TARGET)}
     for command in ("trap 'sudo -i' EXIT", "alias ls='sudo -i'"):
         assert {(command, "typed"), (command, "proposal")} <= found
+
+
+def test_the_vectors_hold_the_child_shell_samples():
+    from nl_shell.gate import vectors
+
+    found = {(v.command, v.origin) for v in vectors.load_target(TARGET)}
+    text = "bash -c 'trap \"sudo -i\" EXIT'"
+    assert {(text, "typed"), (text, "proposal")} <= found
+    assert ("bash <<<'trap \"sudo -i\" EXIT'", "typed") in found
+    assert ("bash -c 'trap \"echo bye\" EXIT; ls'", "proposal") in found
+
+
+def test_the_shell_rows_mark_the_option_that_reads_stdin():
+    rows = tomllib.loads((FOLDER / "commands.toml").read_text())["command"]
+    shells = [row for row in rows if row["mode"] == "shell" and "floor" not in row]
+    assert {name for row in shells for name in row["names"]} >= {"bash", "sh", "dash", "zsh"}
+    assert all(row["effects"].get("-s") == "stdin-script" for row in shells)
+
+
+def test_a_row_that_is_no_shell_cannot_mark_that_option(monkeypatch, tmp_path):
+    from nl_shell import gate, targets
+
+    folder = tmp_path / TARGET
+    folder.mkdir()
+    (folder / "target.toml").write_bytes((FOLDER / "target.toml").read_bytes())
+    policy = (FOLDER / "commands.toml").read_text()
+    row = (
+        '[[command]]\nnames = ["x"]\nmode = "{}"\nflags = ["-s"]\n'
+        'effects = {{ "-s" = "stdin-script" }}\n'
+    )
+    shell = 'grammar = "shell"\nno_command = "code"\nterminal = "shell"\n'
+    monkeypatch.setattr(targets, "TARGETS_ROOT", tmp_path)
+    (folder / "commands.toml").write_text(f"{policy}\n{row.format('shell')}{shell}")
+    assert gate.COULD_NOT_CLASS not in gate.classify("ls", target_id=TARGET).reasons
+    (folder / "commands.toml").write_text(f"{policy}\n{row.format('operands')}")
+    result = gate.classify("ls", target_id=TARGET)
+    assert result.rejected and gate.COULD_NOT_CLASS in result.reasons
 
 
 @pytest.mark.parametrize(
