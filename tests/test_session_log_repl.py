@@ -466,6 +466,37 @@ def test_a_secret_in_output_is_logged_only_in_its_scrubbed_form(monkeypatch, tmp
     assert text.count(VISIBLE) == 3 and text.count("[REDACTED]") == 2
 
 
+def test_a_request_after_a_command_with_a_variable_reference_keeps_its_record(
+    monkeypatch, tmp_path
+):
+    # #273 item 4: `--token "$GH_TOKEN"` and `< token.txt` name where a secret is, they are
+    # not the secret. The request after such a command holds the command as context and
+    # still gets a full record. After a literal token the state block sends a fixed
+    # placeholder for the command, so the record is full and holds only that.
+    for earlier, full in (
+        ('tool --token "$GH_TOKEN"', True),
+        ("gh auth login --with-token < token.txt", True),
+        ("tool --token abcdef0123456789abcdef", False),
+    ):
+        for old in log_files():
+            old.unlink()
+        session = FakeSession(tmp_path)
+        out = drive(monkeypatch, session, ["\\" + earlier, "@what did that do"],
+                    responses=[CLARIFY])
+        assert STOPPED not in out
+        text, (ran, asked) = read_log()
+        if full:
+            assert ran["final"] == earlier
+            item = {"kind": "command", "label": "trusted", "value": "Last command: " + earlier}
+            assert asked["omitted"] is False and item in asked["context"], asked
+        else:
+            assert_omitted(ran)
+            assert asked["omitted"] is False, asked
+            held = [entry["value"] for entry in asked["context"] if entry["kind"] == "command"]
+            assert len(held) == 1 and "withheld" in held[0] and "token" not in held[0], held
+            assert "abcdef0123456789abcdef" not in text
+
+
 def test_a_secret_in_the_typed_text_gives_the_omitted_record(monkeypatch, tmp_path):
     session = FakeSession(tmp_path)
     turns = ["\\export API_KEY=invented-typed-key", "?is invented-db-password still valid",

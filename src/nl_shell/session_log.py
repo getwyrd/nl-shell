@@ -288,9 +288,12 @@ def _plain(value: object) -> Any:
 
 _ITEM = object()  # the path step into a list
 # Text that bash reads or the user typed. Every other string is "other", or "derived" for
-# the value of a context item of a derived kind. The walk reaches every string whatever
-# its place; these places only select the filter's rules for it.
+# the value of a context item of a derived kind, or "command" for the value of a context
+# item of the kind `command`: that is the text an earlier turn submitted, which that turn's
+# record held as `final` under the same rules. The walk reaches every string whatever its
+# place; these places only select the filter's rules for it.
 _COMMAND_PLACES = frozenset({("input", "text"), ("final",), ("proposal", "command")})
+COMMAND_KIND = "command"
 
 
 def _texts(value: object, place: tuple = ()) -> Iterator[tuple[str, str]]:
@@ -298,11 +301,16 @@ def _texts(value: object, place: tuple = ()) -> Iterator[tuple[str, str]]:
     if isinstance(value, str):
         yield value, "command" if place in _COMMAND_PLACES else "other"
     elif isinstance(value, dict):
-        derived = place == ("context", _ITEM) and value.get("kind") in DERIVED_KINDS
+        rules = None
+        if place == ("context", _ITEM):
+            kind = value.get("kind")
+            if isinstance(kind, str):
+                rules = "derived" if kind in DERIVED_KINDS else (
+                    "command" if kind == COMMAND_KIND else None)
         for key, item in value.items():
             yield key, "other"
-            if derived and key == "value" and isinstance(item, str):
-                yield item, "derived"
+            if rules and key == "value" and isinstance(item, str):
+                yield item, rules
             else:
                 yield from _texts(item, place + (key,))
     elif isinstance(value, list):
