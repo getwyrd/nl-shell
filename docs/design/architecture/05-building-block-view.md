@@ -68,8 +68,10 @@ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
 `inventory.toml`, `sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus
 `sudo-pty-vectors.toml`, the privilege prompts captured on the reference VM (#24), which
-only tests read, and `prompt-tests/`, the prompt regression cases for the target's prompts
-(#264, section 13.2 tier 2b), which also only tests read. The gate reads the reviewed system directories and the directory symlinks
+only tests read, `reference-vm.toml`, the installer hash and package set that
+`scripts/reference_vm.py` builds that VM from (#22, [runbook](../../reference-vm.md)),
+which nl-shell never reads, and `prompt-tests/`, the prompt regression cases for the
+target's prompts (#264, section 13.2 tier 2b), which only tests read. The gate reads the reviewed system directories and the directory symlinks
 that lead to them from `commands.toml`. `inventory.toml` is output of
 `scripts/harvest_inventory.py` to compare that data with; the gate does not read it.
 Targets are not packaged yet (#48, #50).
@@ -125,4 +127,5 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
 | `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is sent or logged | built; called by the state block (#11), not yet by the session log (#18) |
 | `nl_shell.state_block` | State capture: the items of one model request with their taint labels (ADR-0016), the environment admission of ADR-0030 §1 and the per-output cap; reads the session's cwd and the host's locale and terminfo names. `for_prompt` selects the items a request may hold and renders them; the REPL and the prompt regression tests (#264) both call it | built for the proposal path (#11); the rest of state capture stays planned: the `ls` of the cwd, history, routing to the reader |
+| `nl_shell.sudo_prompt` | The session's sudo prompt value, the detector that takes a privilege prompt line out of PTY output, and the passthrough rules for one command: what of its output may be captured (ADR-0015 points 1, 2 and 4) | built; used by the session for a command the gate classed privileged (#13). `sudo -k` and the warm cache (point 6) and the root-shell case (point 5) are planned |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |

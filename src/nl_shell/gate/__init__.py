@@ -125,7 +125,10 @@ def escape(text: str) -> str:
 
 
 class _Tally:
-    def __init__(self) -> None:
+    def __init__(self, kept: _Tally | None = None) -> None:
+        # Where the verdict of stored code goes. That is this tally itself, unless it collects
+        # the findings in the script of a child shell, which are dropped (§4.1, *Stored code*).
+        self.kept = kept or self
         self.rank = -1
         self.cls = "read-only"
         self.reasons: list[str] = []
@@ -279,7 +282,8 @@ def _assess(
     """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
     loader variable of the shell before it can have put other code into it. ``stored``: bash runs
     ``command`` later, or puts it in front of other words. ``evidence``: decision B′ reads it.
-    ``unproven``: the shell that runs it may have changed what a name or the loader finds."""
+    ``unproven``: the shell that runs it may have changed what a name or the loader finds.
+    The verdict of the code that ``command`` stores goes to ``tally.kept``."""
     raises_before = tally.raises
     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
     if render.has_hidden(command):
@@ -330,10 +334,11 @@ def _assess(
 
     def assess_stored(code: rules.Stored) -> None:
         """Judge stored code as if it ran now, in this shell."""
+        kept = tally.kept
         if code.opaque:
-            tally.raise_to("destructive", rules.OPAQUE)
+            kept.raise_to("destructive", rules.OPAQUE)
         if code.prefix:
-            tally.verdict(
+            kept.verdict(
                 rules.stored_evidence(code.prefix, policy, proposal, budget=command_budget)
             )
         if code.text is None or not code.text.strip(" \t\n"):
@@ -344,7 +349,7 @@ def _assess(
             policy,
             allowed,
             files,
-            tally,
+            kept,
             walk_budget,
             command_budget,
             nested=True,
@@ -444,7 +449,7 @@ def _assess(
                 in_prefixes.pop(id(a)) for a in invocation.assignments if id(a) in in_prefixes
             ],
         )
-        script, moved = verdict.script, verdict.moves_cwd
+        script, moved, child_scripts = verdict.script, verdict.moves_cwd, verdict.scripts
         kept_for_later.update(dict.fromkeys(verdict.stored))
         verdict = allowlist.assess(
             invocation,
@@ -483,6 +488,27 @@ def _assess(
                 nested=True,
                 cwd_unplaced=layer.moves_cwd or moved,
                 fed=True,
+                launched=False,
+                evidence=False,
+            )
+        for text, text_fed in child_scripts:
+            if (text, text_fed) == (script, True):
+                continue  # assessed in full above
+            # A shell that this command starts runs this text, which the gate does not assess in
+            # full. It reads the text in the same way, but the findings go to a tally of their own
+            # and are dropped. Only the code that the text stores is judged, into ``tally.kept``.
+            _assess(
+                text,
+                proposal,
+                policy,
+                allowed,
+                files,
+                _Tally(tally.kept),
+                walk_budget,
+                command_budget,
+                nested=True,
+                cwd_unplaced=layer.moves_cwd or moved,
+                fed=text_fed,
                 launched=False,
                 evidence=False,
             )

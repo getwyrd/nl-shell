@@ -36,7 +36,7 @@ This appends a `Signed-off-by: Your Name <you@example.com>` trailer (using your
 
   | Marker | Runs only when | For |
   |---|---|---|
-  | `sudo` | `NL_SHELL_TEST_VM=1` | real sudo-rs, in the throwaway reference VM (M1) |
+  | `sudo` | `NL_SHELL_TEST_VM=1` | real sudo-rs, in the throwaway reference VM ([docs/reference-vm.md](docs/reference-vm.md)) |
   | `vm` | `NL_SHELL_TEST_VM=1` | anything else that must run in the reference VM |
   | `gpu` | `NL_SHELL_TEST_GPU=1` | model inference or training on a GPU |
   | `teacher` | `NL_SHELL_TEST_TEACHER=1` | calls to the teacher endpoint |

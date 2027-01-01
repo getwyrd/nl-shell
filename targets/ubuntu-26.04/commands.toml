@@ -576,11 +576,14 @@ flags = ["--debug", "--debugger", "--dump-po-strings", "--dump-strings", "--help
 required = ["--init-file", "--rcfile", "-O", "-c", "-o"]
 no_command = "code"
 terminal = "shell"
-effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
+effects = { "-c" = "text", "-s" = "stdin-script", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
 grammar = "bash"
 literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
 # `-c TEXT` may add what TEXT establishes to the unreadable-code floor (decision B′).
 partial_evidence = true
+# The script of a shell row, in `-c TEXT` or on stdin, is read for the code that it stores
+# (policy-gate/v1 §4.1, "Stored code"). `stdin-script`: with this option the shell reads stdin
+# whatever its operands are, so a feed is the script although an operand follows.
 
 [command.literal_stdin]
 argv = ["/usr/bin/bash", "--noprofile", "--norc"]
@@ -603,7 +606,7 @@ flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u",
 required = ["-c", "-o"]
 no_command = "code"
 terminal = "shell"
-effects = { "-c" = "text" }
+effects = { "-c" = "text", "-s" = "stdin-script" }
 grammar = "shell"
 forwards = true
 
@@ -614,7 +617,7 @@ flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u",
 required = ["-c", "-o"]
 no_command = "code"
 terminal = "shell"
-effects = { "-c" = "text" }
+effects = { "-c" = "text", "-s" = "stdin-script" }
 grammar = "shell"
 
 [[command]]
