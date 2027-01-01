@@ -24,6 +24,7 @@ from nl_shell.gate.parse import (
     ShellLayer,
     Word,
     any_named,
+    forwarded_writes,
     lex_word,
     make_word,
     may_keep_stdin,
@@ -2014,6 +2015,9 @@ class _Assessment:
         reason = command_path_reason(argv[0].text, self.system_dirs)
         if reason:
             self.add("mutating", reason)
+        for name in forwarded_writes(argv):
+            if name in self.forbidden_names:
+                self.add("session-altering", f"write or export of {name} is rejected", True)
         outer = self.forwarded, self.path_changed
         self.forwarded, self.path_changed = True, self.path_changed and not clean
         self.command(argv, stdin, reviewed=True, direct=direct)
