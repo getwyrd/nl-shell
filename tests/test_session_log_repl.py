@@ -29,7 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nl_shell import cli, confirm, gate, prompts, session_log, targets
+from nl_shell import cli, confirm, gate, prompts, secret_filter, session_log, targets
 from nl_shell.backend import RecordingStub
 from nl_shell.repl import Repl
 from nl_shell.session import (
@@ -693,6 +693,44 @@ def test_a_scrub_failure_gives_the_omitted_record_for_that_turn(monkeypatch, tmp
     )} in asked["context"]
     assert plain["omitted"] is False and plain["final"] == "echo plain"
     assert "canary" not in text and "cat odd" in text  # the later request names the command
+
+
+def test_a_filter_failure_while_the_state_is_built_gives_the_omitted_record(
+        monkeypatch, tmp_path):
+    """The state block leaves the same placeholder for a text the filter found covered and
+    for one it could not check. Only the second is a filter failure in the turn, and the
+    record of that turn must then be the omitted one, although every text it would hold is
+    clean (spec §4.3)."""
+    real = secret_filter.check
+
+    def check(text, kind, *, context, seeds):
+        if "odd-marker" in text:
+            return secret_filter.Verdict.FAILURE
+        return real(text, kind, context=context, seeds=seeds)
+
+    monkeypatch.setattr(secret_filter, "check", check)
+    session = FakeSession(tmp_path)
+    out = drive(
+        monkeypatch, session,
+        ["\\echo odd-marker", "@after the odd command",
+         "\\export API_KEY=invented-typed-key", "@after a covered command",
+         "\\echo plain", "@after a plain command"],
+        responses=[CLARIFY, CLARIFY, CLARIFY],
+    )
+    assert STOPPED not in out
+    text, records = read_log()
+    odd, after_odd, covered, after_covered, plain, after_plain = records
+    withheld = {"kind": "command", "label": "trusted", "value": (
+        "[Last command withheld: the secret filter did not clear it]")}
+    assert_omitted(odd, seq=1)
+    # The request after it held only the placeholder, and the filter had failed for the
+    # command behind it: no full record.
+    assert_omitted(after_odd, seq=None)
+    # A covered command leaves the same placeholder and is no failure.
+    assert_omitted(covered, seq=2)
+    assert after_covered["omitted"] is False and withheld in after_covered["context"]
+    assert plain["omitted"] is False and after_plain["omitted"] is False
+    assert "odd-marker" not in text and "invented-typed-key" not in text
 
 
 def test_a_turn_that_cannot_be_checked_gives_the_omitted_record(monkeypatch, tmp_path):

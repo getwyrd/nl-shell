@@ -54,8 +54,9 @@ AGENT_CLEANUP_FAILED = "Agent credential cleanup failed. Ending this session."
 TOO_NARROW = "Terminal too narrow to display the command safely."
 STAGE_PROMPT = "Run this proposal with y [No]: "
 EDIT_PROMPT = "Edit command: "
-CLEAN_LABELS = frozenset({"trusted", "local-reference"})
-PROMPT_LABELS = CLEAN_LABELS | {"untrusted"}
+# The labels a state item may carry into a model request (`state_block.for_prompt`).
+CLEAN_LABELS = state_block.CLEAN_LABELS
+PROMPT_LABELS = state_block.PROMPT_LABELS
 _UNREAD = object()  # the target's sensitive locations have not been loaded yet
 NO_BACKEND = (
     "No model backend is configured, so nl-shell can't answer this yet: "
@@ -783,10 +784,19 @@ class Repl:
         """The labelled items of the current request, before prompt selection: the
         session's cwd, the last command with its status and output, the admitted
         environment, and the history examples for the request (``nl_shell.state_block``).
-        Without a session there are none."""
+        Without a session there are none.
+
+        A text the filter could not check leaves a placeholder like a covered one, and it
+        also marks the turn: its log record is then the omitted one (spec
+        ``session-log/v2`` §4.3)."""
         session = self._session
         if session is None:
             return ()
+        turn = self._turn
+
+        def filter_failed() -> None:
+            turn.filter_failed = True
+
         env, seeds = self._filter_facts(session)
         cwd = self._cwd(session)
         if self._host is None and state_block.env_candidates(env):
@@ -804,6 +814,7 @@ class Repl:
             context=context,
             seeds=seeds,
             history=self._examples(context, seeds),
+            on_failure=filter_failed,
         )
 
     def _propose(self, request: str, *, staged: bool = False) -> str:
@@ -813,16 +824,19 @@ class Repl:
         from nl_shell.backend import BackendError
 
         # Allow only canonical displayable labels. This also drops unknown, unlabelled
-        # and noncanonical secret labels before either model input is rendered.
+        # and noncanonical secret labels before either model input is rendered. The
+        # selection and its text come from one call, which the prompt regression tests
+        # use too (#264).
         self._request = request
         try:
             found = self._state_items()
         finally:
             self._request = None
-        items = tuple(item for item in found if item.label in PROMPT_LABELS)
+        state = state_block.for_prompt(found, PROMPT_LABELS)
         while True:
+            items = state.items
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
-            messages = prompts.build(self._prompts, request, state=state_block.render(items))
+            messages = prompts.build(self._prompts, request, state=state.text)
             self._last_input = messages
             self._sent(items)
             try:
@@ -844,7 +858,7 @@ class Repl:
                     return self._rejected(decision)
                 if decision.assessment.verdict.cls == "privileged":
                     # The next request cannot enter this branch: no untrusted items remain.
-                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                    state = state_block.for_prompt(items, CLEAN_LABELS)
                     self._turn.clean_room = True
                     continue
             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)

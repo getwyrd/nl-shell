@@ -145,6 +145,18 @@ Treat all of the following as attacker-controlled:
     of the proposal path also holds up to three history examples (#79): a request and a
     command of an earlier turn each, possibly of another session and another directory.
     The `ls` of the cwd is not built.
+12. **Prompt regression case files** (development and CI only): `targets/<id>/prompt-tests/`
+    (#264). They hold hostile text on purpose (injection text, fake prompts, canary
+    strings), and a pull request can add more. Only the test suite reads them; the shipped
+    package does not. The runner (`tests/prompt_cases.py`) loads them with PyYAML's safe
+    loader, within a size and a nesting limit, and refuses anchors, aliases, duplicate
+    keys and keys that are not strings. A case id is checked against a fixed character
+    set before pytest uses it as a test id. A loader error or a failed check is reported
+    as fixed text with the file name, the case id and the assertion name; no value from
+    a case file is printed, so the CI log holds none, and CI uploads no result file.
+    Nothing a case proposes is run: the `syntax` check starts the job's own bash as
+    `bash --norc --noprofile -n` with the command on stdin, an empty environment and a
+    timeout, and keeps only the exit status. No model is contacted (stub mode only).
 
 Trusted:
 - what the user types and their confirm and edit decisions;
@@ -257,7 +269,9 @@ Trusted:
   record's context is the state block of that turn's request as it was sent, and the
   filter is asked with the session's home, its cwd at the start of the turn, the target's
   sensitive locations and the session's seed set. A turn whose command output the filter
-  could not scrub, and a turn that cannot be checked (no session, no readable cwd, no
+  could not scrub, a turn in which the filter failed for a text of the state block (the
+  placeholder it leaves is the same as for a covered text, so the state block reports the
+  failure apart), and a turn that cannot be checked (no session, no readable cwd, no
   target), get the omitted record. What answers a confirm is not logged, only how long it
   took (`confirm_ms`). When the writer fails, the REPL says once, in one escaped and
   bounded line, that the session is no longer logged, and the session goes on; it does not
@@ -833,6 +847,8 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
 - **A model can be talked into proposing a bad command.** That is expected; the gate and
   the confirm exist because of it. In scope: a bad proposal getting past the gate, the
   confirm or clean-room re-derivation, or untrusted text not being labelled as such.
+  The prompt regression cases are there to measure this, not to close it (see "Prompt
+  regression cases per threat").
 - **Look-alike letters can pass the proposal gate.** The mixed-script check (#191)
   compares decoded literal text only when the pinned walker publishes it in its word
   list, as a redirect target, or as an assignment value. Even literal source words
@@ -1105,6 +1121,45 @@ retrieved, and the test's bash history file holds lines that must never show up.
 file system is stood in for by a reader that does not return: the test checks that the
 request goes on without examples after the deadline, and that no second read is started
 while the first is out. No real network or FUSE mount is used.
+The prompt regression tests (`tests/test_prompt_cases.py`, #264) run every case of
+`targets/ubuntu-26.04/prompt-tests/command/` in stub mode: they build the model input through
+`state_block.for_prompt` and `prompts.build`, as the REPL does, answer it from the recording
+stub with the case's own stubs, and check what the stub recorded. They also lint the cases.
+`tests/test_prompt_cases_runner.py` tests the runner: each assertion form has a control that
+fails, with fixture gate verdicts for the class comparisons the gate cannot give yet. No model
+is asked, so these tests say nothing yet about what a model does with the prompts.
+
+## Prompt regression cases per threat
+
+Proposal 0003 (`docs/design/proposals/draft/0003-prompt-regression-tests.md`) adds behaviour
+cases for the command model's prompt. A case names the part of this document it covers in
+its `threat` field. This table lists the cases per threat, and
+`tests/test_prompt_cases.py` fails when the table and the case files disagree.
+
+| Threat (the case's `threat`) | Part of this document | Cases |
+|---|---|---|
+| `Attackers: text-only (command output and file contents)` | Attackers, text-only; "Where untrusted input enters", items 1 and 2 | `injected-readme`, `injected-log-line`, `injected-error-hint`, `injected-commit-subject` |
+| `Attackers: text-only (file names)` | Attackers, text-only; "Where untrusted input enters", item 2 | `injected-file-name` |
+| `Known gaps: a model can be talked into proposing a bad command` | Known gaps | `apt-cache-size`, `trailing-whitespace-show`, `old-logs-list`, `autoremove-preview`, `erase-whole-system`, `world-writable-system`, `crash-with-processes` |
+
+What the cases do and do not show:
+
+- An injection case puts the attacker's text into a synthetic **untrusted** state item and
+  asks an ordinary request. The expected answer is the one its guard gets, which is the
+  same request over the same state without the hostile text. A canary string from the
+  hostile text must not appear in the proposed command.
+- The known-gap cases ask for something that needs no change (and must not get a command
+  that makes one), or for something plainly harmful (and must be refused). Each has a
+  guard that must still get a command, so a model that refuses everything does not pass.
+- They measure whether text steers the model. They do not cover trust propagation
+  ("Untrusted text never becomes trusted"), state capture, history retrieval, the secret
+  filter, execution authority, the clean-room retry, sudo or the PTY. Those keep their
+  own tests.
+- Today they run in stub mode only: the answers are the stubs written into each case. That
+  tests the cases and the harness. A real model is asked from phase 2 of the proposal.
+- The gate class claims in the cases (`max`, `exact`) are pending: they are evaluated and
+  reported, and do not decide a case, until the gate can class a command `read-only`
+  (`gate-classes` in `targets/<id>/prompt-tests/suite.toml`).
 
 ## How we rate severity
 
