@@ -626,6 +626,8 @@ def _match(text: str, mode: _Mode, places: _Places, in_key: bool = False) -> _Fo
     says that the text starts inside a private-key block (its begin was in a cut head)."""
     found = _Found()
     _match_private_keys(text, found, in_key)
+    # A single-quoted argument of a command can run over several lines.
+    quoted = _SingleQuoted(text) if mode.shell_text and "\n" in text else None
     start = 0
     size = len(text)
     while start <= size:
@@ -633,15 +635,16 @@ def _match(text: str, mode: _Mode, places: _Places, in_key: bool = False) -> _Fo
         if end < 0:
             end = size
         if end > start:
-            _match_line(text[start:end], start, mode, places, found)
+            _match_line(text[start:end], start, mode, places, found, quoted)
         start = end + 1
     return found
 
 
-def _match_line(line: str, base: int, mode: _Mode, places: _Places, found: _Found) -> None:
+def _match_line(line: str, base: int, mode: _Mode, places: _Places, found: _Found,
+                quoted: _SingleQuoted | None = None) -> None:
     local = _Found()
     urls = _match_urls(line, mode, local)
-    file_values = _match_named(line, mode, urls, local)
+    file_values = _match_named(line, mode, urls, local, base, quoted)
     _match_paths(line, mode, places, urls, file_values, local)
     for start, end in local.spans:
         found.mask(base + start, base + end)
@@ -856,10 +859,12 @@ class _Quotes:
     """Finds closing quotes in one line. Searches move forward through the line, and an
     answer is kept and reused, so all searches together read the line once."""
 
-    def __init__(self, line: str) -> None:
+    def __init__(self, line: str, base: int = 0, text: _SingleQuoted | None = None) -> None:
         self._line = line
         self._known: dict[str, tuple[int, int]] = {}  # quote -> (asked from, answer)
-        self._single: list[tuple[int, int]] | None = None  # single-quoted regions
+        self._single: _SingleQuoted | None = None  # by the line alone; built when asked
+        self._base = base  # where the line starts in the text
+        self._text = text  # by the whole text, when it has more than one line
 
     def closing(self, quote: str, start: int) -> int:
         """The first ``quote`` at or after ``start`` that no backslash escapes, or -1."""
@@ -879,35 +884,76 @@ class _Quotes:
         return at
 
     def single_quoted(self, position: int) -> bool:
-        """Whether bash reads ``position`` inside single quotes that close on this line,
-        where it expands nothing. The line is read once, as bash quotes: a backslash
-        outside quotes takes the next character, double quotes run to their unescaped
-        end and hold single quotes as text, and single quotes run to the next one. A
-        single quote that nothing closes (an apostrophe in a sentence) quotes nothing."""
+        """Whether bash reads ``position`` of the line inside single quotes, where it
+        expands nothing: by the quoting of the line alone, or by that of the whole text
+        (a quoted argument can run over several lines)."""
         if self._single is None:
-            line = self._line
-            size = len(line)
-            regions: list[tuple[int, int]] = []
+            self._single = _SingleQuoted(self._line)
+        if self._single.holds(position):
+            return True
+        return self._text is not None and self._text.holds(self._base + position)
+
+
+_WORD_BREAKS = frozenset(" \t\n;|&()<>")  # after one of these a `#` starts a comment
+
+
+class _SingleQuoted:
+    """The parts of a text that bash reads inside single quotes. The text is read once,
+    as bash quotes, without expansions: outside quotes a backslash takes the next
+    character and `#` at the start of a word starts a comment that runs to the end of
+    its line; single quotes run to the next one, and in `$'…'` to the next one that no
+    backslash escapes; double quotes run to their unescaped end and hold single quotes
+    as text, except inside a command substitution `$(…)`, which is read as outside
+    quotes up to its closing parenthesis. A quote that nothing closes (an apostrophe in
+    a sentence) quotes nothing. Backquotes and here-documents are not read."""
+
+    __slots__ = ("_regions",)
+
+    def __init__(self, text: str) -> None:
+        regions: list[tuple[int, int]] = []
+        if "'" in text:
+            size = len(text)
+            open_: list[str] = []  # the double quotes and parentheses that are open
             at = 0
+            word_start = True
             while at < size:
-                char = line[at]
+                char = text[at]
                 if char == "\\":
                     at += 2
-                elif char == '"':
-                    at += 1
-                    while at < size and line[at] != '"':
-                        at += 2 if line[at] == "\\" else 1
+                    word_start = False
+                elif open_ and open_[-1] == '"':
+                    if char == '"':
+                        open_.pop()
+                    elif char == "$" and text.startswith("(", at + 1):
+                        open_.append("(")
+                        at += 1
+                        word_start = True
                     at += 1
                 elif char == "'":
-                    close = line.find("'", at + 1)
+                    close = text.find("'", at + 1)
+                    if at > 0 and text[at - 1] == "$":
+                        while close >= 0 and _escaped(text, close):
+                            close = text.find("'", close + 1)
                     if close < 0:
                         break
                     regions.append((at, close))
                     at = close + 1
+                    word_start = False
+                elif char == "#" and word_start:
+                    at = text.find("\n", at)
+                    if at < 0:
+                        break
                 else:
+                    if char == '"' or char == "(":
+                        open_.append(char)
+                    elif char == ")" and open_:
+                        open_.pop()
+                    word_start = char in _WORD_BREAKS
                     at += 1
-            self._single = regions
-        regions = self._single
+        self._regions = regions
+
+    def holds(self, position: int) -> bool:
+        regions = self._regions
         low, high = 0, len(regions)
         while low < high:  # the last region that opens before ``position``
             middle = (low + high) // 2
@@ -916,6 +962,14 @@ class _Quotes:
             else:
                 high = middle
         return low > 0 and position < regions[low - 1][1]
+
+
+def _escaped(text: str, at: int) -> bool:
+    """Whether an odd number of backslashes stands before ``text[at]``."""
+    slashes = at
+    while slashes > 0 and text[slashes - 1] == "\\":
+        slashes -= 1
+    return (at - slashes) % 2 == 1
 
 
 def _help_row(line: str) -> tuple[int, int]:
@@ -955,16 +1009,17 @@ def _help_row(line: str) -> tuple[int, int]:
     return -1, -1
 
 
-def _match_named(line: str, mode: _Mode, urls: list[_Url],
-                 found: _Found) -> list[tuple[int, int]]:
+def _match_named(line: str, mode: _Mode, urls: list[_Url], found: _Found, base: int = 0,
+                 quoted: _SingleQuoted | None = None) -> list[tuple[int, int]]:
     """Mask the values of named credentials and of the four header names. Returns the
     values of ``--file`` and ``--…-file`` options, which the path matcher reads as file
-    operands."""
+    operands. ``base`` and ``quoted`` place the line in its text, for single quotes that
+    run over lines."""
     file_values: list[tuple[int, int]] = []
     file_word = [0, 0]  # where the last file option's value ends; options read inside it
     size = len(line)
     help_option, help_end = _help_row(line) if mode.help_rows else (-1, -1)
-    quotes = _Quotes(line)
+    quotes = _Quotes(line, base, quoted)
     url_index = 0
     at = 0
     while at < size:

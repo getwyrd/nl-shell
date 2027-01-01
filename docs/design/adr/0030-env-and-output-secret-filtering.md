@@ -95,7 +95,11 @@ contiguous span.
   a proposal's command, executed text), a value that is exactly one parameter
   expansion, `$NAME` or `${NAME}`, unquoted or inside double quotes, is not a payload:
   it is not masked, not seeded and not covered. Inside single quotes it is a literal
-  and stays a payload. In the same text a following token that starts with a
+  and stays a payload, wherever in the quoted text the name stands and also when the
+  quoted text runs over several lines. Which text is inside single quotes is read as
+  bash quotes it: a single quote inside double quotes is text, except inside a command
+  substitution `$(…)`; the text of a comment opens no quote; and a single quote that
+  nothing closes quotes nothing. Backquotes and here-documents are not read. In the same text a following token that starts with a
   redirection operator (`<` or `>`, also after a file-descriptor number, and `&>`) is
   never the payload of a long option, and an unquoted value ends at one. Neither rule
   applies to captured output or to any other text: in a JSON or YAML file a value such
@@ -235,9 +239,15 @@ potentially cut leading line through its first complete line boundary with `[RED
 (or mask the entire span if there is no such boundary). Track whether that boundary is
 inside a control sequence or an open private-key block so no partial command sequence
 or PEM body is exposed: when the first control of the retained span is a string
-terminator, the cut fell inside a control string, and the masked head runs to the first
-line boundary after that terminator; an `END … PRIVATE KEY` delimiter with no begin
-before it masks everything before it (rule 2). Scan the rest normally. Apply the per-output model token cap
+terminator (ST or BEL), the cut fell inside a control string, and the masked head runs
+to the first line boundary after that terminator; a control string that the head line
+opens belongs to the head through its terminator in the same way, and through the end
+of the span when nothing ends it; an `END … PRIVATE KEY` delimiter with no begin
+before it masks everything before it (rule 2), and a `BEGIN … PRIVATE KEY` delimiter in
+the head line with no end in that line masks what follows it, as if the whole block were
+in view. The head line is not shown, but it is read, as the terminal would show it: a
+credential payload that it names is a seed (rule 2, literal copies), so a copy of it in the rest of the
+capture is masked. Scan the rest normally. Apply the per-output model token cap
 after matching, clipping only between complete characters and preserving whole redaction
 markers. No separate unfiltered tail is available.
 

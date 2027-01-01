@@ -940,6 +940,30 @@ text = "why doesn't password=$INVENTED_VALUE work"
 kind = "command"
 expect = "clean"
 [[check.case]]
+# A single-quoted argument that runs over several lines.
+text = """curl -d '{\n  "password": "$inventedLiteral"\n}' https://example.invalid/"""
+kind = "command"
+expect = "covered"
+[[check.case]]
+# The apostrophe of a comment opens no quote for the lines after it.
+text = "echo hi # don't\ndocker run -e 'TOKEN=$INVENTED_VALUE' app"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "echo it's fine\nexport TOKEN=$INVENTED_VALUE"
+kind = "command"
+expect = "clean"
+[[check.case]]
+# Inside a command substitution single quotes count again, also within double quotes.
+text = """echo "$(tool --password='$inventedLiteral')\""""
+kind = "command"
+expect = "covered"
+[[check.case]]
+# In `$'…'` an escaped quote does not end the quoting.
+text = """tool --password=$'$invented\\'Literal'"""
+kind = "command"
+expect = "covered"
+[[check.case]]
 text = 'tool --token "$GH_TOKEN"'
 kind = "other"
 expect = "covered"
