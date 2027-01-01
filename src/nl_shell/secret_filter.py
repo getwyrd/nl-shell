@@ -1167,6 +1167,10 @@ def _header_payloads(normalized_name: str, value: str) -> list[str]:
 # that separates a path from what surrounds it (`file:line:`, `KEY=path`, lists).
 _PATH_BREAKS = frozenset(" \t\r\x0b\x0c\"'`()[]{}<>|&;,:=")
 _READERS = ("cat", "head", "tail", "less", "more")
+# Where an unquoted shell word ends, besides whitespace.
+_OPERAND_STOPS = frozenset("|;&)<>")
+# Inside double quotes a backslash escapes only these; before anything else it stays.
+_ESCAPED_IN_DOUBLE = ('"', "\\", "$", "`")
 _LOGIN_START = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
 
 
@@ -1265,22 +1269,100 @@ def _home_mask_length(word: str, resolved: str, places: _Places) -> int:
 def _match_reader_operands(line: str, mode: _Mode, places: _Places, found: _Found) -> None:
     """A bare file name is checked only as a clear file operand. One such position is a
     word after the command word ``cat``, ``head``, ``tail``, ``less`` or ``more`` that
-    does not start with `-`."""
+    does not start with `-`.
+
+    The line is read as whitespace-separated words. A word that holds a quote or a
+    backslash is also read as bash reads it, so that ``"private key.pem"`` is one operand
+    (``_match_quoted_operand``), and a `|`, `;`, `&` or `)` inside it does not end the
+    operands. The words inside such an operand are still checked one by one: quoting only
+    ever adds a match here."""
     reading = False
     search = 0
+    operand_end = 0  # the end of the last operand that was read with its quotes
+    quoted_end = 0  # up to here the words are inside an operand whose quotes are closed
     for word in line.split():
         start = line.find(word, search)
         search = start + len(word)
         if not reading:
             reading = word.rsplit("/", 1)[-1] in _READERS
             continue
-        if word[0] in "|;&)":
+        if word[0] in "|;&)" and start >= quoted_end:
             reading = False
             continue
+        if start >= operand_end and ('"' in word or "'" in word or "\\" in word):
+            operand_end, quoted_end = _match_quoted_operand(line, start, mode, places, found)
         kept = word.rstrip("|;&)")
         _match_bare_operand(line, start, start + len(kept), mode, places, found)
-        if len(kept) != len(word):
+        if len(kept) != len(word) and search > quoted_end:
             reading = False
+
+
+def _match_quoted_operand(line: str, start: int, mode: _Mode, places: _Places,
+                          found: _Found) -> tuple[int, int]:
+    """Check the shell word that starts at ``start`` as one file operand. The word is read
+    as bash reads it, without expansions: single quotes hold their text as it is, double
+    quotes hold it with `\\` before `"`, `\\`, `$` or a backtick removed, and outside
+    quotes a backslash keeps the next character, also a space. The word ends at unquoted
+    whitespace or at one of `|;&)<>`.
+
+    The ADR does not say what a quote that nothing closes on the line means. Here the
+    operand then runs through the text of the line, as an unclosed quoted value does, so
+    the match is the wider one. Nothing else changes for the rest of that line: the
+    caller checks each of its words on its own and ends the operands where it did before.
+
+    Returns where the next such word may start, and up to where the caller's words are
+    inside this one. One pass over the word; the next call starts at or after the first
+    position, so all calls for a line read it once."""
+    size = len(line)
+    while start < size and line[start] in "<>":
+        start += 1
+    parts: list[str] = []  # the word without its quotes and escapes
+    at = piece = start
+    closed = -1  # where the quote that opens the word closes
+    open_quote = -1  # the quote that nothing closes
+    while at < size:
+        char = line[at]
+        if char.isspace() or char in _OPERAND_STOPS:
+            break
+        if char == "\\":
+            parts.append(line[piece:at])
+            piece = at + 1  # the escaped character is kept
+            at = min(at + 2, size)
+        elif char in _QUOTES:
+            parts.append(line[piece:at])
+            opened = at
+            piece = at = at + 1
+            while at < size and line[at] != char:
+                if char == '"' and line[at] == "\\" \
+                        and line[at + 1:at + 2] in _ESCAPED_IN_DOUBLE:
+                    parts.append(line[piece:at])
+                    piece = at + 1
+                    at += 1
+                at += 1
+            if at >= size:
+                open_quote = opened
+                break
+            parts.append(line[piece:at])
+            if opened == start:
+                closed = at
+            at += 1
+            piece = at
+        else:
+            at += 1
+    end = at
+    if open_quote >= 0:
+        end = max(piece, len(line.rstrip()))
+    parts.append(line[piece:end])
+    if _is_sensitive_name("".join(parts), mode, places):
+        if open_quote == start:
+            found.mask(start + 1, end)
+        elif open_quote == end - 1:
+            found.mask(start, open_quote)  # the last word of a text quoted from earlier on
+        elif open_quote < 0 and closed == end - 1:
+            found.mask(start + 1, closed)  # the word is one quoted text: keep its quotes
+        else:
+            found.mask(start, end)
+    return (size, start) if open_quote >= 0 else (at, at)
 
 
 def _match_bare_operand(line: str, start: int, end: int, mode: _Mode, places: _Places,
@@ -1292,15 +1374,25 @@ def _match_bare_operand(line: str, start: int, end: int, mode: _Mode, places: _P
     if end - start >= 2 and line[start] in _QUOTES and line[end - 1] == line[start]:
         start += 1
         end -= 1
-    word = line[start:end]
-    if not word or word.startswith(("-", "~")) or "/" in word:
-        return  # options are no operands; written paths are matched where they stand
-    if mode.stand_in and mode.stand_in in word:
-        return
-    parts = _segments(places.cwd + "/" + word)
-    if any(_under(_join(parts), prefix) for prefix in places.prefixes) \
-            or any(_glob(pattern, word) for pattern in places.names):
+    if _is_sensitive_name(line[start:end], mode, places):
+        # The first or last word of a quoted operand: the quote itself stays.
+        if line[start] in _QUOTES:
+            start += 1
+        if end > start and line[end - 1] in _QUOTES:
+            end -= 1
         found.mask(start, end)
+
+
+def _is_sensitive_name(word: str, mode: _Mode, places: _Places) -> bool:
+    """``word``, a file operand without its quotes, matches a sensitive name, or is a
+    file in the cwd under a sensitive prefix."""
+    if not word or word.startswith(("-", "~")) or "/" in word:
+        return False  # options are no operands; written paths are matched where they stand
+    if mode.stand_in and mode.stand_in in word:
+        return False
+    parts = _segments(places.cwd + "/" + word)
+    return (any(_under(_join(parts), prefix) for prefix in places.prefixes)
+            or any(_glob(pattern, word) for pattern in places.names))
 
 
 def _segments(path: str) -> list[str]:

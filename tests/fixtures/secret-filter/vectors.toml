@@ -463,6 +463,34 @@ spans = ["+ cat id_ed25519\n+ grep id_ed25519 notes.txt\n+ tail -n 3 credentials
 expect = ["+ cat [REDACTED]\n+ grep id_ed25519 notes.txt\n+ tail -n 3 [REDACTED] | wc -l\n+ cat notes.txt\n+ less \"[REDACTED]\"\n+ [REDACTED]\n"]
 
 [[scrub]]
+id = "reader-operand-quoted"
+[[scrub.case]]
+# A quoted operand is one word, with its spaces; the quotes stay.
+spans = ["+ cat \"credentials production.json\"\n+ cat \"private key.pem\"\n+ tail -n 3 'private key.pem' | wc -l\n+ less \"private key.pem\"; ls\n"]
+expect = ["+ cat \"[REDACTED]\"\n+ cat \"[REDACTED]\"\n+ tail -n 3 '[REDACTED]' | wc -l\n+ less \"[REDACTED]\"; ls\n"]
+[[scrub.case]]
+# So is one with a backslash before the space, or with a quoted part only.
+spans = ['+ cat credentials\ production.json', '+ cat private\ key.pem notes.txt', '+ cat "private key".pem', '+ cat id_"rsa" <"private key.pem"']
+expect = ["+ cat [REDACTED]", "+ cat [REDACTED] notes.txt", "+ cat [REDACTED]", '+ cat [REDACTED] <"[REDACTED]"']
+[[scrub.case]]
+# A `;`, `&`, `|` or `)` inside a quoted or escaped operand does not end the operands.
+spans = ['+ cat "cert (copy) 2.pem" "key (copy).pem"', '+ cat "notes; old" id_rsa', '+ cat R\&D id_rsa']
+expect = ['+ cat "[REDACTED]" "[REDACTED]"', '+ cat "notes; old" [REDACTED]', '+ cat R\&D [REDACTED]']
+[[scrub.case]]
+# A quote that nothing closes runs through the text of the line.
+spans = ['+ cat "credentials production.json', "+ cat 'private key.pem  ", '+ cat "release notes id_rsa']
+expect = ['+ cat "[REDACTED]', "+ cat '[REDACTED]  ", '+ cat "release notes [REDACTED]']
+[[scrub.case]]
+# The words inside a quoted text are still checked one by one, and its quotes stay.
+spans = ['+ cat "my id_rsa notes.txt"', '+ cat "server.pem backup copy"', '+ cat "my id_rsa"', '+ sh -c "sudo cat key.pem"']
+expect = ['+ cat "my [REDACTED] notes.txt"', '+ cat "[REDACTED] backup copy"', '+ cat "my [REDACTED]"', '+ sh -c "sudo cat [REDACTED]"']
+[[scrub.case]]
+# No file operand: prose after another command, other file names, a search pattern,
+# and a quoted word that starts with `-`.
+spans = ["echo \"the credentials production.json file is gone\"\n+ cat \"release notes.txt\" 'my file.txt' notes\\ file.txt\n+ grep \"private key.pem\" notes.txt\n+ cat \"-n private key.pem\"\n"]
+expect = ["echo \"the credentials production.json file is gone\"\n+ cat \"release notes.txt\" 'my file.txt' notes\\ file.txt\n+ grep \"private key.pem\" notes.txt\n+ cat \"-n private key.pem\"\n"]
+
+[[scrub]]
 id = "pem-end-only"
 [[scrub.case]]
 # An end delimiter with no begin: the text starts inside a key block.
@@ -581,6 +609,16 @@ repeat = [{ unit = "'a=\"b=", bytes = 262144 }]
 within_seconds = 10
 [[scrub.case]]
 repeat = [{ unit = "<<END-KEY>>", bytes = 262144 }]
+within_seconds = 10
+[[scrub.case]]
+# Quoted reader operands: pairs of quotes, one quote that nothing closes, and escapes.
+repeat = [{ prefix = "cat ", unit = '"a ', bytes = 262144 }]
+within_seconds = 10
+[[scrub.case]]
+repeat = [{ prefix = "cat '", unit = ".p ", bytes = 262144 }]
+within_seconds = 10
+[[scrub.case]]
+repeat = [{ prefix = "cat ", unit = '\ "\" ', bytes = 262144 }]
 within_seconds = 10
 [[scrub.case]]
 # One long payload, then a span that is nearly a copy of it at every position.
@@ -985,6 +1023,47 @@ expect = "clean"
 text = "sqlite3 sqlite:////etc/shadow"
 kind = "command"
 expect = "covered"
+
+[[check]]
+id = "file-operand-quoted"
+[[check.case]]
+text = 'cat "credentials production.json"'
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = 'cat "private key.pem"'
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "tail -n 3 'private key.pem' | wc -l"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = 'cat credentials\ production.json'
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = 'cat "private key".pem'
+kind = "command"
+expect = "covered"
+[[check.case]]
+# A quote that nothing closes runs through the end of the line.
+text = 'cat "credentials production.json'
+kind = "command"
+expect = "covered"
+[[check.case]]
+# Prose that names a file after another command is no file operand.
+text = 'echo "the credentials production.json file is gone"'
+kind = "derived"
+expect = "clean"
+[[check.case]]
+text = 'echo "the credentials production.json file is gone"'
+kind = "command"
+expect = "clean"
+[[check.case]]
+text = "cat \"release notes.txt\" 'my file.txt' notes\\ file.txt"
+kind = "command"
+expect = "clean"
 
 [[check]]
 id = "private-key"

@@ -41,9 +41,9 @@ FURTHER_SCRUB = frozenset({
     "header-forms", "header-scheme-blank", "header-near-miss", "name-near-miss",
     "name-components", "option-near-miss", "help-row-near-miss", "value-forms",
     "reference-in-output", "marker-in-capture", "url-near-miss", "home-forms", "home-near-miss",
-    "home-near-miss-at-home", "sensitive-near-miss", "reader-operand", "pem-end-only",
-    "pem-near-miss", "control-forms", "control-failure-more", "utf8-tail",
-    "truncated-forms", "bound-more",
+    "home-near-miss-at-home", "sensitive-near-miss", "reader-operand",
+    "reader-operand-quoted", "pem-end-only", "pem-near-miss", "control-forms",
+    "control-failure-more", "utf8-tail", "truncated-forms", "bound-more",
 })
 REQUIRED_CHECK = frozenset({
     "typed-export", "executed-option", "plain", "cwd", "numeric", "stdin-and-file",
@@ -53,7 +53,8 @@ REQUIRED_CHECK = frozenset({
 })
 FURTHER_CHECK = frozenset({
     "header-scheme-blank", "reference-near-miss", "redirection-forms",
-    "derived-marker-forms", "help-row-kinds", "path-kinds", "private-key", "control-views",
+    "derived-marker-forms", "help-row-kinds", "path-kinds", "file-operand-quoted",
+    "private-key", "control-views",
 })
 
 VECTOR_KEYS = frozenset({"id", "env", "cwd", "truncated", "case"})
