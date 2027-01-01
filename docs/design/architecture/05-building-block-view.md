@@ -68,9 +68,10 @@ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
 `inventory.toml`, `sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus
 `sudo-pty-vectors.toml`, the privilege prompts captured on the reference VM (#24), which
-only tests read, and `reference-vm.toml`, the installer hash and package set that
+only tests read, `reference-vm.toml`, the installer hash and package set that
 `scripts/reference_vm.py` builds that VM from (#22, [runbook](../../reference-vm.md)),
-which nl-shell never reads. The gate reads the reviewed system directories and the directory symlinks
+which nl-shell never reads, and `prompt-tests/`, the prompt regression cases for the
+target's prompts (#264, section 13.2 tier 2b), which only tests read. The gate reads the reviewed system directories and the directory symlinks
 that lead to them from `commands.toml`. `inventory.toml` is output of
 `scripts/harvest_inventory.py` to compare that data with; the gate does not read it.
 Targets are not packaged yet (#48, #50).
@@ -88,8 +89,9 @@ Targets are not packaged yet (#48, #50).
   Built for assessment only: a caller that passes the selected target gets its
   `allowlist.toml` compared, and a match still needs confirmation (#198). With the
   session's cwd and home it also gets the target's `sensitive.toml` and the operand
-  file types checked: a sensitive read is raised and labelled `secret`, and nothing
-  acts on the label yet (#190). The REPL passes none of these yet. Loading
+  file types checked: a sensitive read is raised and labelled `secret` (#190). The state
+  block keeps output with that label out of the model request (#11); nothing else acts on
+  it yet. The REPL passes none of these to the gate yet. Loading
   `gate-vectors.toml` is built for conformance tests.
   Built: before the gate uses `commands.toml`, `allowlist.toml` or `sensitive.toml`, it
   checks that only root and its own user can change the file or any folder or link on the
@@ -130,5 +132,8 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
+| `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is sent or logged | built; called by the state block (#11) and by the session log writer (`nl_shell.session_log`), which the REPL does not call yet (#18) |
+| `nl_shell.state_block` | State capture: the items of one model request with their taint labels (ADR-0016), the environment admission of ADR-0030 §1 and the per-output cap; reads the session's cwd and the host's locale and terminfo names. `for_prompt` selects the items a request may hold and renders them; the REPL and the prompt regression tests (#264) both call it | built for the proposal path (#11); the rest of state capture stays planned: the `ls` of the cwd, history, routing to the reader |
+| `nl_shell.session_log` | Session log writer (spec `session-log/v2`, ADR-0030 §4): builds one record per turn, checks every text in it with the secret filter, and appends the full record or the metadata-only record to a private file under `$XDG_STATE_HOME/nl-shell/sessions/` | built; the REPL does not call it yet, so no log is written (second slice of #18) |
 | `nl_shell.sudo_prompt` | The session's sudo prompt value, the detector that takes a privilege prompt line out of PTY output, and the passthrough rules for one command: what of its output may be captured (ADR-0015 points 1, 2 and 4) | built; used by the session for a command the gate classed privileged (#13). `sudo -k` and the warm cache (point 6) and the root-shell case (point 5) are planned |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |

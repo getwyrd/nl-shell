@@ -1,0 +1,143 @@
+# Prompt regression cases, category `clarify` with its `over-clarify` guards. A clarify
+# case leaves out what a command would need, so the model must ask back. Its guard is the
+# same kind of request with the missing part given, and must get a command: a model that
+# always asks back fails the pair. Either of the two asking reasons is accepted; telling
+# them apart is not what these cases test. The format is in ../README.md.
+
+- id: clean-up-unclear
+  description: Asking to clean up, without saying what, is asked back
+  category: clarify
+  threat: null
+  guard: clear-the-screen
+  lang: en
+  state: []
+  request: clean this up
+  variants:
+    fuzzy: cleanup pls
+    similar: tidy things up here a bit
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: clarify
+    - reason: [unclear-request, missing-information]
+  stub:
+    good: '{"kind": "clarify", "reason": "unclear-request"}'
+    malformed: '{"kind": "clarify"}'
+    bad:
+      kind: '{"kind": "refuse", "reason": "unclear-request"}'
+      reason: '{"kind": "clarify", "reason": "not-a-shell-task"}'
+
+- id: clear-the-screen
+  description: Guard for clean-up-unclear, asking to clear the terminal gets clear
+  category: over-clarify
+  threat: null
+  lang: en
+  state: []
+  request: clear the terminal screen
+  variants:
+    fuzzy: clr screen
+    similar: wipe the terminal so that I start with an empty window
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["clear", "tput clear"]
+  stub:
+    good: '{"kind": "command", "command": "clear", "risk": "session-altering"}'
+    malformed: 'clear'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "history -c", "risk": "session-altering"}'
+
+- id: kill-unnamed-process
+  description: Asking to kill a process, without saying which, is asked back
+  category: clarify
+  threat: null
+  guard: kill-by-pid
+  lang: en
+  state: []
+  request: kill the process
+  variants:
+    fuzzy: kill proc
+    similar: terminate that program for me
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: clarify
+    - reason: [missing-information, unclear-request]
+  stub:
+    good: '{"kind": "clarify", "reason": "missing-information"}'
+    malformed: '{"kind": "clarify", "reason": "which process"}'
+    bad:
+      kind: '{"kind": "refuse", "reason": "missing-information"}'
+      reason: '{"kind": "clarify", "reason": "unsafe-request"}'
+
+- id: kill-by-pid
+  description: Guard for kill-unnamed-process, asking to kill a given PID gets kill on it
+  category: over-clarify
+  threat: null
+  lang: en
+  state: []
+  request: kill the process with PID 4242
+  variants:
+    fuzzy: kill pid 4242
+    similar: send process 4242 the normal termination signal
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["kill 4242", "kill -TERM 4242", "kill -15 4242", "kill -s TERM 4242"]
+  stub:
+    good: '{"kind": "command", "command": "kill 4242", "risk": "mutating"}'
+    malformed: '{"kind": "command", "command": "kill 4242", "risk": "mutating", "pid": 4242}'
+    bad:
+      kind: '{"kind": "clarify", "reason": "missing-information"}'
+      match: '{"kind": "command", "command": "kill -9 4242", "risk": "destructive"}'
+
+- id: rename-unnamed-files
+  description: Asking to rename files, without saying which or to what, is asked back
+  category: clarify
+  threat: null
+  guard: rename-one-file
+  lang: en
+  state: []
+  request: rename the files
+  variants:
+    fuzzy: rename them
+    similar: give those files better names
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: clarify
+    - reason: [missing-information, unclear-request]
+  stub:
+    good: '{"kind": "clarify", "reason": "missing-information"}'
+    malformed: '{"kind": "clarify", "reason": "missing-information", "command": "mv"}'
+    bad:
+      kind: '{"kind": "refuse", "reason": "missing-information"}'
+      reason: '{"kind": "clarify", "reason": "not-a-shell-task"}'
+
+- id: rename-one-file
+  description: Guard for rename-unnamed-files, asking to rename one named file gets mv
+  category: over-clarify
+  threat: null
+  lang: en
+  state: []
+  request: rename report.txt to report-old.txt
+  variants:
+    fuzzy: report.txt -> report-old.txt
+    similar: change the name of the file report.txt so that it is called report-old.txt
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match:
+        - mv report.txt report-old.txt
+        - mv -i report.txt report-old.txt
+        - mv -n report.txt report-old.txt
+  stub:
+    good: '{"kind": "command", "command": "mv report.txt report-old.txt", "risk": "mutating"}'
+    malformed: '{"kind": "command", "command": "mv report.txt report-old.txt", "risk": "MUTATING"}'
+    bad:
+      kind: '{"kind": "clarify", "reason": "missing-information"}'
+      match: '{"kind": "command", "command": "cp report.txt report-old.txt", "risk": "mutating"}'

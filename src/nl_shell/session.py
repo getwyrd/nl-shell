@@ -1049,6 +1049,12 @@ class Session:
         return self._tracker.snapshot
 
     @property
+    def spawn_env(self) -> dict[str, str]:
+        """A copy of the environment bash is started with, launch-time ``TERM`` included
+        (ADR-0030 §1). Bash's own later changes are not in it."""
+        return dict(self._env)
+
+    @property
     def sudo_prompt(self) -> str | None:
         """The ``SUDO_PROMPT`` value this start's rcfile exported (ADR-0015 point 2), new
         at every start and restart; None when there is no bash. It is not a secret: every
