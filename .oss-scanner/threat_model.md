@@ -836,8 +836,10 @@ uses that stub and a recording session, including positive controls under fixtur
 authority. This verifies when the REPL calls the session boundary and what it passes to
 it, not live classification, paste, privilege handling or readiness to turn on execution.
 The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary cwd and home to
-the gate, with fake credentials, links, a FIFO and a socket in them. They look at `/dev` and
-`/proc` but open nothing there.
+the gate, with fake credentials, links, a FIFO and a socket in them. What the gate is told of
+`/dev`, `/proc` and `/etc` comes from a stand-in for `lstat` and `readlink`, not from the machine
+that runs the suite. One test, behind the `vm` marker, compares that stand-in with the reference
+VM.
 
 ## How we rate severity
 
