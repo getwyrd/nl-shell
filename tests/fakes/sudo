@@ -11,7 +11,7 @@ Run it through `tests/fake_sudo.py`, which starts it with the interpreter that r
 and puts it on PATH. Its environment:
 
     SUDO_PROMPT                         as for sudo-rs: the value is written in the wrapper
-    NL_SHELL_FAKE_SUDO_PASSWORD_SHA256  SHA-256 (hex) of the password it accepts
+    NL_SHELL_FAKE_SUDO_PASSWORD_KEY     SALT:KEY in hex, the scrypt key of the password it accepts
     NL_SHELL_FAKE_SUDO_WARM=1           act as with a warm credential cache: ask nothing
 
 What was not recorded is not imitated: a wrong password, an option, a missing terminal or
@@ -37,6 +37,9 @@ CAPTURE_PASSWORD_LENGTH = 11
 
 # This fake must not become a way to reach the real programs.
 PRIVILEGE_PROGRAMS = frozenset({"sudo", "su", "pkexec", "doas"})
+
+# The same parameters as in tests/fake_sudo.py.
+SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 
 USAGE_ERROR = 2
 REFUSED = 1
@@ -158,9 +161,13 @@ def main(argv: list[str]) -> None:
         stop(f"will not run {argv[0]}")
 
     if os.environ.get("NL_SHELL_FAKE_SUDO_WARM") != "1":
-        expected = os.environ.get("NL_SHELL_FAKE_SUDO_PASSWORD_SHA256", "")
-        if len(expected) != 64:
-            stop("NL_SHELL_FAKE_SUDO_PASSWORD_SHA256 is not set (see tests/fake_sudo.py)")
+        try:
+            salt, expected = (bytes.fromhex(part) for part in
+                              os.environ.get("NL_SHELL_FAKE_SUDO_PASSWORD_KEY", "").split(":"))
+        except ValueError:
+            stop("NL_SHELL_FAKE_SUDO_PASSWORD_KEY is not set (see tests/fake_sudo.py)")
+        if not salt or len(expected) != SCRYPT["dklen"]:
+            stop("NL_SHELL_FAKE_SUDO_PASSWORD_KEY is not set (see tests/fake_sudo.py)")
         value = os.environb.get(b"SUDO_PROMPT")
         if value == b"":
             stop("an empty SUDO_PROMPT was not recorded")
@@ -172,7 +179,7 @@ def main(argv: list[str]) -> None:
             typed = ask(pieces, pieces.prompt(value))
         except KeyboardInterrupt:
             stop("interrupted; the command was not run", 128 + signal.SIGINT)
-        if not hmac.compare_digest(hashlib.sha256(typed).hexdigest(), expected):
+        if not hmac.compare_digest(hashlib.scrypt(typed, salt=salt, **SCRYPT), expected):
             stop("wrong password; the command was not run")
 
     try:
