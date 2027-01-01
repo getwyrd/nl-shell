@@ -84,8 +84,11 @@ Targets are not packaged yet (#48, #50).
   `sensitive.toml` and, with authority, `allowlist.toml`. On a mismatched named target,
   every command must need confirmation. These integrations are not built.
   Built for assessment only: a caller that passes the selected target gets its
-  `allowlist.toml` compared, and a match still needs confirmation (#198). The REPL
-  does not pass it yet. Loading `gate-vectors.toml` is built for conformance tests.
+  `allowlist.toml` compared, and a match still needs confirmation (#198). With the
+  session's cwd and home it also gets the target's `sensitive.toml` and the operand
+  file types checked: a sensitive read is raised and labelled `secret`, and nothing
+  acts on the label yet (#190). The REPL passes none of these yet. Loading
+  `gate-vectors.toml` is built for conformance tests.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
 - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;

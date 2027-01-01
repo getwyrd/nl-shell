@@ -29,6 +29,8 @@ SHIPPED = targets.load(ID)
 
 NA = "not allowlisted"
 LIVE = "live-session resolution not implemented"
+# Without the caller's cwd and home no match can be cleared (#190).
+CONTEXT = "file assessment context unavailable"
 TERMINAL = "reads the terminal"
 STDIN_OPERAND = "explicit stdin operand at the terminal: "
 UNPROVEN = "stdin is not proven to be other than the terminal"
@@ -119,7 +121,7 @@ def test_a_full_match_is_a_candidate(command):
 
 @pytest.mark.parametrize("command", ["ls -la", "cat f", "ls | cat", "cat <<<x"])
 def test_a_candidate_still_needs_confirmation(command):
-    assert assess(command) == gate.Result("mutating", (LIVE,), False)
+    assert assess(command) == gate.Result("mutating", (LIVE, CONTEXT), False)
 
 
 @pytest.mark.parametrize(
@@ -633,7 +635,11 @@ def test_only_the_allowlist_of_the_selected_target_is_read(tmp_path, contents):
 
     with mock.patch.object(Path, "open", spy):
         assert_candidate("ls -la", target)
-    assert [p for p in opened if p.is_relative_to(tmp_path)] == [target.folder / "allowlist.toml"]
+    # The sensitive locations are the other file of the target that the gate reads (#190).
+    assert [p for p in opened if p.is_relative_to(tmp_path)] == [
+        target.folder / "allowlist.toml",
+        target.folder / "sensitive.toml",
+    ]
 
 
 def test_another_target_than_the_one_named_allows_nothing(tmp_path):
