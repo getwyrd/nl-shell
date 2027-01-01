@@ -330,8 +330,10 @@ Trusted:
   after `cat .ssh/config; cd /tmp` the relative path is still resolved below the home
   directory. Not covered: a directory the command only passed through, as in
   `cd ~; cat .ssh/config; cd /tmp` typed in `/tmp`; the text of such a command, and a
-  relative path its output prints, can reach the model. A filter failure, a missing home
-  or cwd, or an unusable `sensitive.toml` means
+  relative path its output prints, can reach the model. The gate does not follow a move
+  either (spec `policy-gate/v1` §8): it gives this command no `secret` output label, so
+  what the file holds is scrubbed like ordinary output and is not withheld. A filter
+  failure, a missing home or cwd, or an unusable `sensitive.toml` means
   that no text passes: there is no unfiltered fallback. Masking does not change a label:
   output stays untrusted. Each item is one JSON object with its label, and JSON escaping
   keeps its text inside its string, so a directory name or an output line cannot pass for
