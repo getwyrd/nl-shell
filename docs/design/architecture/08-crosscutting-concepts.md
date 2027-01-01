@@ -107,6 +107,14 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+The snapshot reports the shell state that read-only judgement depends on and an earlier line can
+change (spec `pty-protocol/v1` §3): the shell options, the three variables that must be unset
+(`BASH_COMPAT`, `EXECIGNORE`, `auto_resume`), whether the exported environment and bash's
+executable mappings (a loaded builtin) still equal the ones at the first prompt, and bash's working
+directory, read from outside. The prompt hook also empties bash's table of remembered command
+paths before every line. The session only reports these values; the gate does not read them yet
+(#192).
+
 Some programs open a shell when they get no command of their own, such as `unshare`, `chroot /mnt` or
 `script`, and `at` queues text for one. The gate treats what they read from stdin as code:
 `echo ls | unshare` is destructive. It also reads the text of a here-string or here-document, so
@@ -189,10 +197,31 @@ what the prompt hook and the prompt print is left out; pty-protocol v1 §6.2 has
 their limits. The filter and the capture both assume that the real terminal decodes UTF-8: a
 lone byte `0x9b` is text to it, not a control (same section).
 
-**Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
+**Sudo passthrough** (ADR-0015) additionally keeps the prompt line out of the capture. It
 starts only when the gate classed the running command privileged *and* the session's own
 `SUDO_PROMPT` (random per session) or a PAM prompt for `su`/`pkexec` appears. It ends at
 the command's done record on the control channel, never on printed text.
+
+The session does this for one command at a time (pty-protocol v1 §6.1). Its rcfile exports
+the `SUDO_PROMPT` value, a new one at every start. The caller hands `Session.run` the
+gate's own result for exactly the command text; only a `privileged`, not rejected result
+lets a prompt in the output start passthrough, and an approval for other text or a
+rejected one refuses the command. The model's risk label, printed text and
+`failure_classes.is_privileged` give no such authority. The prompt line reaches the real
+terminal but not the captured output: the prompt, the feedback asterisks and the
+sequences that erase them, up to the line end. After the first sudo prompt of a command,
+capture goes on with the next line if the keys forwarded meanwhile were one entered line,
+typed while the PTY had echo off. After anything else it stays stopped until the done
+record: a second prompt, a PAM prompt, a key before the prompt or after Enter, a prompt
+left with Ctrl-C. `CommandResult.passthrough` tells the caller that a prompt was
+recognised, and nothing about it.
+
+Not built yet: the shipped CLI has no execution authority, so no command reaches this path
+outside the tests (#266); the tests use a fake sudo that writes the recorded sudo-rs bytes,
+and the test against real sudo-rs is #75; `sudo -k` after a privileged command and the
+warm-cache warning (ADR-0015 point 6, under #266); full passthrough for a typed root shell
+(point 5); the session log that records `passthrough: true` (#18). Which commands ask with
+the PAM prompt is for the caller to say; no caller does yet.
 
 ## 8.5 The quarantined reader (dual-LLM pattern)
 

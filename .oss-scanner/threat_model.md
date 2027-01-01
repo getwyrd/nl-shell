@@ -31,7 +31,8 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
 - **PTY session**: one persistent bash. Completion, exit codes and session snapshots arrive
   on a separate control channel (fd 3) that printed text can't reach; commands are sent
   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
-  while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
+  while a command runs. Sudo passthrough additionally keeps the password prompt line out
+  of the captured output (ADR-0015, spec `pty-protocol/v1` §6.1).
   At the first start and at every restart, nl-shell checks before it starts bash that the
   kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
   typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
@@ -39,6 +40,22 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
   Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
   builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
   arrives, starting fails with an error and there is no session.
+  The snapshot also shows the shell state the gate's read-only judgement depends on (spec
+  `pty-protocol/v1` §3): the shell options (`set -o` and `shopt`), whether `BASH_COMPAT`,
+  `EXECIGNORE` and `auto_resume` are unset, and whether the exported environment (variables
+  and functions, `PWD` and `OLDPWD` aside) equals the one at the first prompt; this
+  start's `SUDO_PROMPT` value is replaced by a fixed text in that field before nl-shell
+  keeps it, so no snapshot holds the value. Two values are
+  read from outside bash (`/proc/<pid>`), so nothing the shell prints can forge them: bash's
+  executable mappings, compared with the first prompt's (a builtin loaded with `enable -f`
+  shows there), and its working directory. A value that cannot be proven (a field over its
+  128 KiB bound, text in another form, a removed directory) is reported as unknown, never as
+  unchanged. The prompt hook empties bash's table of remembered command paths as its last
+  step, so `hash -p <file> ls` does not outlast the line that ran it. The session only
+  reports all this; the gate does not read it yet (#192). The environment field holds the
+  value of every exported variable, credentials included. It stays in the nl-shell
+  process, which already holds the environment it started bash with: nothing sends it to
+  a model, prints it or logs it, and it is left out of the snapshot's printed form.
 - **Quarantined reader**: a separate request to the same model server that reads raw
   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
   `reader-schema/v1`). The command model never sees the raw text it read. Built in
@@ -160,6 +177,29 @@ Trusted:
   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
   `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
+  What holds in the session today (#13, spec `pty-protocol/v1` §6.1): the rcfile exports
+  a new random `SUDO_PROMPT` value at every start. A prompt in a command's output starts
+  passthrough only if the caller handed `Session.run` the gate's own result for exactly
+  that command text and the result is `privileged` and not rejected; an approval for
+  other text, a rejected one, or an object that is not a gate result refuses the command.
+  The model's risk label, printed text and `failure_classes.is_privileged` give no such
+  authority. The prompt line (prompt, feedback asterisks, erase sequences, up to the line
+  end) is shown on the terminal and is not in `CommandResult.output`, so it cannot reach
+  the state block, `:context` or a model request through the result. Capture goes on
+  after the first sudo prompt of a command only if one entered line was typed at it while
+  the PTY had echo off; a second prompt, a PAM prompt, a key typed before the prompt or
+  after Enter, and a prompt left with Ctrl-C keep capture stopped until the done record.
+  A prompt that is not recognised (another locale, a `SUDO_PROMPT` that `~/.bashrc` made
+  read-only) leaves the rule for every command in force: capture stops at the first
+  forwarded key.
+  What does not hold yet: the shipped CLI has no execution authority, so only tests reach
+  this path (#266). It is tested against a fake sudo that writes the recorded sudo-rs
+  bytes, not against real sudo-rs (#75). The session log and the history writer do not
+  exist yet (#18); the session tells its caller that passthrough happened
+  (`CommandResult.passthrough`) so that they can stay silent. Which commands ask with
+  PAM's `Password: ` (`su`, `pkexec`) is for the caller to say, and no caller says it
+  yet. The session does not run `sudo -k` itself (ADR-0015 point 6, under #266; see the
+  next entry).
 - **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
   after every privileged command unless the user sets `sudo.keep_credentials`; while the
   cache is warm, every mutating, session-altering or destructive confirm says the command
@@ -682,20 +722,34 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   the routes around it that are known and not closed:
   - **Loadable builtins and shadowing functions.** A builtin loaded with `enable -f` and
     a function named `builtin`, `command`, `local` or `return` are left to the gate: such
-    commands are class `session-altering` (ADR-0013 §2; ADR-0024).
-  - **Session state the snapshot does not show.** The gate's facts about a line hold for
-    a new shell (bashwalker's precondition, ADR-0029). Spec `policy-gate/v1` §7.8 lists
-    every item of that precondition and what covers it in the session (ADR-0031). The v1
-    snapshot does not cover 17 of the 60 rows: the bash release, the options `keyword`,
+    commands are class `session-altering` (ADR-0013 §2; ADR-0024). A loaded builtin now
+    shows in the snapshot, as a difference in bash's executable mappings read from
+    outside, until it is deleted again: after `enable -f f.so echo; enable -d echo` the
+    mappings equal the start's, yet bash has no builtin `echo` and runs the one on
+    `PATH`. A function named `builtin` still stops every hook step, so also the new
+    fields and the emptying of the hash table.
+  - **The shell-state fields are as exposed as the other records.** `O` and `N` are
+    written by the hooks, so a fake fd-3 record (#135) or a function named `builtin` can
+    forge them like `F` and `L`; the mappings and the working directory are read from
+    outside and are not. bash itself can load a library later (a name lookup such as
+    `echo ~nosuchuser` loads glibc's NSS modules), after which the mappings read as
+    changed for the rest of the session: a false alarm, not a miss.
+  - **Session state the gate does not check yet.** The gate's facts about a line hold for a
+    new shell (bashwalker's precondition, ADR-0029). Spec `policy-gate/v1` §7.8 lists every
+    item of that precondition and what covers it in the session (ADR-0031). For 17 of the 60
+    rows the gate has no check: the bash release, the options `keyword`,
     `interactive_comments` and `posix`, the compatibility level, the command hash table,
-    `EXECIGNORE`, `auto_resume`, a builtin loaded with `enable -f`, the exported
-    environment outside `V` (`LD_AUDIT`), the working directory, and the translation of
-    `$"…"`. After a confirmed line changed one of these, a later line can do something
-    other than what the gate reads: after `hash -p /tmp/x ls`, the line `ls` runs
-    `/tmp/x` and no field differs. Each such row makes a line at least `mutating`, reason
-    "session state not proven", so the live-session step (#192) MUST NOT return
-    `read-only` until the rows are covered. The gap is latent today: that step raises
-    every line (`gate/live.py`).
+    `EXECIGNORE`, `auto_resume`, a builtin loaded with `enable -f`, the exported environment
+    outside `V` (`LD_AUDIT`), the working directory, and the translation of `$"…"`. Since
+    #366 the session reports all of these but the last (spec `pty-protocol/v1` §3: the
+    fields `O` and `N`, bash's mappings and working directory read from outside, and a hash
+    table emptied at every prompt), but nothing reads what it reports until the live-session
+    step (#192). Until then a later line can do something other than what the gate reads
+    after a confirmed line changed one of them: after `set -k`, the word `PATH=/tmp/x`
+    behind a command is that command's environment and not an argument, and the session
+    stays healthy. Each such row makes a line at least `mutating`, reason "session state not
+    proven", so the live-session step (#192) MUST NOT return `read-only` until the rows are
+    covered. The gap is latent today: that step raises every line (`gate/live.py`).
   - **`~/.bashrc` or `~/.inputrc` edited by a command** takes effect at the next session
     restart, which takes a new baseline from it (#134).
   - **`ptrace_scope = 0`** lets any process of the user attach to bash and change it
@@ -708,9 +762,13 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - **Fake fd-3 records.** A command (or a process it starts) can write records to fd 3
     itself (#135).
   - **A background job changing the terminal settings** between the last pre-paste
-    reading and the write of the paste is not seen (#147).
+    reading and the write of the paste is not seen (#147). The job has to be left behind
+    by a command the user confirmed and ignore SIGTTOU. The paste can then be cut or
+    changed, so "exactly the confirmed bytes, or nothing" does not hold against such a
+    job. Accepted, see below.
   - **A process in another session reading the PTY** (started with `setsid`, with the
-    slave open) can take paste bytes (#148).
+    slave open) can take paste bytes (#148). It has to be started by a command the user
+    confirmed. Bash then runs a confirmed command with bytes missing. Accepted, see below.
   - **The shell's own value of a terminal field readline sets itself while it reads a
     line** (R: ISIG, ICANON, ECHO, FLUSHO, ICRNL, INLCR, ISTRIP, INPCK, VMIN, VTIME,
     VLNEXT, VDISCARD) can be changed by a confirmed command, a trap, or a background job
@@ -718,7 +776,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     the commands after it run with the change and the session does not degrade. In
     particular with ISIG off, `Session.interrupt()` (writes `\x03`) no longer interrupts a
     command, so a `run()` without a timeout can hang on a runaway command while the
-    session stays healthy (#149).
+    session stays healthy (#149). Accepted, see below.
   - **A trap or `bind -x` binding set by `~/.bashrc`** is in the baseline, yet it can call
     a function a confirmed command redefines, and run after the snapshot (#150).
   - **Typed-ahead input can reach the next command in a narrow race** (#102). Keys typed
@@ -759,7 +817,10 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     gets is dropped, and that can be the command's own last error output.
   - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
     `CommandResult.output` stops there with `output_truncated` false, so the result and the
-    state block can lack output the user saw.
+    state block can lack output the user saw. A sudo prompt that comes after such a marker
+    is not looked for, so `CommandResult.passthrough` stays false for it (#13). Nothing
+    typed at it is captured, since the capture has ended; a later session log that relies
+    on that field alone would not know to stay silent.
   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
     locator, the first two of which full-screen programs use. The terminal then types a
@@ -790,6 +851,14 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     and nl-shell sees records out of order or an `H` that differs from the baseline. The
     session stays degraded until `restart()`. This is the race `Session.interrupt()`
     already warns about, now open to any keypress; nl-shell alone cannot close it.
+  - **A line typed just as sudo gives up on its prompt can be captured** (#13). During
+    sudo passthrough capture goes on after the prompt line if one entered line was typed
+    at it with echo off. nl-shell reads the PTY's echo setting before each write of typed
+    input, not with it. If sudo stops reading (its own timeout, a signal) and turns echo
+    on between that read and the write, and the write ends with Enter, the echo of that
+    write follows the prompt's line end and is captured. The window is the time between
+    two system calls. Forwarding itself is as in #102: passthrough changes neither when
+    keys are forwarded nor when forwarding stops.
   - **Some background output is dropped, not shown** (#120). Between commands the session
     counts as background output only what the PTY gives once bash is seen waiting for its
     next line (plus at most 50 ms for the prompt still on its way); the bytes before that
@@ -801,7 +870,23 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     degrades the session.
   - **Other evasions of the hooks** are under review (#145).
 
-  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+  **Accepted known risks (#147, #148, #149).** The maintainer accepted these three on
+  2027-01-01 as known risks for turning on live execution (#266). #147 and #148 need a
+  process that a command the user confirmed left running. #149 does not: a confirmed
+  command, a trap or a background job can change those terminal fields, and the change
+  stays after the command that made it has ended, with no process left. In all three
+  the code that does it already runs as the user, which this threat model puts out of
+  scope ("Attackers"); text alone cannot run it without a confirm. What stays open is
+  narrower than "out of scope": a leftover process can damage a later paste (#147,
+  #148), and terminal settings can stay changed (#149), while the session reports
+  healthy. The acceptance of #149 covers the lasting change too, not only a running
+  process. Two conditions belong to the acceptance:
+  every `run()` gets a timeout when execution is turned on (#266), so a command that
+  Ctrl-C no longer reaches cannot hang the session for good; and each entry above stays
+  listed here until it is closed. Earlier attempts to close #149 are recorded in that
+  issue.
+
+  #78 MUST NOT wire the session to confirmed commands until each of #145 and #150 is fixed or a human has accepted it in writing as a known risk for #78; #147, #148 and #149 are accepted above. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
 
 ## How to exercise it
 
@@ -816,7 +901,13 @@ spec §6) do the same with an `os.openpty()` pair as the user's terminal: they t
 (Ctrl-C, typed-ahead input, a 200 KB burst), resize it, and check that forwarded input is
 in no result, object or log record, that alternate-screen output is not captured (for a
 terminal that decodes UTF-8, see Known gaps), and that the terminal's settings are put
-back. The recording stub backend (`RecordingStub` in
+back. The sudo-passthrough tests (`tests/test_sudo_passthrough.py`, spec §6.1) add a fake
+`sudo` on the session's PATH (`tests/fake_sudo.py`; it writes the recorded sudo-rs bytes,
+reads a password with echo off and elevates nothing) and a password made for each test:
+they check that the prompt line and the password are on the stand-in terminal and in no
+captured output, state item, `:context` text, bash history or recorded model request, and
+that a prompt printed without the gate's privileged result for the command is ordinary
+output. Real sudo-rs is tested in the reference VM only (#75). The recording stub backend (`RecordingStub` in
 `src/nl_shell/backend.py`) returns fixed model responses and records every model input it
 was sent, so the prompts, the proposal parser and the REPL are tested without a model or a
 GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline.py`)
