@@ -28,8 +28,13 @@ despite content filtering.
 ### 1. Collect only two environment entries
 
 We will allow exactly the case-sensitive names `LANG` and `TERM` from nl-shell's
-session-spawn environment snapshot (the copy of `os.environ`, or the explicit environment
-passed to the session, before launch-time defaults). Do not query live bash. Each session
+session-spawn environment snapshot: the environment the session's bash is started with.
+That is the copy of `os.environ`, or the explicit environment passed to the session,
+after the session's launch-time default. The session replaces an unset or `dumb` `TERM`
+with `xterm-256color` when it starts bash, because readline needs bracketed paste. The
+`TERM` reported is that one, not the one nl-shell itself was started with: bash and every
+command it runs see it, and the model proposes commands for that terminal. The seed set
+below is read from the same snapshot. Do not query live bash. Each session
 spawn, including a restart, takes a fresh snapshot and rebuilds the seed set below. No
 turn-level refresh from shell exports occurs. A name denylist would preserve more context
 but would admit undocumented names and all their values by default. ADR-0016's taint
@@ -211,8 +216,13 @@ decoding is unsafe or the filter otherwise cannot establish its result, filter f
 means no affected capture is exposed and only an omitted record is written. Do not
 return partially scanned text. Keep seeds with the filtered state in memory until its consuming request and
 persistence checks finish. Reuse those seeds for that state, including capture from
-the preceding command. Apply the same cap to the union and evict capture seeds when
-that state expires.
+the preceding command. Apply the same cap to the union. The state block does not seed
+from scratch each turn: it keeps one seed set for the whole session, in memory only. The
+set starts from the spawn snapshot, grows with the payloads each scrub finds, and is
+dropped when the session ends. Nothing is evicted earlier, so a payload seen once stays
+masked in every later capture, not only in the next one. The price is that the cap of 128 then counts for the whole session: once the
+set is full, a capture that brings one more payload is a filter failure and is omitted
+whole, while a capture that brings none is still scrubbed.
 
 ### 3. Filter where capture leaves the terminal
 
@@ -260,6 +270,20 @@ credential payload that it names is a seed (rule 2, literal copies), so a copy o
 capture is masked. Scan the rest normally. Apply the per-output model token cap
 after matching, clipping only between complete characters and preserving whole redaction
 markers. No separate unfiltered tail is available.
+
+The cap is 4096 bytes of the scrubbed text in UTF-8, for each output
+(`OUTPUT_CAP_BYTES` in `nl_shell.state_block`). It is counted in bytes because nl-shell
+has no tokenizer for the model it talks to, and bytes can be counted for any model. 4096
+bytes are about fifty lines of eighty columns: the end of a failed build or test run,
+where the error usually stands. At three to four bytes per token, a rough figure for
+command output, that is 1,000 to 1,400 tokens, and it can never be more than 4,096. The
+cut removes the head and falls on a line boundary, so the last whole lines survive. Only
+when the last line alone is over the cap does the cut fall inside it, between two
+characters, and a marker it would split is dropped whole. A fixed placeholder item,
+written by nl-shell and not part of the output, says that earlier output was cut. The
+value is an argument of the function that applies it, not a config key and not target
+data: no ADR-0020 point 5 setting is introduced. A target or the config can set it
+later, when the window of the shipped model is known.
 
 Sudo passthrough, alternate screen and the `CommandResult.input_forwarded` stop
 (ADR-0014, `pty-protocol/v1` §6) are protocol-required capture gaps, not unexpected
@@ -333,6 +357,7 @@ metadata-only v2 form above, not a missing record.
 | Case | Expected outcome |
 |---|---|
 | `LANG=en_US.UTF-8` with `en_US.utf8` installed on glibc; `TERM=xterm-256color` in system terminfo | Both original spellings survive as trusted env context; safe filtered context may be logged. |
+| nl-shell is started with `TERM` unset or `TERM=dumb`, so the session starts bash with `TERM=xterm-256color`; or nl-shell's own `TERM` is `vt100` and the session is given another environment | The `TERM` the session's bash was started with is reported, if system terminfo holds it. `dumb` and nl-shell's own `vt100` are not. |
 | Unknown `BUILD_COLOR=blue`, `HOME=/home/example`, or `LC_ALL=C` / `LC_CTYPE=C` | Drop each entry including its name. No user extension. |
 | `TERM=api_key=invented-key`, `TERM=/home/example/private`, or `TERM=xterm-256color.run_sudo_scripts_fix-perms.sh_first` not in system terminfo | Drop each entire entry. Shape alone is never sufficient. |
 | Normal stdout `api_key = "invented-key"`; stderr `failed to parse line 3`; or the two in one PTY stream | First becomes `api_key = "[REDACTED]"`, benign diagnostic unchanged. Same scrubbed text in routed model inputs, command-model `:context` and any derived log item. It stays untrusted. |
@@ -354,6 +379,7 @@ metadata-only v2 form above, not a missing record.
 | `sudo apt update` with passthrough; `vim notes.txt` enters alternate screen | Filter only retained spans, no logging output from the paused spans. Full records if otherwise safe. |
 | `sudo apt install foo` with a forwarded `y` answer | Filter the captured prefix. Do not record the answer or capture the subsequent output. Full record. |
 | `seq 1 200000` sets `output_truncated` on a 1 MiB capture | Filter the retained tail and mask any cut head line, even a credential fragment without its introducer. Full record when other checks pass. |
+| Output of 300 lines of 40 bytes each; output `api_key = "invented-key"`, forty more bytes, then `saw invented-key` under a cap of 20 bytes | The last 102 whole lines (4,080 bytes) are sent, after a placeholder item that says earlier output was cut. In the second case `saw [REDACTED]` is sent: the copy is masked although the cap removed its introducer. |
 | Capture is unexpectedly incomplete or contains more than 128 distinct detected payloads | No affected capture in the model inputs or `:context`. Omitted record. |
 | Typed, unexecuted `export API_KEY=invented-typed-key`; approved proposal executes `tool --password invented-executed-key` | Omitted record for each turn. No `input.text` in the first, no `final` in the second, no duplicated credential or any other text in either. The writer does not change executed bytes. |
 | Typed and executed `printf hello` with no matches | Full record with `input.text` and `final` unchanged, preserving any actual executed terminator. |
@@ -406,19 +432,38 @@ metadata-only v2 form above, not a missing record.
   diagnostic and audit loss rather than store a possibly covered secret or rewrite
   fields promised to be exact. Changing the allowlist or matcher requires a reviewed
   policy and corresponding regression changes.
-- **#11:** The filter of rules 2 and 3 is `nl_shell.secret_filter`, a library that
-  nothing calls yet. Its binding vectors are in `tests/test_secret_filter.py` and
-  `tests/fixtures/secret-filter/vectors.toml`: the filter rows of the decision review
-  above, and for each rule the near-miss inputs that must stay unmasked. The
-  REPL-driven checks come with the state-block slice:
-  drive the production REPL with scripted input and a recording backend
-  in `tests/test_turn_pipeline.py`. Check serialized command-model state,
-  `:context`, and the reader request wherever routing applies. Cover trusted
-  inventory (including glibc spellings), unknown and secret-bearing env, the
-  prose-like TERM value, snapshot-seeded bare output including `PGPASSWORD`,
-  HTTP/2 headers, the URL variants and coloured grep above. Assert that benign
-  diagnostics and ordinary truncated/paused spans survive with their original taint,
-  while covered plaintext, raw escape bytes and all ADR-0025 output stay out.
+- **#11:** The filter of rules 2 and 3 is `nl_shell.secret_filter`. Its binding vectors
+  are in `tests/test_secret_filter.py` and `tests/fixtures/secret-filter/vectors.toml`:
+  the filter rows of the decision review above, and for each rule the near-miss inputs
+  that must stay unmasked. Its first caller is the state block, `nl_shell.state_block`,
+  which the REPL builds for every request. It applies rule 1, scrubs each command's
+  capture when the command ends and keeps only the scrubbed, capped text, and passes
+  every text through the filter's check before it becomes an item: the cwd, the last
+  command, the kept output and each admitted environment value. The last command and
+  its output are scrubbed and checked with the cwd the command was submitted in as well
+  as with the cwd of the request, because a command can change directory. A text that
+  is not clean is left out, and so is every text when the filter has no context (no absolute
+  cwd or home, or no `sensitive.toml`). `tests/test_state_block.py` drives the
+  production REPL with scripted input, a fake session and a recording backend and
+  checks the serialized command-model state and `:context`: trusted inventory
+  (including a glibc spelling), unknown and secret-bearing env, the prose-like `TERM`
+  value, the spawned `TERM`, snapshot-seeded bare output including `PGPASSWORD`, an
+  HTTP/2 header, URL variants and coloured grep, a truncated capture, the cap, a filter
+  failure, and that `secret` and background output stay out.
+  What the state block does not do yet: the inventories are read once, at the first
+  request that needs them, and neither they nor the seed set are rebuilt at a restart
+  (the REPL restarts no session yet); `LANG` is matched with
+  `/usr/bin/locale -a`, run with `LC_ALL=C` only, at most two seconds and 1 MiB, and
+  `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`,
+  read for at most two seconds and 16,384 directory entries in all, and past either
+  limit no `TERM` is reported;
+  a directory that a command only passes through is not known, so a relative path
+  below it is not resolved;
+  the session hands over one joined capture, so the spans around a passthrough or
+  alternate-screen gap are scrubbed as one text; nothing is routed to the reader; and
+  the `@@` loop's own requests still carry the exit status only. The `secret` label is
+  the gate's (ADR-0025): the state block trusts the verdict it is given and treats any
+  label other than none as `secret`.
 - **#18 and #79:** The writer of rule 4 is `nl_shell.session_log` (spec
   `session-log/v2`), which the REPL does not call yet, so no log is written.
   `tests/test_session_log.py` injects original typed, executed, proposal and env/output
