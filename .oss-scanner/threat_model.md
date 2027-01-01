@@ -144,6 +144,15 @@ Trusted:
   target without fallback, and deny live read-only eligibility if verification fails.
   Eligibility still requires the complete gate and a reviewed execution environment.
   Current checkout selection and assessment do not establish or require this trust.
+  What the gate verifies today (spec `policy-gate/v1` §6.5, #12), on every call and before it
+  uses the contents: for `commands.toml`, `allowlist.toml` and `sensitive.toml`, the file, every
+  directory from `/` down to it, and every symbolic link on the way with the directory that
+  holds it. A file that an account other than root and the gate's own user could write or
+  replace is treated as missing, with a reason. That is enough to assess from a checkout.
+  A command can only be `read-only` when all of it is root's alone: owned by root, with no
+  write permission for a group or for others. Not verified yet: that the folder is the
+  installed package's `targets/` root (#48, #50), and `target.toml`, the target prompts and
+  the conformance inputs, none of which changes a class today (#192 for `target.toml`).
 
 ## What must hold
 
@@ -611,8 +620,33 @@ Trusted:
     command with a row in `commands.toml`, for one on a loop or a group, and where the parser cannot
     place the operator (`foo 2>&1 <<<x`).
 
-  Not checked: who owns the policy file (#12). An entry whose first operand is not a file (a
-  `grep` pattern) would hide a terminal read, so the shipped allowlist leaves such commands out.
+  An entry whose first operand is not a file (a `grep` pattern) would hide a terminal read, so
+  the shipped allowlist leaves such commands out.
+
+  Who can change the policy files is checked (spec §6.5, #12). The tests
+  (`tests/test_gate_policy_ownership.py`) build real files and folders in a temporary directory,
+  set their modes and read the gate's result. They check that:
+  - a policy file that its group or others can write, or one with an access control list, is not
+    used, and neither is one below a folder that they can write, at any depth;
+  - a sticky shared folder such as `/tmp` may be above the policy but may not hold it;
+  - a link is followed to the end, and the folder that holds the link counts too;
+  - a file that is swapped between the check and the read is not used;
+  - the result is the one for a missing file (no allowlist match, sensitive locations
+    unavailable, decision C for `commands.toml`) and names the file and the failing part of the
+    path, with control characters escaped;
+  - with a live step that clears a candidate, a policy that is not root's alone still gives
+    `mutating`.
+
+  Limits of this check. Three cases need root to build, so the tests patch them in: a file of
+  another user (the gate's user ID is patched), a group with other members (the answer of the
+  user database is patched), and a policy that is root's alone. A group that others can write
+  through is accepted when the user database shows no other account in it. That holds the
+  members the database can list: a directory service that does not enumerate its users, or a
+  group password, is not seen. The answer is kept for one second. Only the write bits, the
+  owner and an access control list are read, so a mount that maps owners differently, or a file
+  system without these semantics, is judged by what `lstat` reports. Where `/` does not belong
+  to root in the gate's view (some user-namespace sandboxes), every policy file fails and the
+  gate rejects everything.
 
   The gate also checks what a command reads (spec §8 and §2, #190), for assessment only: this
   step raises a class, names the location and sets the `secret` label, and nothing acts on the
@@ -837,7 +871,9 @@ authority. This verifies when the REPL calls the session boundary and what it pa
 it, not live classification, paste, privilege handling or readiness to turn on execution.
 The sensitive-location tests (`tests/test_gate_sensitive.py`) pass a temporary cwd and home to
 the gate, with fake credentials, links, a FIFO and a socket in them. They look at `/dev` and
-`/proc` but open nothing there.
+`/proc` but open nothing there. The policy-ownership tests
+(`tests/test_gate_policy_ownership.py`) change the modes of their own temporary files only;
+they need no root and read no account of the host.
 
 ## How we rate severity
 

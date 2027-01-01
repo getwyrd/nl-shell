@@ -16,6 +16,10 @@ raises: a read of a sensitive location, or a content read of anything but an exi
 file, is at least ``mutating``. ``Result.output_label`` is ``"secret"`` for a sensitive read and
 for a command that dumps the environment.
 
+A policy file that another user could change is not used (``ownership``, §6.5): the result is
+the one for a missing file, with a reason that names the file and the part of its path that
+failed. A class of ``read-only`` also needs policy files that are root's alone.
+
 Decision C: any gate failure (an unhandled node kind, the work budget, input over the size
 cap, any internal error) gives ``privileged``, rejected, reason "could not class".
 
@@ -30,7 +34,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from nl_shell import render, targets
-from nl_shell.gate import allowlist, live, parse, rules, sensitive, words
+from nl_shell.gate import allowlist, live, ownership, parse, rules, sensitive, words
 from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
 from nl_shell.gate.rules import Verdict
 
@@ -222,11 +226,20 @@ def _classify(
         raise parse.GateFailure("bad arguments")
     if target is not None and target_id is None:
         target_id = target.id
-    policy = rules.load(target_id)
+    report = ownership.Report()
+    try:
+        policy = rules.load(target_id, report)
+    except parse.GateFailure as exc:
+        if not report.faults:
+            raise
+        reasons = (COULD_NOT_CLASS, str(exc), *map(escape, report.faults))
+        return Result(cls="privileged", reasons=reasons, rejected=True)
     same = target is not None and target.id == target_id
-    allowed = allowlist.load(target) if same else allowlist.EMPTY
+    allowed = allowlist.load(target, report) if same else allowlist.EMPTY
     files = sensitive.Files(
-        sensitive.load(target) if same else sensitive.NONE, _directory(cwd), _directory(home)
+        sensitive.load(target, report) if same else sensitive.NONE,
+        _directory(cwd),
+        _directory(home),
     )
     tally = _Tally()
     _assess(
@@ -239,6 +252,14 @@ def _classify(
         parse.WalkBudget(),
         rules.CommandBudget(),
     )
+
+    # §6.5: say why a policy file was not used. Without it nothing is read-only, so this raises
+    # no class.
+    for fault in report.faults:
+        tally.raise_to("mutating", fault)
+    # Only policy files that root alone can change let a command run without a confirm.
+    if tally.cls == "read-only" and not report.root_only:
+        tally.raise_to("mutating", ownership.NOT_ROOTS)
 
     # §1.7: the model's label raises, never lowers.
     if label is not None and RANK[label] > RANK[tally.cls]:

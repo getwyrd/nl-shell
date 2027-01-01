@@ -89,6 +89,11 @@ Targets are not packaged yet (#48, #50).
   file types checked: a sensitive read is raised and labelled `secret`, and nothing
   acts on the label yet (#190). The REPL passes none of these yet. Loading
   `gate-vectors.toml` is built for conformance tests.
+  Built: before the gate uses `commands.toml`, `allowlist.toml` or `sensitive.toml`, it
+  checks that only root and its own user can change the file or any folder or link on the
+  way to it (`gate/ownership.py`, spec §6.5, #12). A file that fails counts as missing. A
+  developer's checkout passes, but only a policy that is root's alone can make a command
+  `read-only`.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
 - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;
