@@ -857,7 +857,12 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - The session hands over one capture per command. Text on both sides of a sudo
     passthrough or an alternate-screen gap is scrubbed as one text, not as two spans.
   - The host inventories are read once, at the first request that needs them. `locale -a`
-    gets two seconds and 1 MiB; past either, `LANG` is not reported.
+    gets two seconds and 1 MiB; past either, `LANG` is not reported. The terminfo
+    directories get two seconds and 16,384 directory entries in all, names that are not
+    terminal names included (the full ncurses database has about 3,000); past either,
+    there is no terminfo inventory and `TERM` is not reported, also if its name was among
+    the entries already read. The limits are checked between directory entries: one
+    directory read that does not return, as on a hung network mount, is not interrupted.
   - The cwd is read again for each request. Output that was scrubbed under one cwd and is
     sent under another is checked against the new one and left out if it no longer passes.
 
