@@ -37,7 +37,9 @@ What "update state block" means today (#11): when a command ends, the REPL scrub
 captured output with the secret filter, cuts it to the per-output cap and keeps only that
 text, or nothing if the gate labelled the output `secret` or the filter failed. At the next
 request it reads the session's cwd, builds the labelled items (section 8.1) and sends them
-with the request. Appending history is not built.
+with the request. The items end with the history examples for that request (#79): earlier
+turns from the session log whose records say they were untainted. Appending to
+`~/.bash_history` is not built.
 
 What "log turn" means today (#18): when a turn ends, the REPL hands its facts to the session
 log writer: the line as typed, the state items of the turn's request, the parsed proposal,

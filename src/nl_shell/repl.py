@@ -12,6 +12,11 @@ collects its facts in a ``_Facts``; when the turn ends it hands them to the sess
 ``nl_shell.session_log.SessionLog``, which checks every text and writes one line. An
 ``@@`` goal gets one record per model request. A ``Repl`` built without ``log`` writes
 nothing.
+
+The loop reads that log too. For each request of the proposal path it asks ``history``
+(``nl_shell.history.retrieve`` unless the caller passes another) for the earlier turns that
+are closest to the request, and the state block holds them as ``local-reference`` items
+(#79). The ``@@`` loop builds its own state and gets none.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from nl_shell import (
     agent,
     confirm,
     gate,
+    history as history_examples,
     input_modes,
     proposal,
     render,
@@ -144,6 +150,16 @@ class AgentCleanup(Protocol):
     def invalidate(self) -> None: ...
 
 
+class HistorySource(Protocol):
+    """Gives the history examples of one request, the closest first
+    (``nl_shell.history.retrieve``)."""
+
+    def __call__(
+        self, request: str, *, context: secret_filter.Context | None,
+        seeds: secret_filter.SeedSet,
+    ) -> Sequence[state_block.HistoryExample]: ...
+
+
 class _AgentCleanupFailed(Exception):
     pass
 
@@ -237,7 +253,12 @@ class Repl:
     """One REPL session. ``read`` returns the next line or raises EOFError.
 
     ``log`` makes the session's log writer (``nl_shell.session_log.SessionLog``) when
-    ``run`` starts. Without it the session is not logged."""
+    ``run`` starts. Without it the session is not logged.
+
+    ``history`` gives the history examples of one request: it is called with the request
+    text and the secret filter's ``context`` and ``seeds`` of that request. The default
+    reads the user's session files (ADR-0010: retrieval is on by default); ``None`` turns
+    retrieval off."""
 
     def __init__(
         self,
@@ -257,6 +278,7 @@ class Repl:
         while_reading: Callable[[Callable[[], None]], None] | None = None,
         inventory: Callable[[], state_block.Inventory] | None = None,
         log: Callable[[], session_log.SessionLog] | None = None,
+        history: HistorySource | None = history_examples.retrieve,
     ) -> None:
         if backend is not None and prompts is None:
             raise ValueError("a Repl with a backend needs the prompts to build its input")
@@ -287,6 +309,11 @@ class Repl:
         self._host: object | None = None
         # and the target's sensitive locations (ADR-0025), which the filter matches paths on.
         self._locations: object = _UNREAD
+        # Where the history examples of a request come from (#79). None: no retrieval.
+        self._history = history
+        # The request of the proposal that is being built: what the examples are picked
+        # for. None outside the proposal path.
+        self._request: str | None = None
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
         # Whether the model answers. Whoever builds the session passes the state it also
@@ -858,10 +885,25 @@ class Repl:
             self._turn.filter_failed = True
         return kept
 
+    def _examples(
+        self, context: secret_filter.Context | None, seeds: secret_filter.SeedSet
+    ) -> Sequence[state_block.HistoryExample]:
+        """The history examples for the request of the proposal that is being built. None
+        without a filter context: nothing could be checked before it is sent. A failure
+        of the source costs the examples and nothing else; the user is not told."""
+        source, request = self._history, self._request
+        if source is None or request is None or context is None:
+            return ()
+        try:
+            return tuple(source(request, context=context, seeds=seeds))
+        except Exception:
+            return ()
+
     def _state_items(self) -> Sequence[StateItem]:
         """The labelled items of the current request, before prompt selection: the
-        session's cwd, the last command with its status and output, and the admitted
-        environment (``nl_shell.state_block``). Without a session there are none.
+        session's cwd, the last command with its status and output, the admitted
+        environment, and the history examples for the request (``nl_shell.state_block``).
+        Without a session there are none.
 
         A text the filter could not check leaves a placeholder like a covered one, and it
         also marks the turn: its log record is then the omitted one (spec
@@ -881,14 +923,16 @@ class Repl:
                 self._host = self._inventory()
             except Exception:
                 self._host = state_block.Inventory()  # no inventory: nothing is admitted
+        context = self._filter_context(cwd, env)
         return state_block.build(
             cwd=cwd,
             last=self._last,
             env=env,
             inventory=self._host,
             background_waiting=getattr(session, "background_waiting", False) is True,
-            context=self._filter_context(cwd, env),
+            context=context,
             seeds=seeds,
+            history=self._examples(context, seeds),
             on_failure=filter_failed,
         )
 
@@ -902,7 +946,12 @@ class Repl:
         # and noncanonical secret labels before either model input is rendered. The
         # selection and its text come from one call, which the prompt regression tests
         # use too (#264).
-        state = state_block.for_prompt(self._state_items(), PROMPT_LABELS)
+        self._request = request
+        try:
+            found = self._state_items()
+        finally:
+            self._request = None
+        state = state_block.for_prompt(found, PROMPT_LABELS)
         while True:
             items = state.items
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")

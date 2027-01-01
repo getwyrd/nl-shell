@@ -21,6 +21,7 @@ graph LR
     sys["The system:<br/>files, packages, services"]
     docs["Local reference docs<br/>man, --help, tldr snapshot"]
     hist["~/.bash_history"]
+    slog["Session log files"]
     teacher["Teacher model on LAN<br/>(development only)"]
 
     user -->|"requests, confirms, sudo password"| nls
@@ -29,7 +30,8 @@ graph LR
     bash --> sys
     bash -->|"output (untrusted)"| nls
     nls -->|"reads"| docs
-    nls <-->|"reads for retrieval, appends executed commands"| hist
+    nls -->|"appends executed commands"| hist
+    nls <-->|"writes each turn, reads for retrieval"| slog
     nls -.->|"optional, dev only"| teacher
 ```
 
@@ -41,7 +43,8 @@ graph LR
 | PTY to bash | both | Commands out are gated; output in is untrusted |
 | sudo prompt via the PTY | in | Passthrough only; nothing captured (ADR-0006) |
 | Local reference docs | in | Local-reference taint |
-| `~/.bash_history` | both | Read as trusted (it is the user's own); appended after each run |
+| `~/.bash_history` | out | Appended after each run (not built, #17). Never read: a line there has no taint record, so retrieval does not use it (ADR-0016) |
+| Session log files (`$XDG_STATE_HOME/nl-shell/sessions/`, `0700`/`0600`) | both | One checked record per turn out (spec `session-log/v2`). In: retrieval reads the user's own files and takes examples only from full records marked untainted, as local-reference (section 8.1) |
 | `llama-server` user service on a Unix socket (`$XDG_RUNTIME_DIR/nl-shell/model.sock`, `0600`) | both | Local only, no TCP port; schema-constrained answers (ADR-0018) |
 | Teacher endpoint (dev only) | both | Model output from another host; not in the shipped config |
 
