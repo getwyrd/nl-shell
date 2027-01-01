@@ -16,7 +16,7 @@ from typing import NamedTuple
 from bashwalker.core import DECLARATION_BUILTINS
 
 from nl_shell import targets
-from nl_shell.gate import braces, uutils_env
+from nl_shell.gate import braces, ownership, uutils_env
 from nl_shell.gate.parse import (
     CODE_VARIABLES,
     DECLARED_NAME,
@@ -562,7 +562,9 @@ def _decode(contents):
     )
 
 
-def load(target_id: str | None) -> Policy:
+def load(target_id: str | None, report: ownership.Report | None = None) -> Policy:
+    """The command policy of the target. A ``commands.toml`` that another user could change
+    (spec §6.5) counts as a missing one, and ``report`` gets the reason."""
     root = targets.TARGETS_ROOT.resolve()
     if not isinstance(target_id, str) or not targets.is_plain_id(target_id):
         raise GateFailure("invalid or missing target")
@@ -572,7 +574,13 @@ def load(target_id: str | None) -> Policy:
         path = (folder / "commands.toml").resolve(strict=True)
         if folder.parent != root or folder.name != target_id or not path.is_relative_to(folder):
             raise ValueError("command policy outside selected target")
-        return _decode(path.read_bytes())
+        # The walk starts at the path as it is named, not at the resolved one: a link on
+        # the way to the targets, and the folder that holds it, count too (§6.5).
+        way = targets.TARGETS_ROOT / target_id / "commands.toml"
+        contents = ownership.read(way, path, report)
+        if contents is None:
+            raise ValueError("another user could change the command policy")
+        return _decode(contents)
     except (targets.TargetError, OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         raise GateFailure("invalid or missing command policy") from exc
 
