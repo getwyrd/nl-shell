@@ -229,6 +229,25 @@ Trusted:
   the state block does not read the capture, adds none of it to the filter's seeds and
   sends a fixed placeholder. Any label other than none counts. The verdict comes from the
   execution authority, and no complete one is wired yet.
+- **A log line is a whole checked record or metadata only** (spec `session-log/v2`,
+  ADR-0030 §4). Before the session log writer (`nl_shell.session_log`) writes a turn, it
+  asks the secret filter about every string of the record, keys included; it has no list
+  of safe fields. If all are clean, the line is the full record: the typed text and the
+  text submitted to bash exactly as they were, and context items only in the scrubbed form
+  that was sent to the model. If one string holds a credential, a seeded literal or a
+  sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
+  `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
+  ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
+  command and what is typed during sudo passthrough have no field. The `sessions`
+  directory has mode `0700` and each file `0600`, created that way under any umask; a
+  `sessions` directory that is a symbolic link or belongs to another user is refused, and
+  a file is only ever created new, never opened through a link. When the directory or a
+  write fails, the writer stops for the session and leaves no partial line; a turn without
+  a record is not evidence that the turn was safe, and history retrieval (#79) may take a
+  command only from a full record marked `tainted: false`. The modes do not replace the
+  check, and the check is only as good as the filter: the residual gaps listed in ADR-0030
+  (Consequences) apply to the log too. The REPL does not call the writer yet (second slice
+  of #18), so the shipped CLI writes no log.
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
   history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
   exact text and the current session snapshot; a change before submission invalidates
