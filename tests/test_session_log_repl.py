@@ -557,6 +557,47 @@ def test_a_degraded_turn_takes_its_flags_from_the_result_and_keeps_no_output(
         assert summary(after)[2:4] == ("none", None) and after["seq"] is None
 
 
+def test_the_output_of_a_degrading_command_is_scrubbed_before_its_record_is_checked(
+    monkeypatch, tmp_path
+):
+    def degraded(output):
+        return SessionDegraded("H differs", CommandResult(
+            1, True, 0, (0,), output, False, SNAPSHOT, False, SNAPSHOT))
+
+    # The typed text holds a bare value that nothing marks as a secret. The output of the
+    # same command names it as one. As for a command that comes back whole, the scrub of
+    # the output makes it a seed before the record is checked.
+    source = "./login.sh invented-key"
+    for output, why in (
+        (b'api_key = "invented-key"\r\n', "a seed from the output"),
+        (b"bad\x0ebyte\r\n", "a scrub that failed"),
+    ):
+        for old in log_files():
+            old.unlink()
+        whole = FakeSession(tmp_path)
+        whole.outcomes = {source: (0, output)}
+        out = drive(monkeypatch, whole, ["\\" + source])
+        assert STOPPED not in out
+        text, (record,) = read_log()
+        assert_omitted(record, seq=1)
+        assert "invented-key" not in text, why
+
+        for old in log_files():
+            old.unlink()
+        session = FakeSession(tmp_path)
+        session.outcomes = {source: degraded(output)}
+        # The seed stays for the session: the line typed after it is not stored either.
+        later = ["\\echo invented-key"] if why == "a seed from the output" else []
+        out = drive(monkeypatch, session, ["\\" + source, *later])
+        assert STOPPED not in out and "Command submission did not complete." in out
+        text, records = read_log()
+        assert len(records) == 1 + len(later)
+        for record in records:
+            assert record["omitted"] is True, why
+        assert_omitted(records[0], seq=1)
+        assert "invented-key" not in text, why
+
+
 # --- what must not be in the file ----------------------------------------------------------
 
 
