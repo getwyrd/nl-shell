@@ -6,7 +6,9 @@ import tomllib
 ALLOWLIST = Path(__file__).resolve().parents[1] / "targets/ubuntu-26.04/allowlist.toml"
 
 # policy-gate/v1 §6.2. These literals are reviewed separately from the TOML.
-FIELDS = {"flags", "options", "subcommands", "max_operands", "stdin"}
+FIELDS = {
+    "flags", "options", "subcommands", "max_operands", "stdin", "text_operands", "text_options",
+}
 EXPECTED = {
     "cat": {
         "flags": ["-b", "--number-nonblank", "-n", "--number", "-s", "--squeeze-blank"],
@@ -47,6 +49,31 @@ EXPECTED = {
         "max_operands": 1,
         "stdin": True,
     },
+    # #12: the first operand is the pattern. No option with a value (see the TOML).
+    "grep": {
+        "flags": [
+            "-E", "--extended-regexp", "-F", "--fixed-strings", "-G", "--basic-regexp",
+            "-i", "--ignore-case", "--no-ignore-case", "-v", "--invert-match",
+            "-w", "--word-regexp", "-x", "--line-regexp",
+            "-c", "--count", "-L", "--files-without-match", "-l", "--files-with-matches",
+            "-o", "--only-matching", "-q", "--quiet", "--silent", "-s", "--no-messages",
+            "-b", "--byte-offset", "-H", "--with-filename", "-h", "--no-filename",
+            "-n", "--line-number", "-T", "--initial-tab", "-Z", "--null",
+            "-a", "--text", "-I", "-U", "--binary", "-z", "--null-data", "--line-buffered",
+        ],
+        "text_operands": 1,
+        "stdin": True,
+    },
+    # #12: both operands are sets. tr opens no file.
+    "tr": {
+        "flags": [
+            "-c", "--complement", "-d", "--delete", "-s", "--squeeze-repeats",
+            "-t", "--truncate-set1",
+        ],
+        "max_operands": 2,
+        "text_operands": 2,
+        "stdin": True,
+    },
     "md5sum": {"stdin": True},
     "sha256sum": {"stdin": True},
     "pwd": {"flags": ["-L", "-P"], "max_operands": 0},
@@ -70,8 +97,8 @@ OMITTED = {
     "tree", "stat", "file",
     "cd", "pushd", "popd",
     "tail", "nl", "od", "strings", "cmp", "diff",
-    "grep", "egrep", "fgrep", "sort",
-    "uniq", "tr", "column", "xxd", "jq", "printf",
+    "egrep", "fgrep", "sort",
+    "uniq", "column", "xxd", "jq", "printf",
     "du", "df", "free", "uptime", "id", "whoami", "groups",
     "lsblk", "lscpu", "lsusb", "lspci", "ps",
     "type", "command", "which", "history",
@@ -93,7 +120,15 @@ FORBIDDEN_OPTIONS = {
     "md5sum": {"-c", "--check"},
     "sha256sum": {"-c", "--check"},
     "diff": {"--from-file", "--to-file"},
-    "grep": {"--pre", "--color", "--color=auto", "-r", "-R", "-f", "--file"},
+    "grep": {
+        "--pre", "--color", "--color=auto", "-r", "-R", "-f", "--file",
+        # Every option with a value: with POSIXLY_CORRECT set, grep reads what follows the
+        # first operand as files, also an option and its value.
+        "-e", "--regexp", "-m", "--max-count", "-A", "--after-context", "-B",
+        "--before-context", "-C", "--context", "-d", "--directories", "-D", "--devices",
+        "--label", "--binary-files", "--include", "--exclude", "--exclude-from",
+        "--exclude-dir", "--group-separator", "-P", "--perl-regexp",
+    },
     "egrep": {"--pre", "-r", "-R"},
     "fgrep": {"--pre", "-r", "-R"},
     "sort": {"-o", "--output", "--compress-program", "-T", "--temporary-directory"},
@@ -139,6 +174,12 @@ def test_ubuntu_allowlist_matches_reviewed_v1_data():
             assert type(entry["max_operands"]) is int and entry["max_operands"] >= 0, word
         if "stdin" in entry:
             assert entry["stdin"] is True, word
+        if "text_operands" in entry:
+            assert type(entry["text_operands"]) is int and entry["text_operands"] >= 1, word
+            assert entry.get("stdin") is True and "subcommands" not in entry, word
+        # No shipped entry lets an option bring the text: its value would be a second place
+        # for a pattern or a file.
+        assert "text_options" not in entry, word
 
     assert entries.keys().isdisjoint(OMITTED), entries.keys() & OMITTED
     for word, options in FORBIDDEN_OPTIONS.items():
@@ -151,4 +192,5 @@ def test_ubuntu_allowlist_matches_reviewed_v1_data():
         assert entries[word]["max_operands"] == 0, word
     for word in ("cut", "base64"):
         assert entries[word]["max_operands"] == 1, word
+    assert "options" not in entries["grep"] and "options" not in entries["tr"]
     assert entries == EXPECTED

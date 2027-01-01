@@ -11,7 +11,9 @@ metadata only (``lstat`` and ``readlink``). No file, device or FIFO is opened.
 ``Files.check`` judges one simple command and ``Files.check_redirects`` the input redirects of
 one text. Both only raise a class, add reasons and set the ``secret`` label. The gate has no
 reviewed operand grammar for most commands, so every argument that it can read as one path is
-taken for a file (§8.1). That over-reads on purpose.
+taken for a file (§8.1). That over-reads on purpose. Only for a read-only candidate, the
+operands that its allowlist entry declares as text are left out (``allowlist.Shape.texts``). The
+file-type rule goes by the file operands of the same reading (``allowlist.Shape.files``).
 """
 
 from __future__ import annotations
@@ -200,16 +202,19 @@ def _read(word: Word) -> list[_Arg]:
     return []
 
 
-def _arguments(words: tuple[Word, ...]) -> list[_Arg]:
+def _arguments(words: tuple[Word, ...], texts: frozenset[int] = frozenset()) -> list[_Arg]:
     """§8.1 without an operand grammar: every argument that can be read as one path. An option
     word before ``--`` is none, apart from the value of a literal ``--name=value``. The names
-    of the command's own stdin are none either."""
+    of the command's own stdin are none either, and neither are the words (by ``id``) that the
+    command's allowlist entry reads as text (``texts``)."""
     found: list[_Arg] = []
     options = True
     for word in words:
         text = word.text
         if options and word.literal and text == "--":
             options = False
+        elif id(word) in texts:
+            continue
         elif options and text.startswith("-") and text != "-":
             value = text.partition("=")[2]
             if word.literal and text.startswith("--") and value:
@@ -510,13 +515,16 @@ class Files:
             if reason and reason not in reasons:
                 reasons.append(reason)
 
-        args = _arguments(invocation.words[1:])
         shape = allowlist.shape(invocation, policy, allowed)
+        # The pattern of `grep token f` is no path. Only a full match proves which operand the
+        # program takes for the text, so for any other command every argument counts as before.
+        texts = frozenset(map(id, shape.texts)) if shape and candidate else frozenset()
+        args = _arguments(invocation.words[1:], texts)
         if shape is not None:
             # A value that the entry's grammar reads attached to its option (`-Ipattern`).
-            texts = {arg.text for arg in args}
+            seen = {arg.text for arg in args}
             for _, value in shape.options:
-                if value is not None and value.literal and value.text not in texts:
+                if value is not None and value.literal and value.text not in seen:
                     args.append(_Arg(value.text, False))
         recursive = _recursive(invocation.words)
         # An empty argument names no file. A command that takes it for the cwd reads that.
@@ -529,7 +537,7 @@ class Files:
 
         if shape is not None and shape.entry.stdin:
             # §2: what a content reader reads must be an existing regular file.
-            for word in shape.operands:
+            for word in shape.files:
                 read = _read(word)
                 if len(read) == 1 and read[0].whole and not allowlist.names_stdin(word):
                     add(self._type_fault(read[0], moved))

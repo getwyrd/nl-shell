@@ -68,7 +68,9 @@ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
 `inventory.toml`, `sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus
 `sudo-pty-vectors.toml`, the privilege prompts captured on the reference VM (#24), which
-only tests read. The gate reads the reviewed system directories and the directory symlinks
+only tests read, and `reference-vm.toml`, the installer hash and package set that
+`scripts/reference_vm.py` builds that VM from (#22, [runbook](../../reference-vm.md)),
+which nl-shell never reads. The gate reads the reviewed system directories and the directory symlinks
 that lead to them from `commands.toml`. `inventory.toml` is output of
 `scripts/harvest_inventory.py` to compare that data with; the gate does not read it.
 Targets are not packaged yet (#48, #50).
@@ -128,4 +130,5 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
+| `nl_shell.sudo_prompt` | The session's sudo prompt value, the detector that takes a privilege prompt line out of PTY output, and the passthrough rules for one command: what of its output may be captured (ADR-0015 points 1, 2 and 4) | built; used by the session for a command the gate classed privileged (#13). `sudo -k` and the warm cache (point 6) and the root-shell case (point 5) are planned |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |

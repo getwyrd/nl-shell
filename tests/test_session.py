@@ -23,7 +23,7 @@ from suite_home import write_bashrc as _write_bashrc
 START_TIMEOUT = 5.0  # starting bash and reading its baseline snapshot
 RUN_TIMEOUT = 5.0  # one command
 
-SNAPSHOT_TYPES = (b"F", b"L", b"T", b"B", b"X", b"P", b"J", b"H", b"V")
+SNAPSHOT_TYPES = (b"F", b"L", b"T", b"B", b"X", b"P", b"J", b"H", b"V", b"O", b"N")
 
 
 def _session_module():
@@ -647,11 +647,19 @@ def test_hook_state_vars_cover_the_rcfile():
     variables = _rcfile_variables(rcfile)
     assert {"__nls_seq", "__nls_st", "__nls_v", "__nls_c"} <= variables  # the parser works
     stray = {name for name in variables if not name.startswith("__nls_")} - bash_owned
-    assert stray == {"LC_ALL"}, stray
+    assert stray == {"LC_ALL", "SUDO_PROMPT"}, stray
     # LC_ALL is set once, in __nls_enc's subshell, so the shell's own value never changes.
     enc = re.search(r"^__nls_enc\(\) \{\n  \(\n(.*?)\n  \)\n\}$", rcfile, re.M | re.S)
     assert enc is not None and "LC_ALL=C" in enc.group(1)
     assert rcfile.count("LC_ALL") == 1
+    # SUDO_PROMPT is exported once, while the rcfile loads, after ~/.bashrc (ADR-0015
+    # point 2); the hooks never touch it.
+    lines = rcfile.split("\n")
+    export = [i for i, line in enumerate(lines) if "SUDO_PROMPT" in line]
+    assert len(export) == 1
+    assert lines[export[0]].startswith("\\builtin declare -x SUDO_PROMPT='@")
+    assert lines.index("[ -f ~/.bashrc ] && . ~/.bashrc") < export[0]
+    assert "SUDO_PROMPT" not in _hook_part(rcfile)
     assert not re.search(r"\blocal\b", rcfile)
 
 
@@ -917,7 +925,7 @@ def test_record_with_carriage_return_is_malformed():
 
 
 def _baseline_records(hooks: bytes = b'declare -- __nls_seq="0"\\n') -> bytes:
-    return b"D 0 0 0\nF \nL \nT \nB \nX \nP \nJ 0\nH " + hooks + b"\nV \nE\n"
+    return b"D 0 0 0\nF \nL \nT \nB \nX \nP \nJ 0\nH " + hooks + b"\nV \nO \nN \nE\n"
 
 
 def test_unknown_record_types_are_ignored():
@@ -1898,8 +1906,8 @@ _NO_BASELINE_BUILTINS = {
     "builtin": "SessionTimeout",
 }
 _BLIND_START_BUILTINS = (
-    ":", "alias", "bind", "compgen", "enable", "eval", "jobs", "read", "shift", "shopt",
-    "trap",
+    ":", "alias", "bind", "compgen", "enable", "eval", "hash", "jobs", "read", "shift",
+    "shopt", "trap",
 )
 
 
