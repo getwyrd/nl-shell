@@ -1990,9 +1990,15 @@ def _read_the_pty_late(monkeypatch) -> None:
     session_mod = _session_module()
     real = session_mod.Session._read_pty
 
+    def waiting_for_key(session):
+        try:
+            return session._waiting_for_key()
+        except session_mod._ProcUnreadable:
+            return False  # bash may be exiting: not a zombie yet, its /proc files unreadable
+
     def read_pty(self):
         deadline = time.monotonic() + 5.0
-        while _state(self) != "Z" and not self._waiting_for_key():
+        while _state(self) != "Z" and not waiting_for_key(self):
             assert time.monotonic() < deadline, "bash neither waits for a key nor exited"
             time.sleep(0.002)
         return real(self)
