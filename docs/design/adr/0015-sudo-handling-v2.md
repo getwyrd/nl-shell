@@ -30,7 +30,9 @@ Facts checked on Ubuntu 26.04 (sudo-rs 0.2.13, `man sudo`, `sudo --help`):
 - sudo-rs supports `-p/--prompt`, `-A/--askpass`, `-S/--stdin`, `-k` and `-v`;
 - it honours the `SUDO_PROMPT` and `SUDO_ASKPASS` environment variables;
 - `-p` overrides `SUDO_PROMPT`;
-- without either, the prompt comes from PAM;
+- without either, the prompt is `[sudo: authenticate] Password: `; the text of `-p` or
+  `SUDO_PROMPT` replaces `authenticate` inside the bracket (recorded for #24,
+  `docs/research/sudo-rs-ubuntu-26.04.md`);
 - `su` and `pkexec` are installed, `doas` is not.
 
 ADR-0014 changed the ground under ADR-0006: input is never logged while a command runs,
@@ -44,13 +46,18 @@ and completion comes from a control channel that printed text can't reach.
    command of any other class never enters passthrough, whatever it prints.
 2. **A session-chosen prompt.** The rcfile exports
    `SUDO_PROMPT='[nl-shell sudo <random>] password: '`, with 16 random hex
-   characters chosen per session. The gate rejects anything that would replace it: `-p`,
-   `-A`, `-S`, and assignments to `SUDO_PROMPT` or `SUDO_ASKPASS` (spec §5).
+   characters chosen per session. sudo-rs does not print the value as given: it wraps
+   it, `[sudo: <value>] Password: `. nl-shell looks for that wrapper around its own
+   value. The bare value, or the wrapper around other text, is not the session's prompt.
+   The gate rejects anything that would replace the value: `-p`, `-A`, `-S`, and
+   assignments to `SUDO_PROMPT` or `SUDO_ASKPASS` (spec §5).
 3. **No keyboard sinks.** A read-only-looking command that would read the terminal (`cat`,
    `grep x` with no file operand at the start of a pipeline) is at least `mutating` (spec
    §2), so a fake prompt can't run unconfirmed.
 4. **During passthrough**, capture stops, and the prompt line is removed from captured
-   output together with the pwfeedback asterisks sudo-rs prints on it. Keystrokes are forwarded without logging (as for every running command,
+   output up to its line end, together with the pwfeedback asterisks sudo-rs prints on it
+   and the sequences that erase them (backspace, space, backspace per asterisk).
+   Keystrokes are forwarded without logging (as for every running command,
    ADR-0014). Capture resumes on the next line sudo or the command writes after the
    password, or at the command's done record. Passthrough ends only at the done record
    on the control channel, never on printed text.
@@ -85,6 +92,9 @@ and completion comes from a control channel that printed text can't reach.
   point 2.
 - `su` and `pkexec` prompts can't be set by nl-shell; point 1's class condition is what
   protects them.
+- **Limit:** the prompts were recorded in `en_US.UTF-8` only. PAM's `Password: ` may read
+  differently in another locale. A prompt that is missed leaves ADR-0014's rule in force:
+  capture stops at the first forwarded key.
 - A second privileged command in the same session asks for the password again unless the
   user opts out. That is the price of point 6: without it, a confirmed `make install` or
   `./build.sh` (classed mutating) could run an inner `sudo` as root with no password.

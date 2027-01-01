@@ -1,0 +1,185 @@
+"""A stand-in for sudo-rs in tests (#13). It never elevates and runs no privilege program.
+
+    sudo COMMAND [ARG...]
+
+It asks for a password on the controlling terminal the way the recorded sudo-rs does, then
+runs COMMAND as the current user. Every prompt and feedback byte it writes is taken from
+the replay corpus, `targets/ubuntu-26.04/sudo-pty-vectors.toml`, when it runs: it holds no
+prompt or feedback text of its own and stops with an error if the corpus lacks a piece.
+
+Run it through `tests/fake_sudo.py`, which starts it with the interpreter that runs pytest
+and puts it on PATH. Its environment:
+
+    SUDO_PROMPT                         as for sudo-rs: the value is written in the wrapper
+    NL_SHELL_FAKE_SUDO_PASSWORD_SHA256  SHA-256 (hex) of the password it accepts
+    NL_SHELL_FAKE_SUDO_WARM=1           act as with a warm credential cache: ask nothing
+
+What was not recorded is not imitated: a wrong password, an option, a missing terminal or
+an empty SUDO_PROMPT ends with a message that names this fake.
+"""
+
+import hashlib
+import hmac
+import os
+import signal
+import sys
+import termios
+import tomllib
+from pathlib import Path
+
+NAME = "fake sudo (nl-shell tests)"
+CORPUS = Path(__file__).resolve().parents[2] / "targets" / "ubuntu-26.04" / "sudo-pty-vectors.toml"
+
+# Facts about how the corpus was captured (docs/research/sudo-rs-ubuntu-26.04.md): the
+# SUDO_PROMPT value of the `sudo-env` case, and the length of the password that was typed.
+SAMPLE_VALUE = b"[nl-shell sudo 0123456789abcdef] password: "
+CAPTURE_PASSWORD_LENGTH = 11
+
+# This fake must not become a way to reach the real programs.
+PRIVILEGE_PROGRAMS = frozenset({"sudo", "su", "pkexec", "doas"})
+
+USAGE_ERROR = 2
+REFUSED = 1
+
+
+def stop(message: str, status: int = REFUSED):
+    sys.stderr.write(f"{NAME}: {message}\n")
+    sys.stderr.flush()
+    raise SystemExit(status)
+
+
+class Pieces:
+    """What sudo-rs writes, cut out of the recorded cases."""
+
+    def __init__(self) -> None:
+        try:
+            with CORPUS.open("rb") as stream:
+                cases = {case.get("id"): case for case in tomllib.load(stream)["case"]}
+            stock_case = bytes.fromhex(cases["sudo-default"]["pty_hex"])
+            wrapped_case = bytes.fromhex(cases["sudo-env"]["pty_hex"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            stop(f"cannot read the cases sudo-default and sudo-env from {CORPUS}: {exc!r}")
+
+        # sudo-env is: prefix, the sample value, suffix, feedback.
+        if wrapped_case.count(SAMPLE_VALUE) != 1:
+            stop("the sudo-env case does not hold its sample prompt value exactly once")
+        self.prefix, after_value = wrapped_case.split(SAMPLE_VALUE)
+
+        # The feedback is one mark per typed character, then one erase sequence per mark,
+        # then the line end. It starts at the first run of CAPTURE_PASSWORD_LENGTH equal
+        # bytes.
+        count = CAPTURE_PASSWORD_LENGTH
+        starts = [i for i in range(len(after_value) - count + 1)
+                  if after_value[i : i + count] == after_value[i : i + 1] * count]
+        if not starts:
+            stop(f"the sudo-env case holds no feedback for {count} characters")
+        self.suffix = after_value[: starts[0]]
+        feedback = after_value[starts[0] :]
+        self.mark = feedback[:1]
+        erases = feedback[count:]
+        size = next((size for size in range(1, len(erases) // count + 1)
+                     if erases.startswith(erases[:size] * count)
+                     and not erases[size * count :].startswith(erases[:size])), 0)
+        self.erase = erases[:size]
+        self.line_end = erases[size * count :]
+        if not self.erase or not self.line_end or self.mark in self.erase:
+            stop("the sudo-env case does not end with erase sequences and a line end")
+
+        # The stock prompt is what sudo-default holds before the same feedback.
+        if not stock_case.endswith(feedback) or len(stock_case) == len(feedback):
+            stop("the sudo-default case does not end with the feedback of sudo-env")
+        self.stock_prompt = stock_case[: -len(feedback)]
+
+    def prompt(self, value: bytes | None) -> bytes:
+        if value is None:
+            return self.stock_prompt
+        return self.prefix + value + self.suffix
+
+
+def ask(pieces: Pieces, prompt: bytes) -> bytes:
+    """Write ``prompt`` and read a password from the controlling terminal with echo off,
+    with sudo-rs's feedback. The terminal settings are put back on every way out."""
+    try:
+        tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        stop(f"no controlling terminal to ask on: {exc}")
+    saved = termios.tcgetattr(tty)
+    quiet = termios.tcgetattr(tty)
+    # No echo, a byte at a time. Output processing is off too, so that the recorded bytes
+    # reach the PTY master as they are: it would turn the line feed of the recorded line
+    # end into a second CR LF. Signal keys stay on, so Ctrl-C still interrupts.
+    quiet[1] &= ~termios.OPOST
+    quiet[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON)
+    quiet[6][termios.VMIN] = 1
+    quiet[6][termios.VTIME] = 0
+    erase_key, kill_key = saved[6][termios.VERASE], saved[6][termios.VKILL]
+
+    def write(data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(tty, view) :]
+
+    typed = bytearray()
+    try:
+        termios.tcsetattr(tty, termios.TCSAFLUSH, quiet)  # what was typed ahead is dropped
+        write(prompt)
+        while True:
+            key = os.read(tty, 1)
+            if not key:
+                stop("the terminal went away while the password was read")
+            if key in (b"\r", b"\n"):
+                write(pieces.erase * len(typed) + pieces.line_end)
+                return bytes(typed)
+            if key == erase_key:
+                if typed:
+                    del typed[-1]
+                    write(pieces.erase)
+            elif key == kill_key:
+                write(pieces.erase * len(typed))
+                typed.clear()
+            else:
+                typed += key
+                write(pieces.mark)
+    finally:
+        termios.tcsetattr(tty, termios.TCSADRAIN, saved)
+        os.close(tty)
+
+
+def _ended_by_signal(number, frame):
+    raise SystemExit(128 + number)
+
+
+def main(argv: list[str]) -> None:
+    if not argv:
+        stop("usage: sudo COMMAND [ARG...]", USAGE_ERROR)
+    if argv[0].startswith("-"):
+        stop(f"options are not supported: {argv[0]}", USAGE_ERROR)
+    if os.path.basename(argv[0]) in PRIVILEGE_PROGRAMS:
+        stop(f"will not run {argv[0]}")
+
+    if os.environ.get("NL_SHELL_FAKE_SUDO_WARM") != "1":
+        expected = os.environ.get("NL_SHELL_FAKE_SUDO_PASSWORD_SHA256", "")
+        if len(expected) != 64:
+            stop("NL_SHELL_FAKE_SUDO_PASSWORD_SHA256 is not set (see tests/fake_sudo.py)")
+        value = os.environb.get(b"SUDO_PROMPT")
+        if value == b"":
+            stop("an empty SUDO_PROMPT was not recorded")
+        pieces = Pieces()
+        # A finally clause must run for these too, or the terminal stays without echo.
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, _ended_by_signal)
+        try:
+            typed = ask(pieces, pieces.prompt(value))
+        except KeyboardInterrupt:
+            stop("interrupted; the command was not run", 128 + signal.SIGINT)
+        if not hmac.compare_digest(hashlib.sha256(typed).hexdigest(), expected):
+            stop("wrong password; the command was not run")
+
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as exc:
+        stop(f"cannot run {argv[0]}: {exc}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
