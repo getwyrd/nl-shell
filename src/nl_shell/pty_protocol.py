@@ -19,7 +19,22 @@ PASTE_END = b"\x1b[201~"
 MAX_RECORD = 1 << 20
 
 # Record types every snapshot carries (§3), in no required order.
-SNAPSHOT_TYPES = ("F", "L", "T", "B", "X", "P", "J", "H", "V")
+SNAPSHOT_TYPES = ("F", "L", "T", "B", "X", "P", "J", "H", "V", "O", "N")
+
+# O and N are bounded (§3): when bash's text for one is longer than FIELD_LIMIT (bytes, as
+# the hook counts them under LC_ALL=C), the hook sends FIELD_TOO_LONG in its place. Encoded,
+# such a record stays well under MAX_RECORD, so a large environment never degrades the
+# session; it only leaves the field unknown.
+FIELD_LIMIT = 128 * 1024
+FIELD_TOO_LONG = "too long"
+
+# What an N record holds in place of the text the session wants in no record
+# (`ProtocolTracker.masked`: this start's SUDO_PROMPT value, which N would list).
+FIELD_MASKED = b"<the session's sudo prompt>"
+
+# The variables O reports as set or unset, in this order (policy-gate v1 §7.8 rows 30, 49
+# and 56). Unset means `declare -p` finds no variable of that name at all.
+STATE_VARIABLES = ("BASH_COMPAT", "EXECIGNORE", "auto_resume")
 KNOWN_TYPES = frozenset(("S", "D", "E") + SNAPSHOT_TYPES)
 
 # At most 18 digits: int() raises past 4300, and a malformed record must degrade (§4.2).
@@ -57,6 +72,44 @@ class Done:
 
 
 @dataclasses.dataclass(frozen=True)
+class Outside:
+    """What nl-shell read about bash from outside it, for one snapshot (§3, outside
+    readings). ``error`` says why a reading could not be taken; the session then degrades."""
+
+    cwd: str | None = None  # /proc/<pid>/cwd, None when no path names that directory
+    mappings: frozenset[str] | None = None  # the executable lines of /proc/<pid>/maps
+    error: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ShellState:
+    """The session state that the gate's live-session step needs besides ``F``, ``L``,
+    ``T``, ``B``, ``X``, ``P``, ``H`` and ``V`` (policy-gate v1 §7.8), as values a caller
+    can read without knowing the wire format.
+
+    Every attribute fails closed: ``None``, ``False`` or a name missing from
+    ``unset_variables`` means "not proven", never "fine". The default instance proves
+    nothing. ``cwd`` is untrusted text (a directory name can hold any byte but NUL)."""
+
+    # BASH_VERSINFO's major, minor and patch level (row 1). bash keeps it readonly.
+    bash_version: tuple[int, int, int] | None = None
+    # The `set -o` options that are on (SHELLOPTS) and the `shopt` options that are on
+    # (BASHOPTS), by bash's own names (rows 17-20, 25, 26, 28, 30, 40). Both are readonly.
+    set_options: frozenset[str] | None = None
+    shopt_options: frozenset[str] | None = None
+    # Which of STATE_VARIABLES do not exist (rows 30, 49, 56).
+    unset_variables: frozenset[str] = frozenset()
+    # The exported environment is known and equals the baseline's, PWD and OLDPWD aside
+    # (row 58).
+    environment_is_baseline: bool = False
+    # bash's executable mappings are known and are those of the first prompt: no builtin
+    # was loaded with `enable -f` and is still mapped (row 51).
+    mappings_are_baseline: bool = False
+    # bash's working directory, for `gate.classify(cwd=…)` (row 46).
+    cwd: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class Snapshot:
     """The session state reported before a prompt (§3). Text fields are decoded."""
 
@@ -70,6 +123,16 @@ class Snapshot:
     stopped_jobs: int  # J: number of stopped jobs
     hooks: str  # H: `declare -p` / `declare -f` text of nl-shell's hooks and their state
     variables: str  # V: `declare -p` text of the pager and loader variables
+    # O: bash's release, its options and whether each of STATE_VARIABLES is set, then
+    # their `declare -p` text. N: `declare -px` without PWD and OLDPWD, then the exported
+    # functions. Either is FIELD_TOO_LONG when bash's text was over FIELD_LIMIT. Both are
+    # raw text; ``state`` holds what they prove. ``environment`` holds the value of every
+    # exported variable, credentials included, so it stays out of the snapshot's ``repr``:
+    # a snapshot that ends up in a message or a traceback must not carry them.
+    options: str = ""
+    environment: str = dataclasses.field(default="", repr=False)
+    mappings: frozenset[str] | None = None  # the outside reading, None when not taken
+    state: ShellState = ShellState()
 
 
 class Phase(enum.Enum):
@@ -123,6 +186,56 @@ def parse_record(line: bytes) -> Record:
     return Record(rtype, fields)
 
 
+# The first lines of O, which hold no text a command can choose: the `declare -p` lines of
+# BASH_VERSINFO, SHELLOPTS and BASHOPTS, which bash keeps readonly; whether the hook turns
+# `expand_aliases` back on when it ends (it turns the option off while it runs, so BASHOPTS
+# never lists it there); then one line per name in STATE_VARIABLES.
+_O_VERSION = re.compile(
+    r'declare -[A-Za-z]*r[A-Za-z]* BASH_VERSINFO=\(\[0\]="(\d{1,4})" \[1\]="(\d{1,4})"'
+    r' \[2\]="(\d{1,6})"(?: \[\d\]="[^"\\]*")*\)'
+)
+_O_NAMES = r'declare -[A-Za-z]*r[A-Za-z]* %s="((?:[a-z0-9_-]+(?::[a-z0-9_-]+)*)?)"'
+_O_SHELLOPTS = re.compile(_O_NAMES % "SHELLOPTS")
+_O_BASHOPTS = re.compile(_O_NAMES % "BASHOPTS")
+_O_ALIASES = {"expand_aliases on": {"expand_aliases"}, "expand_aliases off": set()}
+_O_HEAD = 4  # the lines before the STATE_VARIABLES lines
+
+
+def parse_options(text: str) -> ShellState:
+    """What the ``O`` text proves (§3): bash's release, the options as they are when the
+    next line starts, and which of ``STATE_VARIABLES`` are unset. Only the first lines are
+    read, in their fixed order, and each must have exactly the form the hook writes; the
+    rest of the text is the variables' ``declare -p`` output, which a command can fill
+    with anything. Text in any other form proves nothing."""
+    lines = text.split("\n")
+    if len(lines) < _O_HEAD + len(STATE_VARIABLES):
+        return ShellState()
+    version = _O_VERSION.fullmatch(lines[0])
+    set_options = _O_SHELLOPTS.fullmatch(lines[1])
+    shopt_options = _O_BASHOPTS.fullmatch(lines[2])
+    aliases = _O_ALIASES.get(lines[3])
+    if version is None or set_options is None or shopt_options is None or aliases is None:
+        return ShellState()
+    unset = set()
+    for name, line in zip(STATE_VARIABLES, lines[_O_HEAD:]):
+        if line == f"{name} unset":
+            unset.add(name)
+        elif line not in (f"{name} set", f"{name} unknown"):
+            return ShellState()
+    return ShellState(
+        bash_version=(int(version[1]), int(version[2]), int(version[3])),
+        set_options=frozenset(filter(None, set_options[1].split(":"))),
+        shopt_options=frozenset(filter(None, shopt_options[1].split(":"))) | aliases,
+        unset_variables=frozenset(unset),
+    )
+
+
+def _known(text: str) -> bool:
+    """A bounded field's text is bash's own: not empty (a hook whose builtins all failed)
+    and not the text sent for one over the bound."""
+    return text not in ("", FIELD_TOO_LONG)
+
+
 def _seq_line(seq: int) -> str:
     """The end of the ``declare -p __nls_seq`` line in ``H`` when the counter is ``seq``."""
     return f' __nls_seq="{seq}"\n'
@@ -154,12 +267,26 @@ class ProtocolTracker:
     and keeps the first reason and its code (``degraded_code``, spec §4.2: which check
     fired). Unknown record types are ignored (§Versioning).
 
+    Each snapshot carries ``state`` (:class:`ShellState`): what ``O`` proves, whether ``N``
+    equals the baseline's, and the outside readings, compared with the baseline's.
+
     ``command_over`` answers what §6.2 asks about the command in flight: its ``D`` came, or
     the channel broke (closed, or a malformed or out-of-order record), so that a ``D`` can no
     longer be recognised. It is kept up to date in degraded mode too, as a session can
     degrade for a reason outside the channel while the command still runs."""
 
-    def __init__(self, on_record: Callable[[bytes], None] | None = None):
+    def __init__(
+        self,
+        on_record: Callable[[bytes], None] | None = None,
+        outside: Callable[[], Outside] | None = None,
+    ):
+        """``outside`` takes the outside readings (§3) for a snapshot; it is called at the
+        ``E`` of every snapshot but the first, whose readings the session takes at the
+        first prompt and hands to :meth:`first_prompt`."""
+        self._outside = outside
+        # Text to replace by FIELD_MASKED in every N record before the record is kept or
+        # handed to ``on_record`` (§3); None: nothing. The session sets it at each start.
+        self.masked: bytes | None = None
         self.phase = Phase.BASELINE
         self.seq = 0  # sequence number of the last finished command
         self.baseline: Snapshot | None = None
@@ -212,6 +339,8 @@ class ProtocolTracker:
                 break
             line = bytes(self._buf[: end + 1])
             del self._buf[: end + 1]
+            if self.masked and line.startswith(b"N "):
+                line = line.replace(self.masked, FIELD_MASKED)
             if self._on_record is not None:
                 self._on_record(line)
             event = self._handle(line[:-1])
@@ -274,6 +403,40 @@ class ProtocolTracker:
             return self._end_snapshot()
         return self._out_of_order(rtype, "inside a snapshot")
 
+    def first_prompt(self, outside: Outside) -> None:
+        """Complete the baseline with the outside readings taken at the first prompt (§3).
+        Later snapshots are compared with them."""
+        baseline = self.baseline
+        assert baseline is not None
+        completed = self._with_outside(baseline, outside, None)
+        if self.snapshot is baseline:
+            self.snapshot = completed
+        self.baseline = completed
+        if outside.error is not None:
+            self.degrade(outside.error, "outside-check")
+
+    @staticmethod
+    def _with_outside(snapshot: Snapshot, outside: Outside, baseline: Snapshot | None) -> Snapshot:
+        """``snapshot`` with its ``state``: what its ``O`` proves, and its ``N`` and the
+        outside readings compared with ``baseline``'s (None: it is the baseline itself).
+        Equal to the baseline counts only when both sides are known."""
+        environment = _known(snapshot.environment)
+        mappings = outside.mappings is not None
+        if baseline is not None:
+            environment = (
+                environment
+                and _known(baseline.environment)
+                and snapshot.environment == baseline.environment
+            )
+            mappings = mappings and outside.mappings == baseline.mappings
+        state = dataclasses.replace(
+            parse_options(snapshot.options),
+            environment_is_baseline=environment,
+            mappings_are_baseline=mappings,
+            cwd=outside.cwd,
+        )
+        return dataclasses.replace(snapshot, mappings=outside.mappings, state=state)
+
     def _finish(self, record: Record, nxt: int) -> tuple[str, object] | None:
         done = self._done(record)
         if done.seq != nxt:
@@ -299,6 +462,9 @@ class ProtocolTracker:
             self.degrade(f"snapshot is missing record(s) {', '.join(missing)}", "missing-record")
             return None
         text = {t: decode_field(v) for t, v in fields.items() if t != "J"}
+        outside = None
+        if self.baseline is not None and self._outside is not None:
+            outside = self._outside()
         snapshot = Snapshot(
             seq=self.done.seq if self.done is not None else 0,
             functions=tuple(name for name in text["F"].split("\n") if name),
@@ -310,7 +476,11 @@ class ProtocolTracker:
             stopped_jobs=int(fields["J"]),
             hooks=text["H"],
             variables=text["V"],
+            options=text["O"],
+            environment=text["N"],
         )
+        if self.baseline is not None:
+            snapshot = self._with_outside(snapshot, outside or Outside(), self.baseline)
         self.snapshot = snapshot
         if self.baseline is None:
             if snapshot.hooks.count(_seq_line(snapshot.seq)) != 1:
@@ -324,6 +494,9 @@ class ProtocolTracker:
                 " the snapshot's H differs from the baseline",
                 "h-changed",
             )
+            return None
+        elif outside is not None and outside.error is not None:
+            self.degrade(outside.error, "outside-check")
             return None
         self.seq = snapshot.seq
         self.phase = Phase.IDLE

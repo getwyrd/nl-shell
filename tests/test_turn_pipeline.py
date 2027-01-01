@@ -58,13 +58,15 @@ class Recorder:
     def __init__(self):
         self.trace = []
         self.submissions = []
+        self.approvals = []
         self.snapshot = SNAPSHOT
         self.outcomes = {}
         self.closes = 0
 
-    def run(self, source, *, terminal=None):
+    def run(self, source, *, terminal=None, approval=None):
         self.trace.append(submitted(source, terminal))
         self.submissions.append(source)
+        self.approvals.append(approval)
         outcome = self.outcomes.get(source, (True, 37))
         if isinstance(outcome, Exception):
             raise outcome
@@ -263,6 +265,10 @@ def test_tainted_privileged_candidate_is_discarded_and_replacement_is_independen
         assessed(typed), reviewed(EXPLICIT, "typed-only"), submitted(typed, TERMINAL),
     ]
     assert recorder.submissions == [replacement, typed]
+    # Each privileged run hands the session the gate's result for its own text (#13).
+    assert [approval.command for approval in recorder.approvals] == [replacement, typed]
+    assert all(approval.verdict == gate.Result("privileged", (), False)
+               for approval in recorder.approvals)
     assert "original-only" not in out and "incomplete-only" not in out
     assert CLOSED in out
     assert out.count("Confirmation: privileged") == 4
