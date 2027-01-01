@@ -574,7 +574,10 @@ def load(target_id: str | None, report: ownership.Report | None = None) -> Polic
         path = (folder / "commands.toml").resolve(strict=True)
         if folder.parent != root or folder.name != target_id or not path.is_relative_to(folder):
             raise ValueError("command policy outside selected target")
-        contents = ownership.read(target.folder / "commands.toml", path, report)
+        # The walk starts at the path as it is named, not at the resolved one: a link on
+        # the way to the targets, and the folder that holds it, count too (§6.5).
+        way = targets.TARGETS_ROOT / target_id / "commands.toml"
+        contents = ownership.read(way, path, report)
         if contents is None:
             raise ValueError("another user could change the command policy")
         return _decode(contents)

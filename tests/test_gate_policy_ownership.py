@@ -20,6 +20,7 @@ a copy under ``tmp_path``, because a checkout may be writable by the developer's
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -466,6 +468,120 @@ def test_a_group_is_the_users_own_only_when_nobody_else_is_in_it(monkeypatch):
     assert not ownership.group_is_own(1000, 1000)
     monkeypatch.setattr(ownership, "_accounts", mock.Mock(side_effect=OSError))
     assert not ownership.group_is_own(50, 1000)
+
+
+class FakeLibc:
+    """libc's account enumeration: ``entries`` and then a null pointer with ``end`` in errno.
+    An entry that is an integer is an error at that place: a null pointer with that errno."""
+
+    def __init__(self, entries, end=0):
+        self.entries = iter(entries)
+        self.end = end
+        self.calls = []
+        # A plain function, as the caller sets `restype` on it.
+        self.getpwent = lambda: self._next()
+
+    def setpwent(self):
+        self.calls.append("set")
+
+    def endpwent(self):
+        self.calls.append("end")
+
+    def _next(self):
+        import ctypes
+
+        entry = next(self.entries, None)
+        if entry is None or isinstance(entry, int):
+            ctypes.set_errno(self.end if entry is None else entry)
+            return None
+        uid, gid = entry
+        return SimpleNamespace(contents=SimpleNamespace(pw_uid=uid, pw_gid=gid))
+
+
+@pytest.mark.parametrize("end", [0, errno.ENOENT])
+def test_the_account_list_ends_where_libc_says_it_ends(monkeypatch, end):
+    """glibc leaves ``ENOENT`` at the ordinary end of the list, so that is the end too."""
+    from nl_shell.gate import ownership
+
+    libc = FakeLibc([(0, 0), (1000, 1000)], end=end)
+    monkeypatch.setattr(ownership.ctypes, "CDLL", lambda name, use_errno: libc)
+    monkeypatch.setattr(ownership.grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=[]))
+    assert list(ownership._accounts()) == [(0, 0), (1000, 1000)]
+    assert libc.calls == ["set", "end"]
+    assert ownership.group_is_own(1000, 1000)
+
+
+@pytest.mark.parametrize("failed", [errno.EIO, errno.ENOMEM, errno.EMFILE, errno.ERANGE, errno.EINTR])
+def test_an_account_list_that_breaks_off_is_not_taken_for_the_whole_one(monkeypatch, failed):
+    """``getpwent`` gives a null pointer on an error too. The account that makes the group a
+    shared one may be behind that place, so the lookup fails and the group is not the user's
+    own."""
+    from nl_shell.gate import ownership
+
+    libc = FakeLibc([(0, 0), (1000, 1000), failed, (1001, 1000)])
+    monkeypatch.setattr(ownership.ctypes, "CDLL", lambda name, use_errno: libc)
+    monkeypatch.setattr(ownership.grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=[]))
+    found = []
+    with pytest.raises(OSError) as raised:
+        for account in ownership._accounts():
+            found.append(account)
+    assert raised.value.errno == failed and found == [(0, 0), (1000, 1000)]
+    assert libc.calls == ["set", "end"]
+    assert not ownership.group_is_own(1000, 1000)
+
+
+def test_the_account_list_is_read_one_at_a_time_and_to_a_limit(monkeypatch):
+    """The worker that reads the list keeps none of it. It stops at the first account that
+    answers the question, and a list without end fails the lookup at ``ACCOUNTS_MAX``."""
+    import itertools
+
+    from nl_shell.gate import ownership
+
+    monkeypatch.setattr(ownership.grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=[]))
+    read = []
+
+    def endless():
+        for uid in itertools.count(2000):
+            read.append(uid)
+            yield uid, uid
+
+    # Another account in the group comes third: the rest is not read, and libc is told so.
+    libc = FakeLibc(itertools.chain([(0, 0), (1000, 1000), (1001, 1000)], endless()))
+    monkeypatch.setattr(ownership.ctypes, "CDLL", lambda name, use_errno: libc)
+    assert not ownership.group_is_own(1000, 1000)
+    assert read == [] and libc.calls == ["set", "end"]
+    # Nobody else is in the group, and the list does not end.
+    monkeypatch.setattr(ownership, "ACCOUNTS_MAX", 50)
+    libc = FakeLibc(endless())
+    assert not ownership.group_is_own(1000, 1000)
+    assert len(read) == 50 and libc.calls == ["set", "end"]
+    with pytest.raises(OSError) as raised:
+        list(ownership._accounts())
+    assert raised.value.errno == errno.E2BIG
+
+
+def test_a_link_on_the_way_to_the_command_policy_counts(tmp_path, trusted_commands, monkeypatch):
+    """``commands.toml`` is found below ``targets.TARGETS_ROOT``. When that is reached through
+    a link, the folder that holds the link decides where the policy comes from, so it is
+    checked like every other folder on the way."""
+    loose = tmp_path / "loose"
+    loose.mkdir(mode=0o755)
+    (loose / "targets").symlink_to(trusted_commands.parent)
+    monkeypatch.setattr(targets, "TARGETS_ROOT", loose / "targets")
+    target = make_target(tmp_path)
+    assert_used(target)
+    loose.chmod(0o777)
+    found, result = assess(target)
+    assert found == []
+    assert result == gate.Result(
+        "privileged",
+        (
+            gate.COULD_NOT_CLASS,
+            "invalid or missing command policy",
+            fault("commands.toml", loose, OTHERS),
+        ),
+        True,
+    )
 
 
 def test_the_accounts_are_read_as_libc_lays_them_out(tmp_path):

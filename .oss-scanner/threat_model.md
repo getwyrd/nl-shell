@@ -756,7 +756,8 @@ Trusted:
   - a policy file that its group or others can write, or one with an access control list, is not
     used, and neither is one below a folder that they can write, at any depth;
   - a sticky shared folder such as `/tmp` may be above the policy but may not hold it;
-  - a link is followed to the end, and the folder that holds the link counts too;
+  - a link is followed to the end, and the folder that holds the link counts too, also when
+    the link is on the way to the shipped `targets` folder that holds `commands.toml`;
   - a file that is swapped between the check and the read is not used;
   - the result is the one for a missing file (no allowlist match, sensitive locations
     unavailable, decision C for `commands.toml`) and names the file and the failing part of the
@@ -778,7 +779,13 @@ Trusted:
   its one second. The tests hold a patched lookup back and check this, and that the waiting
   thread does not keep the process from exiting. They reach no real directory service. The
   accounts are listed through `ctypes` (`getpwent`), because Python's `pwd.getpwall` keeps
-  the interpreter lock while libc waits and no deadline could hold. Only the write bits, the
+  the interpreter lock while libc waits and no deadline could hold. `getpwent` gives a null
+  pointer at the end of the list and on an error; the gate reads `errno` to tell them apart
+  and takes a list that broke off, or one longer than 65,536 accounts, as a failed lookup.
+  One case it cannot tell apart: glibc leaves `ENOENT` at the ordinary end, and also when a
+  service named in `nsswitch.conf` is not running, so the accounts of a directory service
+  that is down at that moment are not seen. The tests give libc's answers through a
+  stand-in. Only the write bits, the
   owner and an access control list are read, so a mount that maps owners differently, or a file
   system without these semantics, is judged by what `lstat` reports. Where `/` does not belong
   to root in the gate's view (some user-namespace sandboxes), every policy file fails and the

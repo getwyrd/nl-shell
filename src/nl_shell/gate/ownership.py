@@ -30,6 +30,7 @@ import pwd
 import stat
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -91,23 +92,41 @@ class _Passwd(ctypes.Structure):
     )
 
 
-def _accounts() -> list[tuple[int, int]]:
-    """The user ID and the primary group of every account that the user database lists.
+# The most accounts one lookup reads. A user database with more is not read to its end: the
+# lookup fails, and the group counts as one with other members.
+ACCOUNTS_MAX = 1 << 16
+
+
+def _accounts() -> Iterator[tuple[int, int]]:
+    """The user ID and the primary group of each account that the user database lists, one at
+    a time, so a caller that has its answer reads no further.
 
     libc is called through ``ctypes``, which gives up the interpreter lock for each call.
     ``pwd.getpwall`` keeps the lock while libc waits for a directory service: no other thread
     runs then, so no caller could stop waiting at its deadline. ``getpwent`` keeps its place in
-    the process, which is safe because only one worker at a time calls it."""
-    libc = ctypes.CDLL(None)
+    the process, which is safe because only one worker at a time calls it.
+
+    ``getpwent`` gives a null pointer at the end of the list and on an error. ``errno`` tells
+    them apart, so it is cleared before each call. glibc leaves ``ENOENT`` at the ordinary end
+    too (a service of ``nsswitch.conf`` that has no more entries, or is not there), so that
+    value is the end; any other is an error and raises ``OSError``. A list longer than
+    ``ACCOUNTS_MAX`` raises it too. A partial list is never given as the whole one."""
+    libc = ctypes.CDLL(None, use_errno=True)
     libc.getpwent.restype = ctypes.POINTER(_Passwd)
-    found = []
     libc.setpwent()
     try:
-        while entry := libc.getpwent():
-            found.append((entry.contents.pw_uid, entry.contents.pw_gid))
+        for _ in range(ACCOUNTS_MAX):
+            ctypes.set_errno(0)
+            entry = libc.getpwent()
+            if not entry:
+                failed = ctypes.get_errno()
+                if failed not in (0, errno.ENOENT):
+                    raise OSError(failed, "the user database was not read to its end")
+                return
+            yield entry.contents.pw_uid, entry.contents.pw_gid
+        raise OSError(errno.E2BIG, "the user database lists too many accounts")
     finally:
         libc.endpwent()
-    return found
 
 
 def group_is_own(gid: int, user: int) -> bool:
@@ -116,8 +135,14 @@ def group_is_own(gid: int, user: int) -> bool:
     systems give each user such a group and a umask that leaves the user's files writable by
     it. This can take as long as the user database takes: ``own_group`` puts a deadline on it."""
     try:
-        if any(group == gid and uid not in (ROOT, user) for uid, group in _accounts()):
-            return False
+        accounts = _accounts()
+        try:
+            if any(group == gid and uid not in (ROOT, user) for uid, group in accounts):
+                return False
+        finally:
+            close = getattr(accounts, "close", None)
+            if close is not None:
+                close()  # ends the enumeration in libc when the answer came early
         return all(pwd.getpwnam(name).pw_uid in (ROOT, user) for name in grp.getgrgid(gid).gr_mem)
     except (KeyError, OSError):
         return False
