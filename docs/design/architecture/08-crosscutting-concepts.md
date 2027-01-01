@@ -111,6 +111,15 @@ directory, read from outside. The prompt hook also empties bash's table of remem
 paths before every line. The session only reports these values; the gate does not read them yet
 (#192).
 
+The shell's start-up files can leave hooks that run code later, outside every check: a trap, or a
+key bound with `bind -x`. Such a hook is part of the first snapshot, so no later comparison shows
+it, yet it can call a function that a confirmed command redefines. At its first prompt the session
+therefore removes every trap but `EXIT` and every `bind -x` binding, puts the two key sequences of
+a paste back on readline's own functions, and tells the user in one line what it removed. It then
+checks the first snapshot and starts degraded if one of these is still there or could not be read
+(spec `pty-protocol/v1` §1.2). This changes the user's shell inside nl-shell: the traps and
+`bind -x` bindings of `~/.bashrc` do not work there.
+
 Some programs open a shell when they get no command of their own, such as `unshare`, `chroot /mnt` or
 `script`, and `at` queues text for one. The gate treats what they read from stdin as code:
 `echo ls | unshare` is destructive. It also reads the text of a here-string or here-document, so

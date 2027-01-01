@@ -233,6 +233,19 @@ Trusted:
   marks. Rejecting quoted text too is stricter than the policy-gate spec's "outside
   quotes" (policy-gate v1 §1, step 1); it is a superset of that MUST-reject rule, so the
   spec is unchanged, and #12, which has the bash parser, may relax it.
+- **No session counts as healthy while the shell's start-up files have left a hook that
+  can run code later outside the checks** (#150, spec `pty-protocol/v1` §1.2). A trap or a
+  `bind -x` key binding from `~/.bashrc` is part of the baseline, so no later comparison
+  shows it, yet it can call a function a confirmed command redefines. At the first prompt
+  the shell therefore removes every trap but `EXIT` and every `bind -x` binding, puts the
+  two key sequences of a paste (the paste start and the carriage return) back on
+  readline's own functions, and tells the user once, in one line, what it removed:
+  counts and signal names, never the text of a trap or binding. The session then checks
+  the baseline and starts degraded if a trap other than `EXIT` or a `bind -x` binding is
+  still there, if a paste would not be read the stock way, or if the trap list or the key
+  listing is not what `trap` and `bind` print (a builtin that was disabled only while the
+  hooks read with it). A hook set later by a confirmed command changes `H` and degrades
+  the session at that command. What this does not cover is under Known gaps.
 - **No bash is started while the kernel allows TIOCSTI** (spec `pty-protocol/v1` §4.2).
   Otherwise an unprivileged process on the session's terminal could push a command into the
   waiting shell, and it would run with no confirm. `/proc/sys/dev/tty/legacy_tiocsti` must
@@ -761,8 +774,30 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     particular with ISIG off, `Session.interrupt()` (writes `\x03`) no longer interrupts a
     command, so a `run()` without a timeout can hang on a runaway command while the
     session stays healthy (#149). Accepted, see below.
-  - **A trap or `bind -x` binding set by `~/.bashrc`** is in the baseline, yet it can call
-    a function a confirmed command redefines, and run after the snapshot (#150).
+  - **What is left of the start-up files' hooks** (#150). The first prompt removes their
+    traps and `bind -x` bindings and the session checks the baseline (What must hold).
+    Not closed:
+    - the `EXIT` trap is kept. Its code runs when bash exits, also when nl-shell closes
+      the session, and it can call a function a confirmed command redefined. No paste
+      follows it, so it cannot change what a paste runs; what it runs is not gated;
+    - the step and its check are hook code. A function named `builtin`, a loaded builtin
+      or a fake fd-3 record defeats them like the other records (entries above), and the
+      baseline's hook functions are compared with no reference: a start-up file whose own
+      `PROMPT_COMMAND` element wraps `__nls_snap` (to report no trap and set one after
+      every snapshot) still gets a healthy session. The step closes what an ordinary
+      start-up file leaves behind, not a start-up file written against nl-shell;
+    - macros and function bindings on other keys stay, as a paste does not reach them
+      (spec `pty-protocol/v1` §5.4). A binding on a proper prefix of the paste start
+      (`\e[2`) stays too; it does not run while the rest of the paste start follows at
+      once, and a paste is one write;
+    - a removed trap leaves its signal at the default action. If the start-up files had
+      trapped `SIGTERM`, `SIGTSTP`, `SIGTTIN` or `SIGTTOU`, bash no longer ignores it, so
+      `kill -TERM $$` ends the shell; so does a signal the start-up files send
+      themselves and meant to catch. The session then degrades (`exited`);
+    - bash 5.1 to 5.3 crash on `bind -m emacs-ctlx -x …` (and `emacs-meta`) once the last
+      `bind -x` binding under that prefix has been removed, by anyone. After the step
+      removed one, a confirmed command of that form ends the shell, and the session
+      degrades (`exited`).
   - **Typed-ahead input can reach the next command in a narrow race** (#102). Keys typed
     while a command runs are forwarded to it until its `D` record; the prompt hook then
     drains what the command did not read, as its last step before `E`, until 50 ms pass
@@ -870,7 +905,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   listed here until it is closed. Earlier attempts to close #149 are recorded in that
   issue.
 
-  #78 MUST NOT wire the session to confirmed commands until each of #145 and #150 is fixed or a human has accepted it in writing as a known risk for #78; #147, #148 and #149 are accepted above. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+  #78 MUST NOT wire the session to confirmed commands until each of #145 and what is left of #150 (the entry above) is fixed or a human has accepted it in writing as a known risk for #78; #147, #148 and #149 are accepted above. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
 
 ## How to exercise it
 
@@ -880,7 +915,10 @@ the throwaway reference VM (`NL_SHELL_TEST_VM=1`, never on your own machine). Th
 contract and its test vectors are in `docs/design/specs/policy-gate/v1.md`; the PTY
 protocol's in `docs/design/specs/pty-protocol/v1.md`. The session tests
 (`tests/test_session.py`) need only bash (5.1 or later): they start a real bash on a PTY,
-with no VM and no sudo. The terminal-ownership tests (`tests/test_session_terminal.py`,
+with no VM and no sudo. The start-up hook tests (`tests/test_session_startup_hooks.py`)
+do the same with a `~/.bashrc` of their own in the test's temporary HOME: traps and
+`bind -x` bindings that set themselves again while the first prompt removes them, and a
+CHLD trap that disables `trap` or `bind` only while the hooks read with it. The terminal-ownership tests (`tests/test_session_terminal.py`,
 spec §6) do the same with an `os.openpty()` pair as the user's terminal: they type on it
 (Ctrl-C, typed-ahead input, a 200 KB burst), resize it, and check that forwarded input is
 in no result, object or log record, that alternate-screen output is not captured (for a

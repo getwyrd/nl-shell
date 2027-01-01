@@ -502,7 +502,8 @@ def test_snapshot_carries_v1_fields_and_baseline(start_session):
     session, records = start_session()
     baseline = session.baseline
     types = {line[:1] for line in records.for_command(0)}
-    assert set(SNAPSHOT_TYPES) | {b"D", b"E"} == types
+    # The first prompt also sends the start report, C (spec §1.2, #150).
+    assert set(SNAPSHOT_TYPES) | {b"D", b"E", b"C"} == types
     assert baseline.seq == 0
     assert baseline.extdebug == "shopt -u extdebug"
     assert baseline.path == os.environ["PATH"]
@@ -514,6 +515,8 @@ def test_snapshot_carries_v1_fields_and_baseline(start_session):
     assert "LD_PRELOAD unset" in baseline.variables.split("\n")
     result = _run(session, "true")
     assert session.baseline is baseline
+    assert set(SNAPSHOT_TYPES) | {b"S", b"D", b"E"} == {
+        line[:1] for line in records.for_command(1)}
     assert 'declare -- __nls_seq="1"' in result.snapshot.hooks.split("\n")
     assert not result.variables_changed
 

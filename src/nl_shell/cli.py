@@ -104,6 +104,10 @@ def main(
         ).run()
     # The target says which sudo it has, and so how the session's sudo prompt is printed.
     session = Session.start(sudo_implementation=selection.target.sudo_implementation)
+    # What the start took out of the shell that its start-up files had left (#150).
+    notice = getattr(session, "start_notice", None)
+    if notice:
+        _error(f"nl-shell: {notice}")
     try:
         return Repl.interactive(
             status_lines=status_lines,
