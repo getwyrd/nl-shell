@@ -366,6 +366,7 @@ def build(
     background_waiting: bool,
     context: secret_filter.Context | None,
     seeds: secret_filter.SeedSet,
+    on_failure: Callable[[], None] | None = None,
 ) -> tuple[StateItem, ...]:
     """The state items of one request, labelled (see the module docstring).
 
@@ -376,23 +377,38 @@ def build(
     the environment the session's bash was started with. ``inventory`` has ``locales`` and
     ``terminals``. ``background_waiting`` says that background output is buffered; it
     only adds the placeholder. ``context`` and ``seeds`` are what ``secret_filter.check``
-    needs; with ``context`` None every text is withheld."""
+    needs; with ``context`` None every text is withheld.
+
+    ``on_failure`` is called when a text could not be checked: the filter failed for it, or
+    there was nothing to check it with. A text the filter found covered is not a failure.
+    Both leave the same placeholder, but the session log must tell them apart: after a
+    failure the turn gets the omitted record (spec ``session-log/v2`` §4.3)."""
+
+    def failed() -> None:
+        if on_failure is not None:
+            on_failure()
 
     def clean(text: object, kind: str, *, ran: bool = False) -> bool:
         if context is None or not isinstance(text, str):
+            failed()
             return False
         contexts = [context]
         if ran:  # a text of the last command: also under the cwd it was submitted in
             ran_in = last.ran_in if last is not None else None
             if not isinstance(ran_in, str) or not ran_in.startswith("/"):
+                failed()
                 return False
             if ran_in != context.cwd:
                 contexts.append(replace(context, cwd=ran_in))
-        return all(
-            secret_filter.check(text, kind, context=each, seeds=seeds)
-            is secret_filter.Verdict.CLEAN
-            for each in contexts
-        )
+        passed = True
+        for each in contexts:
+            verdict = secret_filter.check(text, kind, context=each, seeds=seeds)
+            if verdict is secret_filter.Verdict.CLEAN:
+                continue
+            passed = False
+            if verdict is not secret_filter.Verdict.COVERED:
+                failed()
+        return passed
 
     items: list[StateItem] = []
     if cwd is not None:

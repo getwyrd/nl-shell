@@ -742,10 +742,19 @@ class Repl:
     def _state_items(self) -> Sequence[StateItem]:
         """The labelled items of the current request, before prompt selection: the
         session's cwd, the last command with its status and output, and the admitted
-        environment (``nl_shell.state_block``). Without a session there are none."""
+        environment (``nl_shell.state_block``). Without a session there are none.
+
+        A text the filter could not check leaves a placeholder like a covered one, and it
+        also marks the turn: its log record is then the omitted one (spec
+        ``session-log/v2`` §4.3)."""
         session = self._session
         if session is None:
             return ()
+        turn = self._turn
+
+        def filter_failed() -> None:
+            turn.filter_failed = True
+
         env, seeds = self._filter_facts(session)
         cwd = self._cwd(session)
         if self._host is None and state_block.env_candidates(env):
@@ -761,6 +770,7 @@ class Repl:
             background_waiting=getattr(session, "background_waiting", False) is True,
             context=self._filter_context(cwd, env),
             seeds=seeds,
+            on_failure=filter_failed,
         )
 
     def _propose(self, request: str, *, staged: bool = False) -> str:

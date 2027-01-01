@@ -265,7 +265,9 @@ Trusted:
   record's context is the state block of that turn's request as it was sent, and the
   filter is asked with the session's home, its cwd at the start of the turn, the target's
   sensitive locations and the session's seed set. A turn whose command output the filter
-  could not scrub, and a turn that cannot be checked (no session, no readable cwd, no
+  could not scrub, a turn in which the filter failed for a text of the state block (the
+  placeholder it leaves is the same as for a covered text, so the state block reports the
+  failure apart), and a turn that cannot be checked (no session, no readable cwd, no
   target), get the omitted record. What answers a confirm is not logged, only how long it
   took (`confirm_ms`). When the writer fails, the REPL says once, in one escaped and
   bounded line, that the session is no longer logged, and the session goes on; it does not

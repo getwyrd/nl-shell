@@ -484,7 +484,8 @@ metadata-only v2 form above, not a missing record.
   at the start of the turn and the target's sensitive locations, which is what that
   state block was built with. The seed set is the session's, with what this turn's output
   added. A scrub failure on the output of the turn's command makes that turn's record an
-  omitted one. Without a session, a readable cwd or a target there is nothing to check a
+  omitted one, and so does a filter failure on a text of the state block of the turn's
+  request; a text that is only covered does not. Without a session, a readable cwd or a target there is nothing to check a
   text against, so the record is omitted; the shipped CLI starts no bash yet (#266), so
   today it writes omitted records only. When the writer fails, the REPL says once that
   the session is no longer logged and goes on. No config key or flag turns the log off.

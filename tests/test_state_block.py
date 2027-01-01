@@ -790,6 +790,50 @@ def test_kept_output_says_when_the_filter_did_not_clear_it():
     assert state_block.Output(text="tail\n", cut=True).filter_failed is False
 
 
+def test_build_says_when_a_text_could_not_be_checked():
+    """What the session log needs to know of a request's state (#18): a text the filter
+    could not check is a failure of the turn, a text it found covered is not. Both leave
+    the same placeholder."""
+    secret_filter, _, _ = _filter()
+    from nl_shell import state_block
+
+    def failures(last=None, cwd=CWD, context="default", env=None):
+        calls = []
+        items = state_block.build(
+            cwd=cwd, last=last, env=env, inventory=INVENTORY, background_waiting=False,
+            context=_context(cwd) if context == "default" else context, seeds=_seeds(),
+            on_failure=lambda: calls.append(1),
+        )
+        return len(calls), [item.text for item in items]
+
+    def ran(command, output=state_block.Output(), ran_in=CWD):
+        return state_block.LastCommand(command, True, 0, output, ran_in)
+
+    assert failures(ran("make", state_block.Output(text="x.c:3: error\n")))[0] == 0
+    assert failures(env=ENV)[0] == 0
+    # Covered: a credential in the command, a private path in the output, a private cwd.
+    count, texts = failures(ran("export API_KEY=invented-typed-key"))
+    assert count == 0 and COMMAND_WITHHELD in texts
+    count, texts = failures(ran("ls", state_block.Output(text="/home/example/other/x.c\n")))
+    assert count == 0 and OUTPUT_UNCLEARED in texts
+    assert failures(cwd="/home/example/.ssh") == (0, [CWD_WITHHELD])
+    # Not checked: a byte the filter cannot render, a cwd it cannot take, a command whose
+    # place of submission is not known, and no context at all.
+    count, texts = failures(ran("echo bad\x0ebyte"))
+    assert count == 1 and COMMAND_WITHHELD in texts
+    count, texts = failures(ran("ls", state_block.Output(text="bad\x0ebyte\n")))
+    assert count == 1 and OUTPUT_UNCLEARED in texts
+    assert failures(cwd="/home/example/a\nb")[0] == 1
+    assert failures(ran("make", ran_in=None))[0] == 1
+    assert failures(ran("make", ran_in="/home/example/a\nb"))[0] == 1
+    assert failures(ran("make"), context=None)[0] == 2  # the cwd and the command
+    # Without the callback the items are the same.
+    plain = state_block.build(
+        cwd=CWD, last=ran("echo bad\x0ebyte"), env=None, inventory=INVENTORY,
+        background_waiting=False, context=_context(), seeds=_seeds())
+    assert [item.text for item in plain] == failures(ran("echo bad\x0ebyte"))[1]
+
+
 def test_every_item_of_the_block_has_a_session_log_kind():
     """The kind a session-log record gives each state item (#18; spec session-log/v2
     §2.6). A placeholder has the kind of the item it stands for."""
