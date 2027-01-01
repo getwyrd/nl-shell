@@ -683,6 +683,19 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - **Loadable builtins and shadowing functions.** A builtin loaded with `enable -f` and
     a function named `builtin`, `command`, `local` or `return` are left to the gate: such
     commands are class `session-altering` (ADR-0013 §2; ADR-0024).
+  - **Session state the snapshot does not show.** The gate's facts about a line hold for
+    a new shell (bashwalker's precondition, ADR-0029). Spec `policy-gate/v1` §7.8 lists
+    every item of that precondition and what covers it in the session (ADR-0031). The v1
+    snapshot does not cover 17 of the 60 rows: the bash release, the options `keyword`,
+    `interactive_comments` and `posix`, the compatibility level, the command hash table,
+    `EXECIGNORE`, `auto_resume`, a builtin loaded with `enable -f`, the exported
+    environment outside `V` (`LD_AUDIT`), the working directory, and the translation of
+    `$"…"`. After a confirmed line changed one of these, a later line can do something
+    other than what the gate reads: after `hash -p /tmp/x ls`, the line `ls` runs
+    `/tmp/x` and no field differs. Each such row makes a line at least `mutating`, reason
+    "session state not proven", so the live-session step (#192) MUST NOT return
+    `read-only` until the rows are covered. The gap is latent today: that step raises
+    every line (`gate/live.py`).
   - **`~/.bashrc` or `~/.inputrc` edited by a command** takes effect at the next session
     restart, which takes a new baseline from it (#134).
   - **`ptrace_scope = 0`** lets any process of the user attach to bash and change it
