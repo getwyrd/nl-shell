@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
+from typing import NamedTuple
 
 from nl_shell import targets
 from nl_shell.gate import parse, rules
@@ -88,24 +89,37 @@ def _decode(contents: bytes) -> Allowlist:
     return MappingProxyType({name: _entry(entry) for name, entry in doc.items()})
 
 
+def read_file(target: targets.Target | None, name: str) -> bytes | None:
+    """The bytes of the file ``name`` in the folder of the selected target. None when the file is
+    missing, unreadable, too large or outside that folder, and when the folder cannot be trusted
+    to be the target's."""
+    # A relative folder would make the working directory choose the policy.
+    if target is None or not target.folder.is_absolute():
+        return None
+    try:
+        folder = target.folder.resolve(strict=True)
+        path = (folder / name).resolve(strict=True)
+        # The folder may have become a link since then: to another target, or out of the root.
+        if folder != target.folder.parent.resolve(strict=True) / target.id:
+            return None
+        if not path.is_relative_to(folder) or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            contents = stream.read(MAX_BYTES + 1)
+        return contents if len(contents) <= MAX_BYTES else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def load(target: targets.Target | None) -> Allowlist:
     """The allowlist of the selected target, or ``EMPTY`` when it has none that can be used. Only
     ``allowlist.toml`` is read: ``targets.load`` validated the rest when the target was selected."""
-    # A relative folder would make the working directory choose the policy.
-    if target is None or not target.folder.is_absolute():
+    contents = read_file(target, ALLOWLIST_FILE)
+    if contents is None:
         return EMPTY
     try:
-        folder = target.folder.resolve(strict=True)
-        path = (folder / ALLOWLIST_FILE).resolve(strict=True)
-        # The folder may have become a link since then: to another target, or out of the root.
-        if folder != target.folder.parent.resolve(strict=True) / target.id:
-            return EMPTY
-        if not path.is_relative_to(folder) or not path.is_file():
-            return EMPTY
-        with path.open("rb") as stream:
-            contents = stream.read(MAX_BYTES + 1)
-        return _decode(contents) if len(contents) <= MAX_BYTES else EMPTY
-    except (OSError, ValueError, RuntimeError):
+        return _decode(contents)
+    except (ValueError, RuntimeError):
         return EMPTY
 
 
@@ -122,6 +136,25 @@ def _entry_for(invocation: Invocation, policy: rules.Policy, allowed: Allowlist)
     return (name, allowed[name]) if name in allowed else None
 
 
+class Shape(NamedTuple):
+    """One command read by the grammar of its entry."""
+
+    entry: Entry
+    # Each option with its value, or None for a flag.
+    options: list
+    operands: list[Word]
+
+
+def shape(invocation: Invocation, policy: rules.Policy, allowed: Allowlist) -> Shape | None:
+    """The entry of a command and its argv as ``assess`` reads it, fitting or not. None for a
+    command without an entry."""
+    found = _entry_for(invocation, policy, allowed)
+    if found is None:
+        return None
+    opts, operands, _ = rules.read_shape(invocation, policy, found[1].options)
+    return Shape(found[1], opts, operands)
+
+
 def _shape_faults(entry: Entry, operands: list[Word]) -> list[str]:
     """What the operands alone hold against the entry."""
     if entry.subcommands is not None:
@@ -134,7 +167,8 @@ def _shape_faults(entry: Entry, operands: list[Word]) -> list[str]:
     return []
 
 
-def _names_stdin(word: Word) -> bool:
+def names_stdin(word: Word) -> bool:
+    """Whether the operand names the command's own stdin (``STDIN_NAMES``), not a file."""
     text = word.text
     if text.startswith("/"):
         text = posixpath.normpath("/" + text.lstrip("/"))
@@ -159,7 +193,7 @@ def _stdin_fault(
     """Why this ``stdin`` entry may wait for the keyboard (§2). An explicit stdin operand beside a
     file is not §2's rule. It only costs the command its candidacy. ``values``: the operands that
     may be something else (``_may_be_values``)."""
-    named = [w for w in operands if _names_stdin(w)]
+    named = [w for w in operands if names_stdin(w)]
     beside_file = len(named) < len(operands)
     if beside_file and not named:
         return None
