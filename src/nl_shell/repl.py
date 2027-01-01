@@ -14,7 +14,7 @@ from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
-from nl_shell.session import CommandRefused, SessionError
+from nl_shell.session import Approval, CommandRefused, SessionError
 
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
@@ -87,10 +87,15 @@ class Authorization:
 
     A privileged assessment must also provide the protected terminal path. The
     classification-only gate must not be wrapped as complete authority.
+
+    ``pam_prompt`` says the command runs ``su`` or ``pkexec``, which ask with PAM's
+    prompt (ADR-0015 point 1). The gate's result does not name the program, so the
+    authority that holds the gate's walk says it.
     """
 
     assessment: confirm.Assessment
     terminal: Terminal | None = None
+    pam_prompt: bool = False
 
 
 class Authority(Protocol):
@@ -119,6 +124,11 @@ class Decision:
     session: Session | None = None
     snapshot: Snapshot | None = None
     terminal: Terminal | None = None
+    # The authority's own verdict for ``source``, before the model's label could raise its
+    # class (``assessment`` holds the raised one), and whether it said the command asks
+    # with PAM's prompt. None without execution authority.
+    gated: gate.Result | None = None
+    pam_prompt: bool = False
 
     @property
     def rejected(self) -> bool:
@@ -141,6 +151,17 @@ class Decision:
             and self.current
             and (self.assessment.verdict.cls != "privileged" or self.terminal is not None)
         )
+
+
+def _handoff(decision: Decision) -> dict[str, Approval]:
+    """What the session is told about a command the gate classed privileged: the gate's
+    own result, bound to the text it was given for (ADR-0015 point 1). The session lets a
+    privilege prompt start sudo passthrough only with it. A class that only the model's
+    label raised to privileged hands over nothing, and neither does any other class."""
+    gated = decision.gated
+    if isinstance(gated, gate.Result) and gated.cls == "privileged" and not gated.rejected:
+        return {"approval": Approval(decision.source, gated, pam_prompt=decision.pam_prompt)}
+    return {}
 
 
 class Repl:
@@ -265,7 +286,13 @@ class Repl:
                         assessment, verdict=replace(verdict, cls=label)
                     )
                 return Decision(
-                    source, assessment, session, snapshot, authorization.terminal
+                    source,
+                    assessment,
+                    session,
+                    snapshot,
+                    authorization.terminal,
+                    gated=verdict,
+                    pam_prompt=getattr(authorization, "pam_prompt", False) is True,
                 )
         assessment = confirm.Assessment(
             gate.classify(source, origin=origin, label=label, target_id=self._target_id)
@@ -361,7 +388,7 @@ class Repl:
         ):
             return AUTHORITY_UNAVAILABLE
         try:
-            result = session.run(approved, terminal=decision.terminal)
+            result = session.run(approved, terminal=decision.terminal, **_handoff(decision))
         except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
             return "Command submission did not complete."
         if not result.ran:
