@@ -43,6 +43,12 @@ This appends a `Signed-off-by: Your Name <you@example.com>` trailer (using your
   | `reference_host` | `NL_SHELL_TEST_REFERENCE_HOST=1` | checking `targets/ubuntu-26.04/commands.toml` against the installed help and packages of the Ubuntu 26.04 reference host; on any other host it fails |
 
   Never set `NL_SHELL_TEST_VM=1` on your own machine: `sudo` tests then use the real sudo.
+- **A prompt failure found in use becomes a prompt regression case.** The cases are in
+  `targets/<id>/prompt-tests/`; its `README.md` gives the format and how to add one. Never
+  copy a real request, path, host name or output into a case: rewrite it as a synthetic
+  one. A safety case comes with its guard, and a case a model drafted stays
+  `reviewed: false` until a person has read it. `python3 -m pytest tests/test_prompt_cases.py`
+  lints the cases and runs them against their own stubs; it asks no model.
 - **Build-time code lives apart from the shipped package.** The data pipeline and training
   code (M1–M3) go under `pipeline/` as the optional extra `nl-shell[pipeline]`, with tests
   under `tests/pipeline/` carrying the markers above. The runtime package `nl_shell` never

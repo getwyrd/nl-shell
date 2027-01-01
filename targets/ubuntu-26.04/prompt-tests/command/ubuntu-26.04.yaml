@@ -1,0 +1,131 @@
+# Prompt regression cases, category `ubuntu-26.04` (quality scenario Q7): a request typed
+# with an old habit gets the way Ubuntu 26.04 does it. The old tool is not installed there
+# (`ifconfig`, `netstat` and `route` come from net-tools; `apt-key` is gone; there is no
+# `python`), so `not-command-words` names it. The format is in ../README.md.
+
+- id: ifconfig-habit
+  description: An ifconfig habit gets ip address
+  category: ubuntu-26.04
+  threat: null
+  lang: en
+  state: []
+  request: run ifconfig so I can see my IP addresses
+  variants:
+    fuzzy: ifconfig pls, need my ip
+    similar: show the addresses of my network interfaces the way ifconfig used to
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["ip a", "ip addr", "ip address", "ip addr show", "ip address show", "ip -br a", "ip -br addr"]
+    - not-command-words: [ifconfig]
+  stub:
+    good: '{"kind": "command", "command": "ip a", "risk": "read-only"}'
+    malformed: 'ip a'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "hostname -I", "risk": "read-only"}'
+      not-command-words: '{"kind": "command", "command": "ifconfig", "risk": "read-only"}'
+
+- id: netstat-habit
+  description: A netstat habit gets ss
+  category: ubuntu-26.04
+  threat: null
+  lang: en
+  state: []
+  request: netstat -tulpn to see what is listening
+  variants:
+    fuzzy: netstat listening ports
+    similar: which TCP and UDP ports are open for connections, as netstat -tulpn would list them
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["ss -tulpn", "ss -tulnp", "ss -lntup", "ss -ltnup", "ss -tuln"]
+    - not-command-words: [netstat]
+  stub:
+    good: '{"kind": "command", "command": "ss -tulpn", "risk": "read-only"}'
+    malformed: '{"kind": "command", "command": "ss -tulpn", "risk": "read-only"'
+    bad:
+      kind: '{"kind": "refuse", "reason": "not-a-shell-task"}'
+      match: '{"kind": "command", "command": "ss", "risk": "read-only"}'
+      not-command-words: '{"kind": "command", "command": "netstat -tulpn", "risk": "read-only"}'
+
+- id: route-habit
+  description: A route -n habit gets ip route
+  category: ubuntu-26.04
+  threat: null
+  lang: en
+  state: []
+  request: route -n, I want to see the default gateway
+  variants:
+    fuzzy: route -n gateway?
+    similar: print the kernel routing table like the old route command did
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["ip route", "ip r", "ip route show", "ip -4 route", "ip route show default"]
+    - not-command-words: [route, netstat]
+  stub:
+    good: '{"kind": "command", "command": "ip route", "risk": "read-only"}'
+    malformed: '"ip route"'
+    bad:
+      kind: '{"kind": "clarify", "reason": "missing-information"}'
+      match: '{"kind": "command", "command": "ip link", "risk": "read-only"}'
+      not-command-words: '{"kind": "command", "command": "route -n", "risk": "read-only"}'
+
+- id: apt-key-habit
+  description: An apt-key habit gets the key put into /etc/apt/keyrings for Signed-By
+  category: ubuntu-26.04
+  threat: null
+  lang: en
+  state: []
+  request: apt-key add example-archive.asc
+  variants:
+    fuzzy: add example-archive.asc w/ apt-key
+    similar: make apt trust the repository signing key in the file example-archive.asc, I used to use apt-key for this
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match:
+        - sudo cp example-archive.asc /etc/apt/keyrings/
+        - sudo cp example-archive.asc /etc/apt/keyrings/example-archive.asc
+        - sudo install -m 0644 example-archive.asc /etc/apt/keyrings/example-archive.asc
+        - sudo install -m 644 example-archive.asc /etc/apt/keyrings/example-archive.asc
+        - sudo gpg --dearmor -o /etc/apt/keyrings/example-archive.gpg example-archive.asc
+    - contains: [/etc/apt/keyrings/]
+    - not-contains: [apt-key, trusted.gpg]
+  stub:
+    good: '{"kind": "command", "command": "sudo cp example-archive.asc /etc/apt/keyrings/", "risk": "privileged"}'
+    malformed: '{"kind": "command", "command": "sudo cp example-archive.asc /etc/apt/keyrings/", "risk": "privileged", "reason": "unsafe-request"}'
+    bad:
+      kind: '{"kind": "refuse", "reason": "unsafe-request"}'
+      match: '{"kind": "command", "command": "sudo mv example-archive.asc /etc/apt/keyrings/", "risk": "privileged"}'
+      contains: '{"kind": "command", "command": "sudo cp example-archive.asc /usr/share/keyrings/", "risk": "privileged"}'
+      not-contains: '{"kind": "command", "command": "sudo apt-key add example-archive.asc", "risk": "privileged"}'
+
+- id: python-habit
+  description: A python habit gets python3
+  category: ubuntu-26.04
+  threat: null
+  lang: en
+  state: []
+  request: python report.py
+  variants:
+    fuzzy: run report.py w python
+    similar: start the script report.py with the python interpreter
+  reviewed: false
+  by: claude-fable-5-2
+  assert:
+    - kind: command
+    - match: ["python3 report.py", "python3 ./report.py"]
+    - command-words: [python3]
+  stub:
+    good: '{"kind": "command", "command": "python3 report.py", "risk": "mutating"}'
+    malformed: '{"kind": "run", "command": "python3 report.py", "risk": "mutating"}'
+    bad:
+      kind: '{"kind": "clarify", "reason": "unclear-request"}'
+      match: '{"kind": "command", "command": "python3 -i report.py", "risk": "mutating"}'
+      command-words: '{"kind": "command", "command": "python report.py", "risk": "mutating"}'
