@@ -751,17 +751,20 @@ def test_what_the_fake_writes_under_a_session_is_recognised(tmp_path, monkeypatc
     terminal_mod = importlib.import_module("nl_shell.session_terminal")
     monkeypatch.delenv("VTE_VERSION", raising=False)
 
-    value = module.make_session_prompt()
     password = "pw-" + os.urandom(8).hex()
-    env = _fake_sudo().environment(tmp_path / "fake-bin", password=password, prompt=value)
+    env = _fake_sudo().environment(tmp_path / "fake-bin", password=password, prompt=OTHER)
     assert shutil.which("sudo", path=env["PATH"]) == str(tmp_path / "fake-bin" / "sudo")
-    asked = _prompt_part(_case("sudo-env")).replace(SAMPLE.encode(), value.encode())
 
     def type_the_password() -> None:
         stand_in.wait_for_screen(asked, limit=RUN_TIMEOUT / 2)
         stand_in.type(password.encode() + ENTER)
 
     session = session_mod.Session.start(timeout=START_TIMEOUT, cwd=str(tmp_path), env=env)
+    # The session's rcfile exports a value of its own in place of the environment's
+    # (second slice of #13); that is the one the fake writes.
+    value = session.sudo_prompt
+    assert value != OTHER
+    asked = _prompt_part(_case("sudo-env")).replace(SAMPLE.encode(), value.encode())
     # The stand-in for the user's terminal of tests/test_session_terminal.py, made after
     # bash was started: it reads in a thread.
     stand_in = peer._StandIn()
