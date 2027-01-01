@@ -13,6 +13,14 @@ process. A protocol violation puts the session in degraded mode (§4.2) until
 ``nl_shell.session_terminal``); the REPL is later work (#78). The prompt rule reads Linux
 ``/proc``.
 
+At its first prompt the shell removes what its start-up files left that could run code
+later outside nl-shell's checks (§1.2, #150): every trap but EXIT and every ``bind -x``
+key binding; it also puts Enter and the paste start back on readline's own functions.
+``Session.start_notice`` says in one line what was removed. The session then checks the
+baseline, and starts degraded if a hook is still there, if the trap list or the key
+listing is not what ``trap`` and ``bind`` print, or if a paste would not be read the stock
+way (``_start_hooks``).
+
 The rcfile exports a ``SUDO_PROMPT`` value chosen for this start (ADR-0015 point 2,
 ``Session.sudo_prompt``). ``run(…, approval=…)`` takes the gate's result for exactly the
 command text; only for a ``privileged`` one can a privilege prompt in the output start
@@ -88,16 +96,23 @@ __all__ = [
 # `__nls_seq` must equal the D record's number (pty_protocol.expected_hooks).
 HOOK_STATE_VARS = (
     "__nls_c",
+    "__nls_clear",
     "__nls_done",
     "__nls_ea",
     "__nls_enc",
+    "__nls_first",
+    "__nls_k",
+    "__nls_keys",
     "__nls_n",
+    "__nls_new",
     "__nls_pre",
     "__nls_ps",
+    "__nls_r",
     "__nls_ret",
     "__nls_seq",
     "__nls_snap",
     "__nls_st",
+    "__nls_t",
     "__nls_user_pc",
     "__nls_v",
 )
@@ -133,6 +148,28 @@ HOOK_BUILTINS = (
 # The readline keymaps whose bindings H lists (`emacs` and `vi` are other names for
 # `emacs-standard` and `vi-command`).
 _KEYMAPS = "emacs-standard emacs-meta emacs-ctlx vi-command vi-insert"
+
+# The keymaps whose `bind -x` bindings H lists (`bind -X`). bash keeps the commands of
+# emacs-meta and emacs-ctlx inside emacs-standard's table and lists them there with their
+# full key sequence. Asked for one of the two by name it lists that keymap's macros
+# instead, once the last `bind -x` binding under the prefix has been removed (bash 5.1 to
+# 5.3), so those two are not asked.
+_COMMAND_KEYMAPS = "emacs-standard vi-command vi-insert"
+
+# The keymap readline reads a paste in, by editing mode (`set -o` line in H): in emacs
+# mode the current keymap, which must be emacs-standard (`bind -v` line in H); in vi mode
+# vi-insert, which readline goes to at the start of every line. And the two key sequences
+# of a paste that readline looks up there: the carriage return after the paste end and the
+# paste start. Every byte between them is taken as text (spec §5).
+_PASTE_KEYMAP = {"set -o emacs": "emacs-standard", "set -o vi": "vi-insert"}
+_PASTE_KEYMAPS = " ".join(_PASTE_KEYMAP.values())
+_EMACS_KEYMAP_LINE = "set keymap emacs"
+_PASTE_KEYS = ('"\\C-m": accept-line', '"\\e[200~": bracketed-paste-begin')
+_PASTE_KEY_STARTS = tuple(line.split(":")[0][:-1] for line in _PASTE_KEYS)
+
+# What the first prompt resets with `trap -`: every trap but EXIT, by name or number, so
+# no trap text has to be read to find them.
+_CLEARED_TRAPS = "DEBUG RETURN ERR " + " ".join(str(number) for number in range(1, 65))
 
 # The pager and loader variables of policy-gate v1 §7.5, reported in V.
 _V_VARS = (
@@ -181,12 +218,30 @@ _N_EXEMPT = "PWD OLDPWD"
 #   still could, and unless PS4's value holds no `$`, backtick or backslash, as
 #   `enable -n eval` stops the sentinel), the disabled hook builtins, readline on/off and its mode, its
 #   variables except history-size, the key bindings of the five keymaps, and history
-#   expansion. Every `$( … )` in the hooks keeps stderr, so a failing builtin never yields a
+#   expansion. The key bindings come first in H (`__nls_keys`), each part under a heading
+#   line of the hook's own, so `_key_listing` can tell by place what a line is.
+#   Every `$( … )` in the hooks keeps stderr, so a failing builtin never yields a
 #   baseline-matching empty value. If a hook function's first `\builtin set` fails (`set`
 #   or `builtin` disabled) it returns, so no record is written: after a command the prompt
 #   rule fires, at start no baseline arrives and `Session.start` raises (a plain `return`:
 #   with `builtin` disabled `\builtin return` would fail too, and every later `\builtin`
 #   would run bash's command-not-found handler).
+# - the first prompt removes what the start-up files left that can run code later (spec
+#   §1.2, #150). It runs once (`__nls_new`, and only if `__nls_done` got as far as D 0:
+#   with `set` disabled nothing is written, as before), after the user's PROMPT_COMMAND
+#   elements (a prompt framework sets its DEBUG trap there) and before the first snapshot,
+#   so the baseline shows the result and `_start_hooks` checks it. The traps are read and reset at
+#   the top level of the PROMPT_COMMAND element: inside a function bash hides DEBUG, RETURN
+#   and ERR, and undoes a `trap - DEBUG` at the function's return. They are reset by name
+#   and number (`_CLEARED_TRAPS`), never from the listed text. A trap of the start-up
+#   files can run between these steps (DEBUG before each of them, CHLD after each
+#   `$( … )`), but after `trap -` none is left to run. `__nls_clear` then writes the start
+#   report (C: the key listing and the traps as they were), removes every `bind -x`
+#   binding that `bind -X` lists (the key sequence is the first quoted word of a line,
+#   and `\"` inside it is not its end), and binds `\C-m` and `\e[200~` to readline's own
+#   functions in the two keymaps a paste can be read in. Its steps are the hooks' usual
+#   words: `\builtin`, stderr kept, a failure ignored (`|| \builtin :`), because the
+#   baseline is what counts, not the step's own status.
 # - `SUDO_PROMPT` is exported after ~/.bashrc with this start's value (ADR-0015 point 2;
 #   `_spawn` puts it in). It is not in H: sudo-rs prints it inside its own wrapper, and the
 #   session looks for exactly that. If the export fails (~/.bashrc made the name readonly)
@@ -228,6 +283,7 @@ __nls_ea=$(shopt -p expand_aliases); shopt -u expand_aliases
 __nls_user_pc=()
 if declare -p PROMPT_COMMAND >/dev/null 2>&1; then __nls_user_pc=("${PROMPT_COMMAND[@]}"); fi
 __nls_seq=-1 __nls_st=0 __nls_ps=() __nls_v= __nls_c= __nls_n=0 __nls_pre=
+__nls_t= __nls_k= __nls_r= __nls_new=1
 PS0='$(\\builtin printf "S %s\\n" "$((__nls_seq + 1))" >&3)'
 __nls_ret() { \builtin return "$1"; }
 __nls_enc() {
@@ -240,6 +296,52 @@ __nls_enc() {
     __nls_v=${__nls_v//$'\r'/'\r'}
     \builtin printf '%s %s\n' "$1" "$__nls_v" >&3
   )
+}
+__nls_first() { [[ ${__nls_new-} == 1 && ${__nls_seq-} == 0 ]]; }
+__nls_keys() {
+  for __nls_c in """
+    + _COMMAND_KEYMAPS
+    + r"""; do
+    \builtin printf 'bind -x in %s:\n' "$__nls_c"
+    \builtin bind -m "$__nls_c" -X
+  done
+  for __nls_c in """
+    + _KEYMAPS
+    + r"""; do
+    \builtin printf 'keys in %s:\n' "$__nls_c"
+    \builtin bind -m "$__nls_c" -p
+    \builtin bind -m "$__nls_c" -s
+  done
+}
+__nls_clear() {
+  __nls_v=$(\__nls_keys 2>&1) || \builtin :
+  __nls_enc C "$__nls_v"$'\n'"traps:"$'\n'"$__nls_t" @NLS_FIELD_LIMIT@
+  for __nls_c in """
+    + _COMMAND_KEYMAPS
+    + r"""; do
+    __nls_v=$(\builtin bind -m "$__nls_c" -X 2>&1) || \builtin :
+    while [[ $__nls_v == \"* ]]; do
+      __nls_r=${__nls_v%%$'\n'*} __nls_k=
+      __nls_r=${__nls_r#\"}
+      while [[ $__nls_r == *\"* ]]; do
+        __nls_n=${__nls_r%%\"*}
+        __nls_r=${__nls_r#*\"}
+        __nls_k+=$__nls_n
+        __nls_n=${__nls_n##*[!\\]}
+        if ((${#__nls_n} % 2 == 0)); then break; fi
+        __nls_k+=\"
+      done
+      \builtin bind -m "$__nls_c" -r "$__nls_k" || \builtin :
+      if [[ $__nls_v == *$'\n'* ]]; then __nls_v=${__nls_v#*$'\n'}; else __nls_v=; fi
+    done
+  done
+  for __nls_c in """
+    + _PASTE_KEYMAPS
+    + r"""; do
+    \builtin bind -m "$__nls_c" '"\C-m": accept-line' || \builtin :
+    \builtin bind -m "$__nls_c" '"\e[200~": bracketed-paste-begin' || \builtin :
+  done
+  __nls_v= __nls_c= __nls_n=0 __nls_t= __nls_k= __nls_r= __nls_new=
 }
 __nls_done() {
   \builtin set -- "$?" "${PIPESTATUS[@]}" || return
@@ -273,6 +375,7 @@ __nls_snap() {
   done
   __nls_v=$(\builtin trap -p EXIT 2>&1) __nls_c=
   __nls_enc H "$( {
+    \__nls_keys
     [[ $__nls_v == "trap -- "* ]] || __nls_v=
     __nls_c=${1#"$__nls_v"}
     \builtin printf 'traps but EXIT:\n%s\n' "${__nls_c#$'\n'}"
@@ -286,8 +389,8 @@ __nls_snap() {
     + r"""; do
       \builtin declare -p "$__nls_c" 2>&1 || \builtin printf '%s unset\n' "$__nls_c"
     done
-    \builtin declare -f __nls_done __nls_snap __nls_enc __nls_ret
-    \builtin declare -pF __nls_done __nls_snap __nls_enc __nls_ret
+    \builtin declare -f __nls_done __nls_snap __nls_enc __nls_ret __nls_first __nls_keys __nls_clear
+    \builtin declare -pF __nls_done __nls_snap __nls_enc __nls_ret __nls_first __nls_keys __nls_clear
     for __nls_c in """
     + " ".join(f"'{name}'" for name in HOOK_BUILTINS)
     + r"""; do
@@ -297,13 +400,6 @@ __nls_snap() {
     __nls_c=${__nls_v#*$'\n'set history-size }
     __nls_v=${__nls_v/$'\n'"set history-size ${__nls_c%%$'\n'*}"$'\n'/$'\n'}
     \builtin printf '%s\n' "$__nls_v"
-    for __nls_c in """
-    + _KEYMAPS
-    + r"""; do
-      \builtin bind -m "$__nls_c" -p
-      \builtin bind -m "$__nls_c" -s
-      \builtin bind -m "$__nls_c" -X
-    done
   } 2>&1 )"
   __nls_enc V "$(
     for __nls_c in """
@@ -360,7 +456,9 @@ __nls_snap() {
   if [[ $- == *h* ]]; then \builtin hash -r || \builtin :; fi
 }
 \builtin unset PROMPT_COMMAND
-PROMPT_COMMAND=('' '\__nls_done; \__nls_snap "$(\builtin trap -p 2>&1)"')
+PROMPT_COMMAND=('' '\__nls_done; \__nls_first && __nls_t=$(\builtin trap -p 2>&1) && \builtin trap - """
+    + _CLEARED_TRAPS
+    + r""" && \__nls_clear; \__nls_snap "$(\builtin trap -p 2>&1)"')
 builtin eval "$__nls_ea"; builtin unset __nls_ea
 """
 ).replace("@NLS_TOO_LONG@", FIELD_TOO_LONG).replace("@NLS_FIELD_LIMIT@", str(FIELD_LIMIT))
@@ -475,6 +573,22 @@ _PS4_SAFE = r'declare -\S*r\S* PS4(="[^"$`\\]*")?'
 # One line of B (`enable -n`). With `enable` disabled B holds bash's error text instead,
 # which never matches.
 _DISABLED_LINE = r"enable -n (\S+)"
+
+# The start checks on traps and key bindings (spec §1.2, #150). A trap as `trap -p` prints
+# it: the text in single quotes, a quote inside written `'\\''`, then bash's name for the
+# signal. The text is never kept or shown.
+_TRAP_ENTRY = re.compile(r"trap -- '(?:[^']|'\\'')*' ([A-Z][A-Z0-9+-]{0,19})(?:\n|\Z)")
+_EXIT_TRAP = "EXIT"
+
+# The heading lines of the key listing `__nls_keys` prints, and the line after it in `H`
+# and in the start report.
+_COMMANDS_LINE = "bind -x in {}:"
+_KEYS_LINE = "keys in {}:"
+_H_TRAPS_LINE = "traps but EXIT:"
+_REPORT_TRAPS_LINE = "traps:"
+
+# At most this many signal names are written out in a reason or in the start notice.
+_NAMES_SHOWN = 8
 
 _TERMIOS_FIELDS = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
 
@@ -815,6 +929,7 @@ class Session:
         self.tiocsti_path = tiocsti_path
         self._sudo_implementation = sudo_implementation or ""
         self._sudo_prompt: str | None = None  # this start's SUDO_PROMPT value
+        self._start_notice: str | None = None  # what this start removed (start_notice)
         self._env = dict(os.environ if env is None else env)
         if self._env.get("TERM", "dumb") == "dumb":
             # Readline turns bracketed paste off on a dumb terminal (§5.1 needs it).
@@ -894,6 +1009,7 @@ class Session:
         self._ctl_open = False
         self._prompt_termios = self._fds = None
         self._sudo_prompt = None
+        self._start_notice = None
         self._remove_rcfile()
 
     def __enter__(self) -> "Session":
@@ -972,6 +1088,7 @@ class Session:
         rcfile could not take back (spec §3)."""
         baseline = self._tracker.baseline
         assert baseline is not None
+        self._start_notice = _start_notice(self._tracker.start_report)
         lines = baseline.hooks.split("\n")
         unpinned = sorted(
             name[len(_UNPINNED) :] for name in baseline.functions if name in _UNPINNED_NAMES
@@ -1017,6 +1134,8 @@ class Session:
                 + " (disabled with enable -n?): a later change to the session could go"
                 " unseen"
             )
+        elif reason := _start_hooks(baseline, self._tracker.start_report):
+            self._tracker.degrade(reason)
 
     def _remove_rcfile(self) -> None:
         if self._rcdir is not None:
@@ -1049,6 +1168,16 @@ class Session:
     @property
     def snapshot(self) -> Snapshot | None:
         return self._tracker.snapshot
+
+    @property
+    def start_notice(self) -> str | None:
+        """One line for the user, or None: what this start took out of the shell that the
+        start-up files (``~/.bashrc``, what it sources, the system bashrc) had left there.
+        These are the traps other than ``EXIT`` and the ``bind -x`` key bindings, which
+        could run code outside the session's checks, and a changed binding of the two keys
+        of a paste (spec §1.2). It gives counts and bash's signal names, never the text of
+        a trap or a binding, which is untrusted. New at every start and restart."""
+        return self._start_notice
 
     @property
     def submitted(self) -> bool:
@@ -1834,6 +1963,188 @@ def _blind_builtins(baseline: Snapshot) -> list[str]:
     if "__nls_snap" not in baseline.functions:
         blind.add("compgen")
     return sorted(blind.intersection(HOOK_BUILTINS))
+
+
+def _key_listing(lines: list[str]) -> tuple[dict[str, list[str]], dict[str, list[str]], int] | None:
+    """Read the key listing that ``__nls_keys`` prints, at the start of ``lines``: the
+    ``bind -X`` lines (the ``bind -x`` bindings) of each keymap that has a table of them,
+    the ``bind -p`` and ``bind -s`` lines (functions and macros) of each keymap, and the
+    index of the first line after the listing. None if the lines do not have exactly that
+    form.
+
+    Only the place in the text says what a line is, so the form is strict: the headings
+    come from the hook, every line of a binding starts with ``"`` (readline writes control
+    characters inside a binding as escapes, so one binding is one line), a function
+    without a key is a ``#`` line, and ``bind -p`` starts with an empty line. A message of
+    a failed ``bind`` fits none of these."""
+    commands: dict[str, list[str]] = {}
+    keys: dict[str, list[str]] = {}
+    at = 0
+    for name in _COMMAND_KEYMAPS.split():
+        if lines[at : at + 1] != [_COMMANDS_LINE.format(name)]:
+            return None
+        at += 1
+        commands[name] = []
+        while lines[at : at + 1] and lines[at].startswith('"'):
+            commands[name].append(lines[at])
+            at += 1
+    for name in _KEYMAPS.split():
+        if lines[at : at + 1] != [_KEYS_LINE.format(name)]:
+            return None
+        at += 1
+        keys[name] = []
+        while lines[at : at + 1] and (not lines[at] or lines[at].startswith(('"', "#"))):
+            keys[name].append(lines[at])
+            at += 1
+    return commands, keys, at
+
+
+def _trap_names(listing: str) -> list[str] | None:
+    """bash's names of the signals that have a trap in ``listing`` (``trap -p`` output),
+    in its order; None if the text is not a list of traps as ``trap -p`` prints it, as
+    when the builtin was disabled while it was read."""
+    names = []
+    at = 0
+    while at < len(listing):
+        entry = _TRAP_ENTRY.match(listing, at)
+        if entry is None:
+            return None
+        names.append(entry[1])
+        at = entry.end()
+    return names
+
+
+def _paste_keys_changed(keys: dict[str, list[str]]) -> bool:
+    """Whether the carriage return or the paste start is not on readline's own function
+    in one of the two keymaps a paste can be read in; ``keys`` is the second part of
+    :func:`_key_listing`. This is what the first prompt puts back."""
+    return any(key not in keys[name] for name in _PASTE_KEYMAPS.split() for key in _PASTE_KEYS)
+
+
+def _paste_keys_stock(lines: list[str]) -> bool:
+    """Whether a keymap's bindings (``lines``) leave a paste alone: the carriage return and
+    the paste start are bound to readline's own functions, and no other binding is on a key
+    sequence that starts with one of the two. A longer sequence would make the key a
+    prefix: ``"\\e[200~e"`` bound to a macro runs it for every paste that starts with
+    ``e``. (bash 5.2 then lists the key itself as ``"\\e[200~\\000"``.)"""
+    found = sorted(line for line in lines if line.startswith(_PASTE_KEY_STARTS))
+    return found == sorted(_PASTE_KEYS)
+
+
+def _shown(names: list[str]) -> str:
+    """``names`` for a message: the first ``_NAMES_SHOWN``, and how many more."""
+    shown = ", ".join(names[:_NAMES_SHOWN])
+    if len(names) > _NAMES_SHOWN:
+        shown += f" and {len(names) - _NAMES_SHOWN} more"
+    return shown
+
+
+def _start_hooks(baseline: Snapshot, report: str | None) -> str | None:
+    """Why the session must not start healthy, or None: what the baseline shows of the
+    traps and the key bindings after the first prompt's clearing step (spec §1.2).
+
+    The reading is checked, not only its result: ``T`` must have the form of ``trap -p``
+    output and ``H`` must start with a key listing in the hook's own form, so a builtin
+    that failed while it was read (and was enabled again before ``B`` was taken) never
+    passes as "nothing there"."""
+    traps = _trap_names(baseline.traps)
+    if traps is None or traps.count(_EXIT_TRAP) > 1:
+        return (
+            "the trap list read at start is not a list of traps (was 'trap' disabled or"
+            " replaced while it was read?), so a trap could run code unseen"
+        )
+    left = [name for name in traps if name != _EXIT_TRAP]
+    if left:
+        return (
+            f"a trap other than EXIT is still set after start-up ({_shown(left)}): it"
+            " could run code after the snapshot, outside nl-shell's checks"
+        )
+    lines = baseline.hooks.split("\n")
+    editing = [line for line in lines if line in _PASTE_KEYMAP]
+    if len(editing) != 1:
+        return (
+            "line editing (readline) is off after start-up, or its mode cannot be read,"
+            " so a paste would not be read as one piece of text"
+        )
+    listing = _key_listing(lines)
+    if listing is None or lines[listing[2] : listing[2] + 1] != [_H_TRAPS_LINE]:
+        return (
+            "the key bindings read at start are not a list of bindings (was 'bind'"
+            " disabled or replaced while it was read?), so a binding could run code"
+            " unseen"
+        )
+    commands, keys, _ = listing
+    bound = [name for name, lines_ in commands.items() if lines_]
+    if bound:
+        return (
+            "a bind -x key binding is still set after start-up (keymap "
+            + ", ".join(bound)
+            + "): it could run code outside nl-shell's checks"
+        )
+    keymap = _PASTE_KEYMAP[editing[0]]
+    current = [line for line in lines[listing[2] :] if line.startswith("set keymap ")]
+    if keymap == "emacs-standard" and current != [_EMACS_KEYMAP_LINE]:
+        return (
+            "readline's current keymap after start-up is not emacs-standard (set keymap),"
+            " so a paste would be read with other key bindings"
+        )
+    if not _paste_keys_stock(keys[keymap]):
+        return (
+            "the paste start (\\e[200~) or the carriage return (\\C-m) is not bound to"
+            " readline's bracketed-paste-begin and accept-line alone in keymap "
+            + keymap
+            + " (a longer key sequence that starts with one of them counts too), so a"
+            " paste would not run exactly the confirmed bytes"
+        )
+    if report is None:
+        return (
+            "the first prompt did not report what it removed (no C record), so the step"
+            " that removes the traps and bind -x key bindings of the shell's start-up"
+            " files did not run as written"
+        )
+    return None
+
+
+def _start_notice(report: str | None) -> str | None:
+    """The line for ``Session.start_notice`` from the start report (``C``): what the
+    shell's start-up files had left and the first prompt removed. It counts, and names
+    signals by bash's own names; no text of a trap or a binding is in it."""
+    if report is None:
+        return None
+    lines = report.split("\n")
+    listing = _key_listing(lines)
+    traps = None
+    if listing is not None and lines[listing[2] : listing[2] + 1] == [_REPORT_TRAPS_LINE]:
+        traps = _trap_names("\n".join(lines[listing[2] + 1 :]))
+    if listing is None or traps is None:
+        return (
+            "reset the traps and the bind -x key bindings that the shell's start-up files"
+            " had left; what was there could not be listed"
+        )
+    commands, keys, _ = listing
+    removed = []
+    names = [name for name in traps if name != _EXIT_TRAP]
+    if names:
+        removed.append(
+            f"{len(names)} trap{'s' if len(names) != 1 else ''} ({_shown(names)})"
+        )
+    bound = sum(len(lines_) for lines_ in commands.values())
+    if bound:
+        removed.append(f"{bound} bind -x key binding{'s' if bound != 1 else ''}")
+    parts = []
+    if removed:
+        parts.append(
+            "removed "
+            + " and ".join(removed)
+            + " set by the shell's start-up files: such hooks can run code outside"
+            " nl-shell's checks"
+        )
+    if _paste_keys_changed(keys):
+        parts.append(
+            "put Enter and the paste start back on readline's own functions, so that a"
+            " paste runs exactly what was confirmed"
+        )
+    return "; ".join(parts) or None
 
 
 def _read_cwd(link: str) -> str | None:

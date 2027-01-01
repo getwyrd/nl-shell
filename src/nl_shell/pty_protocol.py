@@ -35,7 +35,11 @@ FIELD_MASKED = b"<the session's sudo prompt>"
 # The variables O reports as set or unset, in this order (policy-gate v1 §7.8 rows 30, 49
 # and 56). Unset means `declare -p` finds no variable of that name at all.
 STATE_VARIABLES = ("BASH_COMPAT", "EXECIGNORE", "auto_resume")
-KNOWN_TYPES = frozenset(("S", "D", "E") + SNAPSHOT_TYPES)
+
+# The start report (§1.2, §2): written once, at the first prompt, before the first
+# snapshot's records. It is not part of a snapshot.
+START_REPORT = "C"
+KNOWN_TYPES = frozenset(("S", "D", "E", START_REPORT) + SNAPSHOT_TYPES)
 
 # At most 18 digits: int() raises past 4300, and a malformed record must degrade (§4.2).
 _NUM = r"\d{1,18}"
@@ -181,7 +185,7 @@ def parse_record(line: bytes) -> Record:
     pattern = _NUMERIC.get(rtype)
     if pattern is not None and not pattern.fullmatch(fields):
         raise ProtocolError(f"malformed {rtype} record: {text[:80]!r}")
-    if rtype in SNAPSHOT_TYPES and rtype != "J":
+    if rtype == START_REPORT or (rtype in SNAPSHOT_TYPES and rtype != "J"):
         decode_field(fields)  # validates the escapes
     return Record(rtype, fields)
 
@@ -270,6 +274,11 @@ class ProtocolTracker:
     Each snapshot carries ``state`` (:class:`ShellState`): what ``O`` proves, whether ``N``
     equals the baseline's, and the outside readings, compared with the baseline's.
 
+    ``start_report`` is the text of the ``C`` record (§1.2, §2): what the first prompt
+    found before it removed the start-up files' traps and ``bind -x`` bindings. It is
+    accepted once, among the records of the first snapshot; anywhere else it is a record
+    out of order. The tracker does not require it: the session does (``_start_hooks``).
+
     ``command_over`` answers what §6.2 asks about the command in flight: its ``D`` came, or
     the channel broke (closed, or a malformed or out-of-order record), so that a ``D`` can no
     longer be recognised. It is kept up to date in degraded mode too, as a session can
@@ -291,6 +300,8 @@ class ProtocolTracker:
         self.seq = 0  # sequence number of the last finished command
         self.baseline: Snapshot | None = None
         self.snapshot: Snapshot | None = None
+        # The text of the start report (`C`), None if bash sent none.
+        self.start_report: str | None = None
         self.done: Done | None = None
         self.started = False  # an `S` came for the command in flight
         self.command_over = False
@@ -394,6 +405,14 @@ class ProtocolTracker:
                 return None  # the next line of the same multi-line command
             return self._out_of_order(rtype, f"while waiting for 'D {nxt}'")
         # Phase.SNAPSHOT
+        if rtype == START_REPORT:
+            # Only in the first snapshot, and once: later it is a record out of order.
+            if self.baseline is not None:
+                return self._out_of_order(rtype, "after the first snapshot")
+            if self.start_report is not None:
+                return self._out_of_order(rtype, "twice")
+            self.start_report = decode_field(record.fields)
+            return None
         if rtype in SNAPSHOT_TYPES:
             if rtype in self._fields:
                 return self._out_of_order(rtype, "twice in one snapshot")

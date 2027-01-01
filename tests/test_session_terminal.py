@@ -1997,6 +1997,10 @@ def _read_the_pty_late(monkeypatch) -> None:
             return False  # bash may be exiting: not a zombie yet, its /proc files unreadable
 
     def read_pty(self):
+        # Nothing is read from the control channel either while this waits, so the hook
+        # gets to the prompt only if its whole snapshot fits in the pipe. The default
+        # 64 KiB is too small once H and a large environment (N) add up to more.
+        fcntl.fcntl(self._ctl, fcntl.F_SETPIPE_SZ, 1 << 20)
         deadline = time.monotonic() + 5.0
         while _state(self) != "Z" and not waiting_for_key(self):
             assert time.monotonic() < deadline, "bash neither waits for a key nor exited"
