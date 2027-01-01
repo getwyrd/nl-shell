@@ -1,0 +1,6 @@
+# Test policy, not reviewed for use. It has every key of spec policy-gate/v1 §8, with fewer
+# entries than targets/ubuntu-26.04/sensitive.toml.
+
+paths = ["~/.ssh", "~/.aws", "~/.netrc", "/etc/shadow", "/etc/sudoers.d"]
+names = ["*.pem", "id_*", ".env", ".env.*", "credentials*"]
+env_dumpers = ["env", "printenv", "set", "declare -p", "export -p"]

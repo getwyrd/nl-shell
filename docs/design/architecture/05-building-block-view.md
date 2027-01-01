@@ -68,7 +68,9 @@ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
 `inventory.toml`, `sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus
 `sudo-pty-vectors.toml`, the privilege prompts captured on the reference VM (#24), which
-only tests read. The gate reads the reviewed system directories and the directory symlinks
+only tests read, and `reference-vm.toml`, the installer hash and package set that
+`scripts/reference_vm.py` builds that VM from (#22, [runbook](../../reference-vm.md)),
+which nl-shell never reads. The gate reads the reviewed system directories and the directory symlinks
 that lead to them from `commands.toml`. `inventory.toml` is output of
 `scripts/harvest_inventory.py` to compare that data with; the gate does not read it.
 Targets are not packaged yet (#48, #50).
@@ -84,8 +86,11 @@ Targets are not packaged yet (#48, #50).
   `sensitive.toml` and, with authority, `allowlist.toml`. On a mismatched named target,
   every command must need confirmation. These integrations are not built.
   Built for assessment only: a caller that passes the selected target gets its
-  `allowlist.toml` compared, and a match still needs confirmation (#198). The REPL
-  does not pass it yet. Loading `gate-vectors.toml` is built for conformance tests.
+  `allowlist.toml` compared, and a match still needs confirmation (#198). With the
+  session's cwd and home it also gets the target's `sensitive.toml` and the operand
+  file types checked: a sensitive read is raised and labelled `secret`, and nothing
+  acts on the label yet (#190). The REPL passes none of these yet. Loading
+  `gate-vectors.toml` is built for conformance tests.
 - **Reader module (built, not yet wired into the REPL):** Loads
   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
 - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;
@@ -119,4 +124,5 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
 | `nl_shell.secret_filter` | Secret filter (ADR-0030 §2 and §3): masks credentials and private paths in captured output, and checks a text before it is logged | built library; nothing calls it yet (state block #11, session log #18) |
+| `nl_shell.sudo_prompt` | The session's sudo prompt value, the detector that takes a privilege prompt line out of PTY output, and the passthrough rules for one command: what of its output may be captured (ADR-0015 points 1, 2 and 4) | built; used by the session for a command the gate classed privileged (#13). `sudo -k` and the warm cache (point 6) and the root-shell case (point 5) are planned |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |
