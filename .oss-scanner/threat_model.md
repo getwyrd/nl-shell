@@ -642,7 +642,16 @@ Trusted:
   user database is patched), and a policy that is root's alone. A group that others can write
   through is accepted when the user database shows no other account in it. That holds the
   members the database can list: a directory service that does not enumerate its users, or a
-  group password, is not seen. The answer is kept for one second. Only the write bits, the
+  group password, is not seen. The answer is kept for one second. The gate waits at most
+  100 ms for it and asks in a worker thread, so a directory service that is slow or down
+  cannot hold a command. Until it answers in time, the group counts as one with other members
+  and the policy file as missing: every command needs a confirm, and is decision C when the
+  file is `commands.toml`. While a lookup hangs, no second one is started. An answer that
+  comes late changes no result that was already given and serves later calls only within
+  its one second. The tests hold a patched lookup back and check this, and that the waiting
+  thread does not keep the process from exiting. They reach no real directory service. The
+  accounts are listed through `ctypes` (`getpwent`), because Python's `pwd.getpwall` keeps
+  the interpreter lock while libc waits and no deadline could hold. Only the write bits, the
   owner and an access control list are read, so a mount that maps owners differently, or a file
   system without these semantics, is judged by what `lstat` reports. Where `/` does not belong
   to root in the gate's view (some user-namespace sandboxes), every policy file fails and the

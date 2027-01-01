@@ -13,15 +13,22 @@ file is compared with it. Nothing but the policy file is opened.
 
 The check also reports whether the file and everything above it belongs to root alone
 (``Report.root_only``). Only such a policy can let a command run without a confirm.
+
+Whether a group has other members is a question to the user database, which may be a directory
+service that is slow or down. A worker thread asks it, never two at a time, and a call waits
+for the answer for at most ``LOOKUP_SECONDS``. Without an answer the group counts as one with
+other members.
 """
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import grp
 import os
 import pwd
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -30,9 +37,14 @@ ROOT = 0
 # The kernel follows at most this many links in one path.
 MAX_LINKS = 40
 NOT_ROOTS = "policy files are not root's alone"
+NO_ANSWER = "the user database did not answer in time"
 
-# How long an answer about a group's members is kept.
+# How long an answer about a group's members is kept, counted from when it was asked for.
 GROUP_SECONDS = 1.0
+# How long a call waits for that answer. The gate runs for every command; a lookup in local
+# files takes about 0.1 ms, and a directory service that needs longer must not hold a command.
+LOOKUP_SECONDS = 0.1
+WORKER = "nl-shell-group-lookup"
 
 _ACL = "system.posix_acl_access"
 _GROUPS_KEPT = 64
@@ -68,29 +80,111 @@ def _user() -> int:
     return os.geteuid()
 
 
+class _Passwd(ctypes.Structure):
+    """The head of libc's ``struct passwd`` on Linux. Nothing behind the group ID is read."""
+
+    _fields_ = (
+        ("pw_name", ctypes.c_char_p),
+        ("pw_passwd", ctypes.c_char_p),
+        ("pw_uid", ctypes.c_uint32),
+        ("pw_gid", ctypes.c_uint32),
+    )
+
+
+def _accounts() -> list[tuple[int, int]]:
+    """The user ID and the primary group of every account that the user database lists.
+
+    libc is called through ``ctypes``, which gives up the interpreter lock for each call.
+    ``pwd.getpwall`` keeps the lock while libc waits for a directory service: no other thread
+    runs then, so no caller could stop waiting at its deadline. ``getpwent`` keeps its place in
+    the process, which is safe because only one worker at a time calls it."""
+    libc = ctypes.CDLL(None)
+    libc.getpwent.restype = ctypes.POINTER(_Passwd)
+    found = []
+    libc.setpwent()
+    try:
+        while entry := libc.getpwent():
+            found.append((entry.contents.pw_uid, entry.contents.pw_gid))
+    finally:
+        libc.endpwent()
+    return found
+
+
 def group_is_own(gid: int, user: int) -> bool:
     """Whether every account in the group is root or ``user``: each account that has it as its
     primary group, and each member the group database lists. False when a lookup fails. Many
     systems give each user such a group and a umask that leaves the user's files writable by
-    it."""
+    it. This can take as long as the user database takes: ``own_group`` puts a deadline on it."""
     try:
-        if any(a.pw_gid == gid and a.pw_uid not in (ROOT, user) for a in pwd.getpwall()):
+        if any(group == gid and uid not in (ROOT, user) for uid, group in _accounts()):
             return False
         return all(pwd.getpwnam(name).pw_uid in (ROOT, user) for name in grp.getgrgid(gid).gr_mem)
     except (KeyError, OSError):
         return False
 
 
-def own_group(gid: int, user: int) -> bool:
-    """``group_is_own``, asked at most once in ``GROUP_SECONDS`` for one group: the lookup reads
-    the whole user database, and the gate runs for every command."""
-    now = time.monotonic()
-    known = _groups.get((gid, user))
-    if known is None or now >= known[0]:
+class _Question:
+    """One lookup for a worker, and when it was asked for."""
+
+    def __init__(self, gid: int, user: int, asked: float) -> None:
+        self.key = (gid, user)
+        self.asked = asked
+        self.answer = False
+        self.answered = threading.Event()
+
+
+# Guards `_groups` and `_open`.
+_lock = threading.Lock()
+# The question whose worker has not ended. While there is one, no other worker is started.
+_open: _Question | None = None
+
+
+def _look_up(question: _Question) -> None:
+    """The worker for one question. It is a daemon thread and gives up the interpreter lock
+    while it waits in libc, so a lookup that never ends does not keep the process from exiting.
+    It ends with its lookup: a thread that stayed would make every later start of a bash
+    session a fork in a process with several threads.
+
+    The answer is kept with the time the question was asked. One that comes after its caller
+    stopped waiting therefore serves later calls for what is left of ``GROUP_SECONDS`` and no
+    longer, as if it had come in time."""
+    global _open
+    try:
+        question.answer = group_is_own(*question.key)
+    except Exception:  # not proven; the next question must still find no worker left
+        question.answer = False
+    with _lock:
         if len(_groups) >= _GROUPS_KEPT:
             _groups.clear()
-        known = _groups[gid, user] = (now + GROUP_SECONDS, group_is_own(gid, user))
-    return known[1]
+        _groups[question.key] = (question.asked + GROUP_SECONDS, question.answer)
+        _open = None
+    question.answered.set()
+
+
+def own_group(gid: int, user: int) -> bool | None:
+    """``group_is_own``, asked at most once in ``GROUP_SECONDS`` for one group and waited for
+    no longer than ``LOOKUP_SECONDS``: the lookup reads the whole user database, and the gate
+    runs for every command.
+
+    None when the user database has not answered: the deadline of this call passed, or the
+    worker of an earlier call has not ended. Then no second worker is started and nothing is
+    waited for, so a database that hangs costs one deadline, not one for every command."""
+    global _open
+    now = time.monotonic()
+    with _lock:
+        known = _groups.get((gid, user))
+        if known is not None and now < known[0]:
+            return known[1]
+        if _open is not None:
+            return None
+        question = _Question(gid, user, now)
+        # The worker cannot end before the lock is free, so it finds `_open` set.
+        threading.Thread(target=_look_up, args=(question,), name=WORKER, daemon=True).start()
+        _open = question
+    # The clock is read again: an answer that came after the deadline is not this call's.
+    if question.answered.wait(LOOKUP_SECONDS) and time.monotonic() < now + LOOKUP_SECONDS:
+        return question.answer
+    return None
 
 
 def _has_acl(path: str) -> bool:
@@ -120,7 +214,10 @@ def _judge(status: os.stat_result, where: str, user: int) -> bool:
         return True
     if mode & stat.S_IWOTH:
         raise Untrusted(f"{where} is writable by others")
-    if not own_group(status.st_gid, user) or _has_acl(where):
+    own = own_group(status.st_gid, user)
+    if own is None:
+        raise Untrusted(f"{where} is writable by its group and {NO_ANSWER}")
+    if not own or _has_acl(where):
         raise Untrusted(f"{where} is writable by its group")
     return False
 

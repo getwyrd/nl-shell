@@ -10,7 +10,8 @@ Three things cannot be built without root, so the tests put them in by a patch:
 - a file of another user: ``os.geteuid`` is patched, so that the test's own files are the
   other user's;
 - a group with other members: ``shared_groups`` answers for the user database, so that no test
-  depends on this host's accounts or on the developer's umask;
+  depends on this host's accounts or on the developer's umask. ``database`` stands in for it
+  below the shipped ``own_group`` and can hold its answer back;
 - a policy that is root's alone: ``_root_alone`` is patched in the one test that needs it.
 
 ``commands.toml`` always comes from ``targets.TARGETS_ROOT``. ``trusted_commands`` points that at
@@ -23,6 +24,10 @@ import os
 import re
 import shutil
 import struct
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -44,6 +49,11 @@ CONTEXT = "file assessment context unavailable"
 UNAVAILABLE = "sensitive locations unavailable"
 NOT_ROOTS = "policy files are not root's alone"
 GROUP = "is writable by its group"
+NO_ANSWER = GROUP + " and the user database did not answer in time"
+# How much longer than the deadline a call may take on a busy host.
+MARGIN = 0.5
+# How long a lookup that no test lets go is held. A test that fails must end too.
+HELD = 5.0
 OTHERS = "is writable by others"
 ANOTHER = "belongs to another user"
 
@@ -443,7 +453,9 @@ def test_a_group_is_the_users_own_only_when_nobody_else_is_in_it(monkeypatch):
     def by_name(name):
         return {a.pw_name: a for a in accounts}[name]
 
-    monkeypatch.setattr(ownership.pwd, "getpwall", lambda: list(accounts))
+    # `pwd.getpwall` keeps the interpreter lock while libc waits, so no deadline could hold.
+    monkeypatch.setattr(ownership.pwd, "getpwall", mock.Mock(side_effect=AssertionError))
+    monkeypatch.setattr(ownership, "_accounts", lambda: [(a.pw_uid, a.pw_gid) for a in accounts])
     monkeypatch.setattr(ownership.pwd, "getpwnam", by_name)
     monkeypatch.setattr(ownership.grp, "getgrgid", lambda gid: Group(groups[gid]))
     answers = {gid: ownership.group_is_own(gid, 1000) for gid in (*groups, 99)}
@@ -452,8 +464,30 @@ def test_a_group_is_the_users_own_only_when_nobody_else_is_in_it(monkeypatch):
     assert answers == {1000: True, 1001: False, 50: True, 51: False, 52: False, 0: True, 99: False}
     accounts.append(Account("twin", 1002, 1000))
     assert not ownership.group_is_own(1000, 1000)
-    monkeypatch.setattr(ownership.pwd, "getpwall", mock.Mock(side_effect=OSError))
+    monkeypatch.setattr(ownership, "_accounts", mock.Mock(side_effect=OSError))
     assert not ownership.group_is_own(50, 1000)
+
+
+def test_the_accounts_are_read_as_libc_lays_them_out(tmp_path):
+    """``_Passwd`` against libc's own reader of a passwd file. No host database is read."""
+    import ctypes
+
+    from nl_shell.gate import ownership
+
+    listing = tmp_path / "passwd"
+    listing.write_text("me:x:1000:1001:Me,,,:/home/me:/bin/bash\nyou:x:4294967294:65534::/:/sh\n")
+    libc = ctypes.CDLL(None)
+    libc.fopen.restype = ctypes.c_void_p
+    libc.fgetpwent.restype = ctypes.POINTER(ownership._Passwd)
+    libc.fgetpwent.argtypes = libc.fclose.argtypes = [ctypes.c_void_p]
+    stream = libc.fopen(os.fsencode(listing), b"r")
+    try:
+        found = []
+        while entry := libc.fgetpwent(stream):
+            found.append((entry.contents.pw_name, entry.contents.pw_uid, entry.contents.pw_gid))
+    finally:
+        libc.fclose(stream)
+    assert found == [(b"me", 1000, 1001), (b"you", 4294967294, 65534)]
 
 
 def test_the_user_database_is_not_read_for_every_command(monkeypatch, shared_groups):
@@ -463,6 +497,7 @@ def test_the_user_database_is_not_read_for_every_command(monkeypatch, shared_gro
     clock = [100.0]
     monkeypatch.setattr(ownership, "own_group", shared_groups.real)
     monkeypatch.setattr(ownership, "_groups", {})
+    monkeypatch.setattr(ownership, "LOOKUP_SECONDS", HELD)  # the deadline has its own tests
     monkeypatch.setattr(ownership, "group_is_own", lambda gid, user: asked.append(gid) or True)
     monkeypatch.setattr(ownership.time, "monotonic", lambda: clock[0])
     for _ in range(5):
@@ -474,6 +509,160 @@ def test_the_user_database_is_not_read_for_every_command(monkeypatch, shared_gro
     for gid in range(1000):
         ownership.own_group(gid, 1000)
     assert len(ownership._groups) <= ownership._GROUPS_KEPT < 1000
+
+
+class Database:
+    """A user database for the shipped ``own_group``. It answers ``answer`` at once, or when the
+    test lets it go after ``hold``."""
+
+    def __init__(self):
+        self.asked: list[int] = []
+        self.answer = True
+        self.go = threading.Event()
+        self.go.set()
+
+    def __call__(self, gid, user):
+        self.asked.append(gid)
+        self.go.wait(HELD)
+        return self.answer
+
+    def hold(self):
+        self.go.clear()
+
+    def let_go(self):
+        """Let the lookup end, and wait until its worker has kept the answer and is gone."""
+        self.go.set()
+        for worker in workers():
+            worker.join(HELD)
+        assert not workers()
+
+
+@pytest.fixture
+def database(monkeypatch, shared_groups):
+    from nl_shell.gate import ownership
+
+    found = Database()
+    monkeypatch.setattr(ownership, "own_group", shared_groups.real)
+    monkeypatch.setattr(ownership, "_groups", {})
+    monkeypatch.setattr(ownership, "group_is_own", found)
+    yield found
+    found.let_go()
+
+
+def workers():
+    from nl_shell.gate import ownership
+
+    return [thread for thread in threading.enumerate() if thread.name == ownership.WORKER]
+
+
+def timed(call, *args):
+    start = time.monotonic()
+    return call(*args), time.monotonic() - start
+
+
+def group_writable_target(tmp_path):
+    target = make_target(tmp_path)
+    path = target.folder / "allowlist.toml"
+    path.chmod(0o664)
+    return target, path
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_user_database_that_answers_in_time_is_believed(tmp_path, database, own):
+    target, path = group_writable_target(tmp_path)
+    database.answer = own
+    if own:
+        assert_used(target)
+    else:
+        assert_not_used(target, fault("allowlist.toml", path, GROUP))
+    assert database.asked == [path.stat().st_gid]
+    database.let_go()  # no thread is left behind
+
+
+def test_a_user_database_that_does_not_answer_holds_no_command(tmp_path, database):
+    from nl_shell.gate import ownership
+
+    target, path = group_writable_target(tmp_path)
+    unproven = gate.Result("mutating", (NA, fault("allowlist.toml", path, NO_ANSWER)), False)
+    database.hold()
+    (found, result), took = timed(assess, target)
+    assert (found, result) == ([], unproven)
+    assert ownership.LOOKUP_SECONDS <= took < ownership.LOOKUP_SECONDS + MARGIN
+    assert len(workers()) == 1
+    # While that lookup hangs, the next command does not wait, and no second worker is started.
+    (found, result), took = timed(assess, target)
+    assert (found, result) == ([], unproven)
+    assert took < ownership.LOOKUP_SECONDS
+    assert len(workers()) == 1 and database.asked == [path.stat().st_gid]
+    # Once it has ended, the database is believed again.
+    database.let_go()
+    assert_used(target)
+
+
+def test_an_answer_that_comes_late_serves_later_calls_only(monkeypatch, database):
+    from nl_shell.gate import ownership
+
+    clock = [100.0]
+    monkeypatch.setattr(ownership.time, "monotonic", lambda: clock[0])
+    database.hold()
+    assert ownership.own_group(7, 1000) is None
+    database.let_go()
+    # It is kept from when it was asked for, and for that group and user only.
+    assert ownership._groups == {(7, 1000): (100.0 + ownership.GROUP_SECONDS, True)}
+    clock[0] += ownership.GROUP_SECONDS / 2
+    assert ownership.own_group(7, 1000) is True and database.asked == [7]
+    # One that comes when that time is over is not used: the database is asked again.
+    clock[0] = 200.0
+    database.hold()
+    assert ownership.own_group(7, 1000) is None
+    clock[0] += ownership.GROUP_SECONDS
+    database.let_go()
+    assert ownership.own_group(7, 1000) is True and database.asked == [7, 7, 7]
+
+
+def test_an_answer_at_the_deadline_is_not_this_calls(monkeypatch, database):
+    from nl_shell.gate import ownership
+
+    clock = [100.0]
+
+    def slow(gid, user):
+        clock[0] += ownership.LOOKUP_SECONDS
+        return True
+
+    monkeypatch.setattr(ownership.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ownership, "group_is_own", slow)
+    assert ownership.own_group(7, 1000) is None
+
+
+def test_a_lookup_that_fails_is_no_proof_and_blocks_no_later_one(monkeypatch, database):
+    from nl_shell.gate import ownership
+
+    monkeypatch.setattr(ownership, "group_is_own", mock.Mock(side_effect=RuntimeError))
+    assert ownership.own_group(7, 1000) is False
+    monkeypatch.setattr(ownership, "group_is_own", database)
+    assert ownership.own_group(8, 1000) is True
+
+
+def test_a_lookup_that_hangs_in_libc_does_not_keep_the_process():
+    """The worker waits in ``read`` as it would in a call to the user database: inside libc,
+    without the interpreter lock."""
+    code = """if True:
+        import os
+        from nl_shell.gate import ownership
+
+        end, _ = os.pipe()
+        ownership.group_is_own = lambda gid, user: bool(os.read(end, 1))
+        print(ownership.own_group(7, 1000), ownership._open is not None)
+    """
+    source = Path(gate.__file__).resolve().parents[2]
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=HELD,
+        env={**os.environ, "PYTHONPATH": str(source)},
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "None True\n", "")
 
 
 def test_the_check_reads_metadata_of_the_path_only(tmp_path, monkeypatch):
