@@ -874,6 +874,35 @@ def test_a_stopped_check_sends_nothing_more(serve):
     assert fake.gets() == ["/health"], "a check was sent after the stop"
 
 
+@pytest.mark.parametrize("unix", [True, False])
+def test_a_check_stopped_while_it_connects_sends_no_request(serve, monkeypatch, unix):
+    """The REPL ends while the check is still connecting (a slow name lookup, a TLS
+    handshake): the connection may open, and no request goes over it."""
+    stop = threading.Event()
+    fake = serve(answer(), {"/health": 200, "/v1/models": 200}, unix=unix)
+    backend = client(fake)
+    real_connection = backend._connection
+    connected = []
+
+    def connection(exchange):
+        conn, base = real_connection(exchange)
+        real_connect = conn.connect
+
+        def connect():
+            real_connect()
+            connected.append(True)
+            stop.set()  # the REPL ends right after the connection is up
+
+        monkeypatch.setattr(conn, "connect", connect)
+        return conn, base
+
+    monkeypatch.setattr(backend, "_connection", connection)
+    assert backend.healthy(stop) is False
+    assert connected == [True]
+    time.sleep(0.05)  # a request that was sent would have reached the fake by now
+    assert fake.gets() == [], "a request was sent after the stop"
+
+
 def test_a_check_that_stalls_ends_at_the_deadline(serve):
     fake = serve(answer(), {"/health": silent})
     began = time.monotonic()

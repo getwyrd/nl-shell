@@ -708,6 +708,10 @@ class TeacherClient:
         conn, base = self._connection(exchange)
         try:
             conn.connect()
+            # A name lookup, a connect or a TLS handshake can take the whole deadline.
+            # The REPL may have ended meanwhile: then nothing is sent.
+            if stop is not None and stop.is_set():
+                raise TransportError("the check was stopped")
             exchange.arm()
             conn.request(
                 "GET", base + path, headers={"Accept": "application/json", "Connection": "close"}
