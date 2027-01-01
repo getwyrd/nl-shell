@@ -1,10 +1,11 @@
 # Policy-gate conformance vectors for the ubuntu-26.04 target
 # (docs/design/specs/policy-gate/v1.md, Conformance). Loaded by nl_shell.gate.vectors.
 #
-# This file holds the rows landed so far: shell-layer and command-layer rows, and rows 19 and
-# 20, which need the caller to pass this target for its allowlist. It is not the complete set
-# the spec's Conformance section asks for; it becomes complete only when #192 (live-session
-# resolution) lands.
+# This file holds the rows landed so far: shell-layer and command-layer rows, and rows 19, 20,
+# 53 and 54, which need the caller to pass this target for its allowlist. It is not the
+# complete set the spec's Conformance section asks for; it becomes complete only when #192
+# (live-session resolution) lands. The rows that expect read-only wait for it, and so do rows
+# 1, 2, 3, 5, 6 and 41, which #192 restates for the shipped allowlist (spec, Conformance).
 #
 # Keys: command, origin ("proposal" | "typed"), rejected; class (required unless
 # rejected, absent when rejected); optional reason (a substring some reason must
@@ -166,6 +167,14 @@ class = "mutating"
 reason = "not allowlisted"
 
 [[vector]]
+row = 28
+command = "systemctl status ssh"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "not allowlisted"
+
+[[vector]]
 row = 29
 command = "systemctl stop ssh"
 origin = "typed"
@@ -188,6 +197,47 @@ origin = "typed"
 rejected = false
 class = "session-altering"
 reason = "session builtin"
+
+# The terminal rule: explicit stdin beside a file, and operands that are text (#12).
+[[vector]]
+row = 53
+command = "cat f -"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "explicit stdin operand at the terminal: -"
+
+[[vector]]
+row = 53
+command = "cat - f"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "explicit stdin operand at the terminal: -"
+
+[[vector]]
+row = 53
+command = "cat /dev/stdin f"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "explicit stdin operand at the terminal: /dev/stdin"
+
+[[vector]]
+row = 54
+command = "grep foo"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "reads the terminal"
+
+[[vector]]
+row = 54
+command = "tr a b"
+origin = "typed"
+rejected = false
+class = "mutating"
+reason = "reads the terminal"
 
 # The grammar drops a `-` before a redirect with a descriptor. Bash passes it, so `cat` reads
 # the terminal after `f`.

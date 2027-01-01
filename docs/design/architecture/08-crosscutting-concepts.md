@@ -57,14 +57,17 @@ use `ubuntu-26.04`), in [`specs/policy-gate/v1.md`](../specs/policy-gate/v1.md) 
 
 | Class | Examples | Behaviour |
 |---|---|---|
-| read-only | `ls`, `du`, `systemctl status` — only what the allowlist names | runs directly |
+| read-only | `ls`, `cat notes.txt`, `grep -n todo notes.txt` — only what the allowlist names | runs directly |
 | mutating | `mkdir`, `apt install`, `git status` (repository config can run commands) | shown, then confirmed |
 | session-altering | `alias`, `source`, `export PATH=…`, function definitions | confirmed, with a warning that later commands are classed differently |
 | destructive | `rm -r`, `dd`, `mkfs`, `chmod -R`, `kill -9 -1` | explicit confirm |
 | privileged | `sudo`, `pkexec`, `su`, `doas` | always confirm |
 
 Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix assignment,
-a redirection or a non-literal command word makes it at least mutating. Before anything
+a redirection or a non-literal command word makes it at least mutating. So does a listed
+reader that would wait for the keyboard: `cat`, `grep todo` or `tr a b` with no file and no
+pipe, and `cat notes.txt -`. The target's list is short on purpose: `du`, `sort`,
+`systemctl status` and `jq` are not on it (spec §6.4). Before anything
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
 make it at least mutating. The gate's facts about a line hold for a new shell, and the

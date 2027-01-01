@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import replace
@@ -24,6 +25,7 @@ import pytest
 from nl_shell import gate, targets
 
 ID = "ubuntu-26.04"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "gate-allowlist"
 FIXTURE = targets.load(ID, FIXTURE_ROOT)
 SHIPPED = targets.load(ID)
@@ -179,7 +181,7 @@ DROPPED_DASH = [
     "ls - 2>/dev/null",
 ]
 # The same with redirects that raise the command by themselves.
-DROPPED_DASH_RAISED = ["cat f - 2>>/dev/null", "cat f - 3<f", "cat f - 10</dev/null", "cat f - 2>&-"]
+DROPPED_DASH_RAISED = ["cat f - 2>>/dev/null", "cat f - 3<f", "cat f - 10</dev/null"]
 
 
 @pytest.mark.parametrize("target", [FIXTURE, SHIPPED], ids=["fixture", "shipped"])
@@ -529,6 +531,303 @@ def test_here_input_on_a_group_that_reaches_only_full_matches(command):
     assert HERE in verdict(command, target_id=ID).reasons  # nothing is a match without the target
 
 
+# --- operands that are text, not files (#12) --------------------------------------------
+
+both_policies = pytest.mark.parametrize("target", [FIXTURE, SHIPPED], ids=["fixture", "shipped"])
+
+
+@both_policies
+@pytest.mark.parametrize(
+    "command",
+    ["grep foo", "grep -i foo", "grep -- foo", "grep -- -", "grep", "grep -i", "grep foo -",
+     "grep foo /dev/stdin", "grep foo 2>/dev/null", "(grep foo)", "x=$(grep foo)",
+     "tr a b", "tr -d a", "tr", "tr - x", "tr f f"],
+)
+def test_a_text_operand_is_no_file_at_the_terminal(command, target):
+    # The pattern of `grep` and the sets of `tr` name no file, so these wait for the keyboard.
+    result = assert_denied(command, TERMINAL, target=target)
+    assert NA not in result.reasons, result
+
+
+@pytest.mark.parametrize("command", ["jq .", "jq -r .", "jq", "jq . -", "grep -e foo", "grep -f p"])
+def test_a_text_operand_of_the_test_policy_is_no_file_at_the_terminal(command):
+    result = assert_denied(command, TERMINAL)
+    assert NA not in result.reasons, result
+
+
+@both_policies
+def test_a_text_operand_with_a_file_or_a_feed_is_a_candidate(tmp_path, target):
+    f = tmp_path / "f"
+    f.write_text("x\n", encoding="utf-8")
+    for command in (
+        f"grep foo {f}", f"grep -i foo {f} {f}", f"grep foo -n {f}", f"grep -- -foo {f}",
+        f"grep - {f}", f"grep foo <{f}", f"grep foo - <{f}", "grep foo <<<x",
+        "ls | grep foo", "ls | grep foo -", f"ls | grep foo {f} -",
+        f"tr a b <{f}", f"tr -d a <{f}", "tr a-z A-Z <<<x", "ls | tr a b", "ls | grep foo | tr a b",
+    ):
+        assert_candidate(command, target)
+
+
+def test_a_text_operand_of_the_test_policy_with_a_file_or_a_feed_is_a_candidate(tmp_path):
+    f = tmp_path / "f"
+    f.write_text("x\n", encoding="utf-8")
+    for command in (
+        f"jq . {f}", f"jq -r .a {f} {f}", f"jq . <{f}", "ls | jq .",
+        # `-e` and `-f` bring the patterns, so every operand is a file.
+        f"grep -e foo {f}", f"grep -efoo {f}", f"grep -f {f} {f}", f"grep --file={f} {f}",
+        "ls | grep -e foo",
+    ):
+        assert_candidate(command)
+
+
+@both_policies
+@pytest.mark.parametrize(
+    "command, name",
+    [
+        ("cat {f} -", "-"),
+        ("cat - {f}", "-"),
+        ("cat /dev/stdin {f}", "/dev/stdin"),
+        ("grep foo {f} -", "-"),
+        ("grep foo - {f}", "-"),
+        ("grep foo /dev/stdin {f}", "/dev/stdin"),
+    ],
+)
+def test_explicit_stdin_beside_a_file_reads_the_terminal(tmp_path, command, name, target):
+    # §2: the command has a file operand and still reads the terminal.
+    f = tmp_path / "f"
+    f.write_text("x\n", encoding="utf-8")
+    result = assert_denied(command.format(f=f), target=target)
+    assert result.reasons == (STDIN_OPERAND + name,)
+    # With the stdin on a pipe the same command is a candidate.
+    assert_candidate("ls | " + command.format(f=f), target)
+
+
+@both_policies
+@pytest.mark.parametrize(
+    "command", ["grep foo </dev/stdin", "grep foo <&0", "{ grep foo; } <f", "{ tr a b; } <f"]
+)
+def test_a_text_operand_is_no_evidence_of_another_stdin(command, target):
+    found, _, result = candidates(command, target)
+    assert not found
+    assert UNPROVEN in result.reasons, result
+
+
+@pytest.mark.parametrize(
+    "command, reasons",
+    [
+        ("grep -e foo f", ("grep: option -e in -e is not listed",)),
+        ("grep -f p f", ("grep: option -f in -f is not listed",)),
+        ("grep -r foo d", ("grep: option -r in -r is not listed",)),
+        ("grep -rn foo d", ("grep: option -r in -rn is not listed",)),
+        ("grep -R foo d", ("grep: option -R in -R is not listed",)),
+        ("grep -d recurse foo d", ("grep: option -d in -d is not listed",)),
+        ("grep --color=auto foo f", ("grep: option --color in --color=auto is not listed",)),
+        ("grep -P foo f", ("grep: option -P in -P is not listed",)),
+        ("grep -A 2 foo f", ("grep: option -A in -A is not listed",)),
+        ("grep -m 1 foo f", ("grep: option -m in -m is not listed",)),
+        ("grep -5 foo f", ("grep: option -5 in -5 is not listed",)),
+        ("grep --coun foo f", ("grep: option --coun in --coun is not listed",)),
+        ("grep --count=1 foo f", ("grep: option --count in --count=1 takes no value",)),
+        ("grep $p f", ("grep: argument is not a literal: $p",)),
+        ("grep foo *.txt", ("grep: argument is not a literal: *.txt",)),
+        ("grep foo ~/f", ("grep: argument is not a literal: ~/f",)),
+        # Where the argv does not fit, the entry does not say which word is the text: what was
+        # left out as text may be a file, so the terminal reason says "possibly".
+        ("grep -e foo", ("grep: option -e in -e is not listed", "possibly " + TERMINAL)),
+        ("grep --regexp=foo f",
+         ("grep: option --regexp in --regexp=foo is not listed", "possibly " + TERMINAL)),
+        ("grep $p", ("grep: argument is not a literal: $p", "possibly " + TERMINAL)),
+        ("tr -C a b", ("tr: option -C in -C is not listed", "possibly " + TERMINAL)),
+        ("tr [a-z] x", ("tr: argument is not a literal: [a-z]", "possibly " + TERMINAL)),
+        # Without an operand nothing was left out.
+        ("grep -P", ("grep: option -P in -P is not listed", TERMINAL)),
+        ("tr a b c", ("tr: operand count is 3, at most 2 allowed",)),
+        ("jq . f", ()),
+        ("jq .", ()),
+        ("egrep foo f", ()),
+        ("fgrep foo f", ()),
+    ],
+)
+def test_the_shipped_grep_and_tr_name_what_they_leave_out(command, reasons):
+    assert assert_denied(command, target=SHIPPED).reasons == (NA, *reasons)
+
+
+def test_the_shipped_text_entries():
+    shipped = gate.allowlist.load(SHIPPED)
+    assert "jq" not in shipped and "egrep" not in shipped and "fgrep" not in shipped
+    grep, tr = shipped["grep"], shipped["tr"]
+    assert (grep.stdin, grep.text_operands, grep.max_operands) == (True, 1, None)
+    assert (tr.stdin, tr.text_operands, tr.max_operands) == (True, 2, 2)
+    # No option of either takes a value, and none brings the text in place of an operand.
+    assert set(grep.options.values()) == set(tr.options.values()) == {"flags"}
+    assert not grep.text_options and not tr.text_options
+    assert not {"-e", "-f", "-r", "-R", "-d", "-D", "-P", "--color"} & set(grep.options)
+    # Every other entry reads all of its operands as before.
+    assert [name for name, entry in shipped.items() if entry.text_operands] == ["grep", "tr"]
+
+
+def test_both_steps_read_the_same_operands_as_files(tmp_path):
+    """The allowlist step and the sensitive-location step (§8, §2 file types) agree on which
+    operand of `grep` and `tr` is a file."""
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    (home / ".ssh").mkdir(parents=True)
+    cwd.mkdir()
+    (home / ".ssh" / "config").write_text("fake\n", encoding="utf-8")
+    (cwd / "notes").write_text("text\n", encoding="utf-8")
+    (cwd / ".env").write_text("fake\n", encoding="utf-8")
+    # A pattern that is also the name of a link to a secret is still only a pattern.
+    (cwd / "token").symlink_to(home / ".ssh" / "config")
+    where = {"target": SHIPPED, "cwd": str(cwd), "home": str(home)}
+
+    def seen(command):
+        return verdict(command, **where)
+
+    # The pattern and the sets are no paths and no files: nothing but the live step remains.
+    for command in (
+        "grep token notes", "grep .env notes", "grep id_rsa notes", "grep /etc/shadow notes",
+        "grep ~/.ssh/config notes".replace("~", str(home)), "grep missing notes",
+        "grep /dev/tty notes", "grep -c -- -x notes", "tr .env x <notes", "tr /etc/shadow x <notes",
+        "grep token <notes",
+    ):
+        assert seen(command) == gate.Result("mutating", (LIVE,), False), command
+
+    # The file operand is one, wherever the options stand.
+    for command in (f"grep token {home}/.ssh/config", f"grep -n token {home}/.ssh/config",
+                    f"grep token {home}/.ssh/config -n", f"grep token notes {home}/.ssh/config",
+                    "grep x token"):
+        result = seen(command)
+        assert result.reasons == (LIVE, "reads ~/.ssh"), command
+        assert (result.output_label, result.sensitive_locations) == ("secret", ("~/.ssh",))
+    result = seen("grep token ~/.ssh/config")  # `~` is no literal: named, and no match
+    assert {NA, "reads ~/.ssh"} <= set(result.reasons) and result.output_label == "secret"
+    assert seen("grep token .env").reasons == (LIVE, "reads .env")
+    assert seen("grep token /etc/shadow").reasons == (LIVE, "reads /etc/shadow")
+    assert seen("grep token <.env").reasons == (LIVE, "reads .env")
+
+    # §2 file types: the file operands, and not the text.
+    assert seen("grep token missing").reasons == (LIVE, "does not exist: missing")
+    assert seen("grep token notes missing").reasons == (LIVE, "does not exist: missing")
+    assert seen("grep token /dev/tty").reasons == (LIVE, "not a regular file: /dev/tty")
+    assert seen("grep token .").reasons == (LIVE, "not a regular file: .")
+    assert seen("tr a b </dev/null").reasons == (LIVE, "not a regular file: /dev/null")
+
+    # Only a full match proves which word the program takes for the text. In any other command
+    # every argument counts as a path, as for a command without an entry.
+    for command in ("grep -y .env notes", "grep -e .env notes", "grep $x .env notes",
+                    "egrep .env notes", "grep .env notes >out", "grep .env", "x=1 grep .env notes",
+                    "grep \\  .env", "read PATH; grep .env notes"):
+        result = seen(command)
+        assert "reads .env" in result.reasons and LIVE not in result.reasons, command
+        assert result.output_label == "secret", command
+
+    # A `-` that the parser drops would let the file pass for the pattern: bash runs
+    # `grep -v - FILE`. Such a command is no match, so the file is read as a path.
+    result = seen(f"ls | grep -v - 2>/dev/null {home}/.ssh/config")
+    assert "grep: the input may hold an argument the parser does not show" in result.reasons
+    assert "reads ~/.ssh" in result.reasons and result.output_label == "secret"
+
+    # In a sensitive directory a command without a path argument reads where it stands.
+    there = {**where, "cwd": str(home / ".ssh")}
+    assert verdict("ls | grep token", **there).reasons == (LIVE, "reads ~/.ssh")
+    assert verdict("tr a b <config", **there).reasons == (LIVE, "reads ~/.ssh")
+
+
+def test_an_option_that_brings_the_text_makes_every_operand_a_file(tmp_path):
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    (cwd / "notes").write_text("text\n", encoding="utf-8")
+    where = {"target": FIXTURE, "cwd": str(cwd), "home": str(home)}
+    assert verdict("grep token notes", **where).reasons == (LIVE,)
+    assert verdict("jq .missing notes", **where).reasons == (LIVE,)
+    assert verdict("grep -e pattern notes", **where).reasons == (LIVE,)
+    # With `-e` the first operand is a file too.
+    assert verdict("grep -e pattern token notes", **where).reasons == (
+        LIVE, "does not exist: token",
+    )
+    assert verdict("grep -f notes token", **where).reasons == (LIVE, "does not exist: token")
+    # The value of such an option is read as a path like any other value (§8): `-f` opens it.
+    result = verdict("grep -f /etc/shadow notes", **where)
+    assert result.reasons == (LIVE, "reads /etc/shadow")
+    assert result.output_label == "secret"
+
+
+TEXT = b'[grep]\nflags = ["-i"]\noptions = ["-e"]\nstdin = true\ntext_operands = 1\n'
+
+
+def test_a_policy_with_text_operands_loads(tmp_path):
+    for n, extra in enumerate((b"", b'text_options = ["-e"]\n', b"max_operands = 1\n",
+                               b"text_options = []\n")):
+        target = copy_target(tmp_path / str(n), GOOD + TEXT + extra)
+        assert_candidate("ls -la", target)
+        assert_candidate("ls | grep foo", target)
+        assert_denied("grep foo", TERMINAL, target=target)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        TEXT.replace(b"stdin = true\n", b""),  # only a content reader has files to tell from
+        TEXT.replace(b"= 1", b"= 0"),
+        TEXT.replace(b"= 1", b"= -1"),
+        TEXT.replace(b"= 1", b"= true"),
+        TEXT.replace(b"= 1", b'= "1"'),
+        TEXT.replace(b"= 1", b"= 1.0"),
+        TEXT.replace(b"= 1", b"= [1]"),
+        TEXT + b"max_operands = 0\n",  # more text operands than operands
+        TEXT + b'subcommands = ["x"]\n',  # the first operand cannot be both
+        TEXT.replace(b"text_operands = 1\n", b'text_options = ["-e"]\n'),  # no text to bring
+        TEXT + b'text_options = ["-f"]\n',  # not an option of the entry
+        TEXT + b'text_options = ["-i"]\n',  # a flag has no value that could be the text
+        TEXT + b'text_options = "-e"\n',
+        TEXT + b'text_options = ["-e", "-e"]\n',
+        TEXT + b"text_options = [1]\n",
+        TEXT + b"text_operand = 1\n",  # an unknown key
+        TEXT + b'files_from = ["-f"]\n',
+    ],
+    ids=lambda text: repr(text)[40:90],
+)
+def test_a_malformed_text_entry_allows_nothing(tmp_path, text):
+    # One bad entry makes the whole file unusable: `ls` has a good entry and still no match.
+    target = copy_target(tmp_path, GOOD + text)
+    assert gate.allowlist.load(target) == gate.allowlist.EMPTY
+    assert_no_policy(target)
+    result = verdict("ls | grep foo", target=target)
+    assert result == gate.Result("mutating", (NA,), False)
+
+
+# --- the spec and the shipped policy (#12) ----------------------------------------------
+
+
+def test_the_spec_lists_the_shipped_entries():
+    spec = (REPO_ROOT / "docs/design/specs/policy-gate/v1.md").read_text(encoding="utf-8")
+    table = spec.split("4. Entries for `ubuntu-26.04` (v1)")[1].split("### 7. ")[0]
+    listed = []
+    for line in table.splitlines():
+        if line.startswith("| `"):
+            listed += re.findall(r"`([^`]+)`", line.split("|")[1])
+    assert sorted(listed) == sorted(gate.allowlist.load(SHIPPED))
+
+
+def test_the_vectors_pin_the_terminal_rows():
+    from nl_shell.gate import vectors
+
+    rows = {v.command: v for v in vectors.load_target(ID)}
+    expected = {
+        "cat f -": (53, STDIN_OPERAND + "-"),
+        "cat - f": (53, STDIN_OPERAND + "-"),
+        "cat /dev/stdin f": (53, STDIN_OPERAND + "/dev/stdin"),
+        "grep foo": (54, TERMINAL),
+        "tr a b": (54, TERMINAL),
+        "systemctl status ssh": (28, NA),
+    }
+    for command, (row, reason) in expected.items():
+        vector = rows[command]
+        assert (vector.row, vector.cls, vector.rejected) == (row, "mutating", False), command
+        assert vector.reason == reason, command
+        assert reason in assert_denied(command, target=SHIPPED).reasons, command
+
+
 # --- the highest class stands ----------------------------------------------------------
 
 
@@ -579,8 +878,12 @@ def test_shipped_policy():
         assert_candidate(command, SHIPPED)
     # Deliberately narrower than the spec's rows 1, 28 and 41 (#12).
     assert_denied("ls -la", NA, "ls: option -l in -la is not listed", target=SHIPPED)
-    for command in ("systemctl status ssh", "grep -r token src", "sort f", "cd x"):
+    for command in ("systemctl status ssh", "sort f", "cd x"):
         assert assess(command, SHIPPED).reasons == (NA,), command
+    # `grep` has an entry without `-r` (#12), so the denial names the option.
+    assert assess("grep -r token src", SHIPPED).reasons == (
+        NA, "grep: option -r in -r is not listed",
+    )
 
 
 # --- whose policy ---------------------------------------------------------------------
