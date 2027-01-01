@@ -402,6 +402,7 @@ class Repl:
             or (still_current is not None and not still_current())
         ):
             return AUTHORITY_UNAVAILABLE
+        ran_in = self._cwd(session)  # before the command can change it
         try:
             result = session.run(approved, terminal=decision.terminal, **_handoff(decision))
         except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
@@ -409,7 +410,12 @@ class Repl:
         if not result.ran:
             return "No command ran."
         self._record(
-            session, approved, result, decision.assessment.verdict, typed=candidate is None
+            session,
+            approved,
+            result,
+            decision.assessment.verdict,
+            typed=candidate is None,
+            ran_in=ran_in,
         )
         if on_run is not None:
             on_run(result, decision)
@@ -441,6 +447,13 @@ class Repl:
         home = env.get("HOME") if env is not None else None
         return state_block.context_for(cwd, home, self._locations)  # type: ignore[arg-type]
 
+    @staticmethod
+    def _cwd(session: Session) -> str | None:
+        """The working directory of ``session``'s bash right now, or None."""
+        return state_block.read_cwd(
+            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
+        )
+
     def _record(
         self,
         session: Session,
@@ -449,24 +462,27 @@ class Repl:
         verdict: gate.Result,
         *,
         typed: bool,
+        ran_in: str | None,
     ) -> None:
         """Keep what the next request's state block shows of the command that just ran:
         ``source`` as the session ran it, and ``typed`` False when the model proposed it.
         Its output is scrubbed and cut here; the captured bytes are not kept. Output that
-        ``verdict`` labels ``secret`` is not read at all."""
+        ``verdict`` labels ``secret`` is not read at all.
+
+        ``ran_in`` is the session's cwd from before the command was submitted. A command
+        such as ``cat .ssh/config; cd /tmp`` names its file below that directory, so the
+        command and its output are checked with it as well as with the cwd of now."""
         env, seeds = self._filter_facts(session)
-        cwd = state_block.read_cwd(
-            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
-        )
         kept, self._seeds = state_block.keep_output(
             result.output,
             truncated=result.output_truncated,
             # A verdict without the field is read as secret.
             output_label=getattr(verdict, "output_label", state_block.SECRET),
-            context=self._filter_context(cwd, env),
+            context=self._filter_context(self._cwd(session), env),
+            started=self._filter_context(ran_in, env),
             seeds=seeds,
         )
-        self._last = state_block.LastCommand(source, typed, result.status, kept)
+        self._last = state_block.LastCommand(source, typed, result.status, kept, ran_in)
 
     def _state_items(self) -> Sequence[StateItem]:
         """The labelled items of the current request, before prompt selection: the
@@ -476,9 +492,7 @@ class Repl:
         if session is None:
             return ()
         env, seeds = self._filter_facts(session)
-        cwd = state_block.read_cwd(
-            getattr(session, "pid", None), getattr(session, "proc_root", "/proc")
-        )
+        cwd = self._cwd(session)
         if self._host is None and state_block.env_candidates(env):
             try:
                 self._host = self._inventory()

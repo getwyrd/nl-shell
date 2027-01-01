@@ -241,6 +241,25 @@ Trusted:
   the state block does not read the capture, adds none of it to the filter's seeds and
   sends a fixed placeholder. Any label other than none counts. The verdict comes from the
   execution authority, and no complete one is wired yet.
+- **A log line is a whole checked record or metadata only** (spec `session-log/v2`,
+  ADR-0030 §4). Before the session log writer (`nl_shell.session_log`) writes a turn, it
+  asks the secret filter about every string of the record, keys included; it has no list
+  of safe fields. If all are clean, the line is the full record: the typed text and the
+  text submitted to bash exactly as they were, and context items only in the scrubbed form
+  that was sent to the model. If one string holds a credential, a seeded literal or a
+  sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
+  `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
+  ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
+  command and what is typed during sudo passthrough have no field. The `sessions`
+  directory has mode `0700` and each file `0600`, created that way under any umask; a
+  `sessions` directory that is a symbolic link or belongs to another user is refused, and
+  a file is only ever created new, never opened through a link. When the directory or a
+  write fails, the writer stops for the session and leaves no partial line; a turn without
+  a record is not evidence that the turn was safe, and history retrieval (#79) may take a
+  command only from a full record marked `tainted: false`. The modes do not replace the
+  check, and the check is only as good as the filter: the residual gaps listed in ADR-0030
+  (Consequences) apply to the log too. The REPL does not call the writer yet (second slice
+  of #18), so the shipped CLI writes no log.
 - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
   history expansion (ADR-0014). The REPL binds a complete decision to the candidate's
   exact text and the current session snapshot; a change before submission invalidates
@@ -318,7 +337,15 @@ Trusted:
   4096 bytes, is kept; the captured bytes are not. Before a request is sent, the cwd, the
   last command, the kept output and each environment value pass the filter's check, and a
   text that is not clean is left out whole, with a fixed placeholder for a cwd, command or
-  output. A filter failure, a missing home or cwd, or an unusable `sensitive.toml` means
+  output. The last command and its output are checked with two working directories: the
+  one the command was submitted in, read before it ran, and the one of the request. So
+  after `cat .ssh/config; cd /tmp` the relative path is still resolved below the home
+  directory. Not covered: a directory the command only passed through, as in
+  `cd ~; cat .ssh/config; cd /tmp` typed in `/tmp`; the text of such a command, and a
+  relative path its output prints, can reach the model. The gate does not follow a move
+  either (spec `policy-gate/v1` §8): it gives this command no `secret` output label, so
+  what the file holds is scrubbed like ordinary output and is not withheld. A filter
+  failure, a missing home or cwd, or an unusable `sensitive.toml` means
   that no text passes: there is no unfiltered fallback. Masking does not change a label:
   output stays untrusted. Each item is one JSON object with its label, and JSON escaping
   keeps its text inside its string, so a directory name or an output line cannot pass for
@@ -1032,8 +1059,9 @@ that runs the suite. One test, behind the `vm` marker, compares that stand-in wi
 VM.
 The state-block tests (`tests/test_state_block.py`) drive the REPL with the same stub, a fake
 session and fixture authority, and read the state out of the recorded model request and out of
-`:context`. The session's cwd is a link in a `proc` tree under a temporary directory, and the
-locale and terminfo inventories are given, so the tests read nothing of the host. The test of
+`:context`. The session's cwd is a link in a `proc` tree under a temporary directory; a command
+that changes directory is a fake run that points the link elsewhere. The locale and terminfo
+inventories are given, so the tests read nothing of the host. The test of
 the `locale -a` call runs this Python as a stand-in program.
 The prompt regression tests (`tests/test_prompt_cases.py`, #264) run every case of
 `targets/ubuntu-26.04/prompt-tests/command/` in stub mode: they build the model input through

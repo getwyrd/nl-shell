@@ -340,12 +340,13 @@ omission. An unavailable writer is not evidence that a turn was safe: #79 must
 retrieve only commands with a qualifying full record explicitly marked
 `tainted: false`, never one with an omitted record or no record.
 
-#18 must reconcile this with session-log v1 before implementation. Specify v2 full
-and omitted records, version compatibility and retrieval first. Full records keep
-v1 meanings for typed and executed text; omitting required fields in the minimal
-form is not compatible within v1. The writer must keep the sessions directory at
-`0700` and files at `0600` under ADR-0020. Private permissions do not replace
-scrubbing. Do not widen training, evaluation or personalization uses beyond ADR-0010.
+Spec `session-log/v2` reconciles this with session-log v1 and supersedes it. It
+specifies the full and the omitted record, version compatibility and retrieval. Full
+records keep v1 meanings for typed and executed text; omitting required fields in the
+minimal form is not compatible within v1, hence the new version. The writer
+(`nl_shell.session_log`) keeps the sessions directory at `0700` and files at `0600`
+under ADR-0020. Private permissions do not replace scrubbing. Do not widen training,
+evaluation or personalization uses beyond ADR-0010.
 
 ### Decision review
 
@@ -438,8 +439,10 @@ metadata-only v2 form above, not a missing record.
   which the REPL builds for every request. It applies rule 1, scrubs each command's
   capture when the command ends and keeps only the scrubbed, capped text, and passes
   every text through the filter's check before it becomes an item: the cwd, the last
-  command, the kept output and each admitted environment value. A text that is not
-  clean is left out, and so is every text when the filter has no context (no absolute
+  command, the kept output and each admitted environment value. The last command and
+  its output are scrubbed and checked with the cwd the command was submitted in as well
+  as with the cwd of the request, because a command can change directory. A text that
+  is not clean is left out, and so is every text when the filter has no context (no absolute
   cwd or home, or no `sensitive.toml`). `tests/test_state_block.py` drives the
   production REPL with scripted input, a fake session and a recording backend and
   checks the serialized command-model state and `:context`: trusted inventory
@@ -454,17 +457,23 @@ metadata-only v2 form above, not a missing record.
   `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`,
   read for at most two seconds and 16,384 directory entries in all, and past either
   limit no `TERM` is reported;
+  a directory that a command only passes through is not known, so a relative path
+  below it is not resolved;
   the session hands over one joined capture, so the spans around a passthrough or
   alternate-screen gap are scrubbed as one text; nothing is routed to the reader; and
   the `@@` loop's own requests still carry the exit status only. The `secret` label is
   the gate's (ADR-0025): the state block trusts the verdict it is given and treats any
   label other than none as `secret`.
-- **#18 and #79:** After the log spec reconciliation, inject original typed, executed,
-  proposal and env/output data upstream of the real writer in `tests/test_session_log.py`
-  using temporary XDG state. Inspect whole JSONL records for absence of originals
-  (including duplicate copies), exact safe text, filtered context, metadata-only
-  omissions even for sensitive reads, and directory/file modes. Test both the short
-  `api_key=curl` case (full but tainted) and the planted long literal (omitted and
-  tainted). #79 must exclude commands from both of those turns and commands with
-  no record, while allowing a safe command backed by a full, explicitly untainted record. Neither follow-on is
-  implemented or verified here.
+- **#18 and #79:** The writer of rule 4 is `nl_shell.session_log` (spec
+  `session-log/v2`), which the REPL does not call yet, so no log is written.
+  `tests/test_session_log.py` injects original typed, executed, proposal and env/output
+  data upstream of the real writer, using temporary XDG state. It inspects whole JSONL
+  records for absence of originals (including duplicate copies), exact safe text,
+  filtered context, metadata-only omissions even for sensitive reads, and directory/file
+  modes. It tests both the short `api_key=curl` case (full but tainted) and the planted
+  long literal (omitted and tainted), and further record-level rows of the decision
+  review above. Still to come: the REPL handing each turn to the writer, with its own checks (a
+  record per turn, `exit` equal to the real `D` record, a sudo turn without its
+  password), in the second slice of #18. #79 must exclude commands from both of those
+  turns and commands with no record, while allowing a safe command backed by a full,
+  explicitly untainted record; it is not implemented or verified here.
