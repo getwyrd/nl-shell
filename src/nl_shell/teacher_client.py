@@ -10,7 +10,7 @@ another schema (``nl_shell.backend.ResponseSchema``; the quarantined reader send
 ``reader.RESPONSE_SCHEMA``). No API key is sent.
 
 The endpoint is a Unix socket (``Endpoint("unix", path)``; ``path=None`` means there is no
-default socket, so every request fails as "isn't running") or an ``http://`` /
+default socket, so every request fails with ``ServerNotRunning``) or an ``http://`` /
 ``https://`` URL. A URL's path is the base the client posts under, with a trailing ``/v1``
 dropped: ``http://h:8080``, ``http://h:8080/`` and ``http://h:8080/v1`` all post to
 ``/v1/chat/completions``. A URL with no port uses the scheme's default (80 or 443). A URL
@@ -33,6 +33,17 @@ blocked in, including one inside ``http.client``'s chunked reader) and raises. T
 also bounds each socket wait by the time left and checks the deadline and the size cap
 (``max_response_bytes``) after every chunk it reads. Every wait value is clamped to
 ``MAX_WAIT_S``, so a huge ``timeout_s`` cannot overflow ``settimeout`` or a timer.
+
+``healthy`` is the recovery check the REPL runs in the background while it holds the
+model unavailable (ADR-0018 point 7; ``nl_shell.model_state``). It sends ``GET /health``
+to the same endpoint, through the same connection classes and under one deadline of
+``timeout_s``, and only status 200 counts as ready. For an ``http(s)://`` endpoint the
+path is under the same base as the chat path. Such a server may be of a kind that has no
+``/health``: if, and only if, ``/health`` answers 404 there, the same check asks
+``GET /v1/models`` and takes status 200 as ready, and later checks of this client ask
+only that path. The Unix socket never falls back: its server is llama.cpp's, which
+answers 503 on ``/health`` while the model loads, when ``/v1/models`` already says 200.
+Only the status is used; the body of a health answer is never read.
 
 Which endpoint a session uses is ``select_endpoint``'s choice (ADR-0003; ADR-0020 §3): the
 default socket ``$XDG_RUNTIME_DIR/nl-shell/model.sock`` unless ``--dev-teacher`` is given.
@@ -57,9 +68,9 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from nl_shell import proposal, render
@@ -71,6 +82,10 @@ MAX_RESPONSE_BYTES = 64 * 1024
 # not clamped: a longer `timeout_s` just means more waits of this length.
 MAX_WAIT_S = 24 * 60 * 60.0
 CHAT_PATH = "/v1/chat/completions"
+# The recovery check (`TeacherClient.healthy`): the path every endpoint is asked, and the
+# one an http(s) endpoint is asked instead once its `/health` has answered 404.
+HEALTH_PATH = "/health"
+MODELS_PATH = "/v1/models"
 DEFAULT_PORTS = {"http": 80, "https": 443}
 SCHEMA_NAME = "proposal_v1"
 # How much of an error body goes into the error text.
@@ -80,6 +95,7 @@ SOCKET_DIR = "nl-shell"
 SOCKET_NAME = "model.sock"
 
 Kind = Literal["unix", "http", "https"]
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -92,12 +108,17 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class HttpTarget:
-    """What an http(s) endpoint resolves to: the host and port connected to, the path."""
+    """What an http(s) endpoint resolves to: the host and port connected to, the path.
+
+    ``path`` is the chat-completions path and ``base`` the part of it every request path
+    of this endpoint starts with (empty for a URL with no path).
+    """
 
     tls: bool
     host: str
     port: int
     path: str
+    base: str = ""
 
 
 class ServerNotRunning(BackendError):
@@ -125,11 +146,12 @@ class ResponseTooLarge(BackendError):
 
 
 class BadResponse(BackendError):
-    """The body is not chat-completions JSON with a string ``message.content``."""
+    """The answer is not well-formed HTTP, or its body is not chat-completions JSON with
+    a string ``message.content``."""
 
 
 class TransportError(BackendError):
-    """Connecting, TLS, sending or reading failed."""
+    """Connecting, TLS, sending or reading failed, or the connection closed too early."""
 
 
 def _quote(text: str) -> str:
@@ -184,6 +206,7 @@ def http_target(endpoint: Endpoint) -> HttpTarget:
         host=host,
         port=DEFAULT_PORTS[endpoint.kind] if port is None else port,
         path=base + CHAT_PATH,
+        base=base,
     )
 
 
@@ -192,7 +215,7 @@ def default_socket(runtime_dir: str | None) -> Endpoint:
 
     Per the XDG Base Directory spec an unset, empty or relative ``XDG_RUNTIME_DIR`` is
     ignored. There is no fallback guess (such as ``/run/user/<uid>``): with no path every
-    request fails as "isn't running".
+    request fails with ``ServerNotRunning``.
     """
     if not runtime_dir or not os.path.isabs(runtime_dir):
         return Endpoint("unix", None)
@@ -492,6 +515,12 @@ class TeacherClient:
         self.endpoint = endpoint
         self.max_response_bytes = max_response_bytes
         self.model = model
+        # The recovery check: one at a time, and none until the worker of the one before
+        # has ended (`_health_done` is that worker's last act).
+        self._health_lock = threading.Lock()
+        self._health_done: threading.Event | None = None
+        # Set once this endpoint's `/health` has answered 404 (http and https only).
+        self._health_path_missing = False
 
     def request_body(
         self, messages: Sequence[Message], *, schema: ResponseSchema | None = None
@@ -521,24 +550,76 @@ class TeacherClient:
         self, messages: Sequence[Message], *, schema: ResponseSchema | None = None
     ) -> str:
         """The raw ``message.content`` for one model input; a ``BackendError`` if none."""
+
+        def work(exchange: _Exchange) -> str:
+            body = self.request_body(messages, schema=schema)
+            return self._post(json.dumps(body).encode("utf-8"), exchange)
+
+        return self._run(work, "nl-shell-model-request")
+
+    def healthy(self, stop: threading.Event | None = None) -> bool:
+        """The recovery check: True only when the server says it is ready.
+
+        One ``GET /health`` under one deadline of ``timeout_s``; status 200 is ready. Any
+        other status, a redirect (never followed), an error or a timeout is not. An
+        ``http(s)://`` endpoint whose ``/health`` answers 404 is asked ``GET /v1/models``
+        in the same check, under the same deadline, and from then on only that; the Unix
+        socket never is (see the module text). The body is never read.
+
+        No check starts while another is running or while an earlier one's worker thread
+        has not ended (a name lookup that never returns): the answer is then False. Once
+        ``stop`` is set, no further request is sent.
+        """
+        if not self._health_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._health_done is not None and not self._health_done.is_set():
+                return False
+            done = self._health_done = threading.Event()
+            try:
+                return self._run(
+                    lambda exchange: self._ready(exchange, stop), "nl-shell-model-health", done
+                )
+            except BackendError:
+                return False
+        finally:
+            self._health_lock.release()
+
+    def _run(
+        self,
+        work: Callable[[_Exchange], _T],
+        name: str,
+        done: threading.Event | None = None,
+    ) -> _T:
+        """Run ``work`` in a worker thread under one deadline of ``timeout_s`` from now.
+
+        The calling thread waits for the worker only until the deadline, then shuts the
+        exchange's sockets down and raises; a result that lands after the deadline is
+        refused. Every failure of ``work`` is raised as a ``BackendError``. ``done``, if
+        given, is the event the worker sets as its last act, however late that is.
+        """
         exchange = _Exchange(self.timeout_s)
         result: dict[str, Any] = {}
-        done = threading.Event()
+        if done is None:
+            done = threading.Event()
 
-        def work() -> None:
+        def run() -> None:
             try:
-                body = self.request_body(messages, schema=schema)
-                result["content"] = self._post(json.dumps(body).encode("utf-8"), exchange)
+                result["value"] = work(exchange)
             except BaseException as exc:  # handed to the caller, mapped there
                 result["error"] = exc
             finally:
                 exchange.close()
                 done.set()
 
-        worker = threading.Thread(target=work, name="nl-shell-model-request", daemon=True)
+        worker = threading.Thread(target=run, name=name, daemon=True)
         finished = False
         try:
-            worker.start()
+            try:
+                worker.start()
+            except BaseException:
+                done.set()  # the worker never ran, so nothing else will
+                raise
             while not done.wait(_wait_for(exchange.deadline - time.monotonic())):
                 if time.monotonic() >= exchange.deadline:
                     raise exchange.expired()
@@ -550,8 +631,8 @@ class TeacherClient:
                 exchange.abandon()
         if "error" in result:
             raise self._as_backend_error(result["error"], exchange)
-        content: str = result["content"]
-        return content
+        value: _T = result["value"]
+        return value
 
     def _as_backend_error(self, exc: BaseException, exchange: _Exchange) -> BaseException:
         if isinstance(exc, BackendError):
@@ -568,26 +649,34 @@ class TeacherClient:
             return ServerNotRunning(f"no answer at {_excerpt(str(self.endpoint.address))}")
         if isinstance(exc, ssl.SSLError):
             return TransportError(f"TLS failed: {_describe(exc)}")
+        if isinstance(exc, http.client.HTTPException) and not isinstance(
+            exc, (ConnectionError, http.client.IncompleteRead)
+        ):
+            # The server answered, but not in HTTP (a status line that does not parse, a
+            # header line that is too long). A closed connection is not this case:
+            # `RemoteDisconnected` is a `ConnectionError` and a chunked body cut short is
+            # an `IncompleteRead`, and both stay transport errors.
+            return BadResponse(_describe(exc))
         return TransportError(_describe(exc))
 
-    def _post(self, payload: bytes, exchange: _Exchange) -> str:
-        """Send ``payload`` (the encoded request body), read and decode. Worker thread."""
-        conn: http.client.HTTPConnection
+    def _connection(self, exchange: _Exchange) -> tuple[http.client.HTTPConnection, str]:
+        """A connection to the endpoint, not yet open, and the base of its request paths."""
         if self.endpoint.kind == "unix":
             if self.endpoint.address is None:
                 raise ServerNotRunning("no socket path: XDG_RUNTIME_DIR is not set")
-            path = CHAT_PATH
-            conn = _UnixConnection(self.endpoint.address, exchange)
-        else:
-            target = http_target(self.endpoint)
-            path = target.path
-            conn = _TcpConnection(target, exchange)
+            return _UnixConnection(self.endpoint.address, exchange), ""
+        target = http_target(self.endpoint)
+        return _TcpConnection(target, exchange), target.base
+
+    def _post(self, payload: bytes, exchange: _Exchange) -> str:
+        """Send ``payload`` (the encoded request body), read and decode. Worker thread."""
+        conn, base = self._connection(exchange)
         try:
             conn.connect()
             exchange.arm()
             conn.request(
                 "POST",
-                path,
+                base + CHAT_PATH,
                 body=payload,
                 headers={
                     "Content-Type": "application/json",
@@ -598,6 +687,33 @@ class TeacherClient:
             exchange.arm()
             response = conn.getresponse()
             return self._content(response, exchange)
+        finally:
+            conn.close()
+
+    def _ready(self, exchange: _Exchange, stop: threading.Event | None) -> bool:
+        """The requests of one recovery check (``healthy``). Worker thread."""
+        if self.endpoint.kind == "unix":
+            return self._status(HEALTH_PATH, exchange, stop) == 200
+        if not self._health_path_missing:
+            status = self._status(HEALTH_PATH, exchange, stop)
+            if status != 404:
+                return status == 200
+            self._health_path_missing = True
+        return self._status(MODELS_PATH, exchange, stop) == 200
+
+    def _status(self, path: str, exchange: _Exchange, stop: threading.Event | None) -> int:
+        """The status of ``GET <base><path>`` on a connection of its own; no body read."""
+        if stop is not None and stop.is_set():
+            raise TransportError("the check was stopped")
+        conn, base = self._connection(exchange)
+        try:
+            conn.connect()
+            exchange.arm()
+            conn.request(
+                "GET", base + path, headers={"Accept": "application/json", "Connection": "close"}
+            )
+            exchange.arm()
+            return conn.getresponse().status
         finally:
             conn.close()
 

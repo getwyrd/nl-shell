@@ -54,8 +54,8 @@ constrained generation per request.
    natural-language input gets "model unavailable" and the reason, typed commands still
    go through the gate and run, and `:status` shows the state. nl-shell retries in the
    background and says when the model is back. It MUST NOT block the prompt while it
-   waits. If `model.cpu_fallback = true`, it restarts the server on the CPU backend
-   (ADR-0019) and says so.
+   waits. The CPU fallback (`model.cpu_fallback = true`: nl-shell restarts the server on
+   the CPU backend, ADR-0019, and says so) belongs to #262, in M5.
 
 ## Consequences
 

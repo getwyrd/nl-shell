@@ -95,14 +95,21 @@ Treat all of the following as attacker-controlled:
    (`src/nl_shell/teacher_client.py`) talks to this socket and to the dev teacher (item 11),
    and whoever answers controls everything it reads: the status line, the reason phrase,
    the headers, the body, and the text of any exception that quotes them. That input takes
-   two paths:
+   three paths:
    - `message.content` of a 200 answer is model output (item 5) and goes to a strict parser;
-   - anything else is dropped or becomes text in a backend error. What happens to that
-     text depends on the caller. The REPL's proposal path shows it as an error line on the
-     user's terminal; this is the only path the shipped CLI has. The `@@` loop shows it too
-     (and its parser also accepts a stop verdict), but the loop needs a session and the
-     shipped CLI starts none. The quarantined reader drops it and gives "no diagnosis";
-     the reader is not wired into the REPL yet.
+   - anything else in the answer to a model request is dropped or becomes text in a backend
+     error. What happens to that text depends on the caller. The REPL's proposal path shows
+     it as an error line on the user's terminal; this is the only path the shipped CLI has.
+     When the error is a timeout or a connection error, the REPL also keeps the text as the
+     reason it shows, in `:status` and in later "Model unavailable" replies, until the model
+     is back. The `@@` loop does the same (and its parser also accepts a stop verdict), but
+     the loop needs a session and the shipped CLI starts none. The quarantined reader drops
+     it and gives "no diagnosis"; the reader is not wired into the REPL yet;
+   - of the answer to a recovery check (`GET /health`, sent only while the model is
+     unavailable; see "A model server that stops answering" under "What must hold") only
+     the status code is used: 200 says the model is back, anything else says it is not.
+     The body is never read, and no text from that answer is shown, stored or logged. So
+     whoever answers there decides when the session sends model requests again.
 9. **Downloaded artifacts at install time:** model weights and helper binaries. A
    malformed GGUF can attack llama.cpp's parser at load time, not only be "a model the
    attacker chose".
@@ -113,8 +120,13 @@ Treat all of the following as attacker-controlled:
     `http://` is plaintext and unauthenticated on the LAN unless tunnelled, and gives a
     start-up warning when the host is not loopback; `https://` checks the certificate and
     the host name. The client sends no API key or other credential. What comes back takes
-    the two paths in item 8. With either scheme the server gets the whole model input: the
-    prompts (the user's own `prompts.yaml` included), the user's request and the state block.
+    the paths in item 8. While the model is unavailable the client also sends its recovery
+    check there: `GET /health`, or `GET /v1/models` once `/health` has answered 404,
+    because a dev teacher may be a server of a kind that has no `/health`. These requests
+    have no body and hold nothing of the model input; on plain `http://` anyone on the
+    path can see them, every 5 seconds, and answer them. With either scheme the server
+    gets the whole model input: the prompts (the user's own `prompts.yaml` included), the
+    user's request and the state block.
     Today the state block holds the last exit status at most. On the proposal path it is
     empty until a command has run. Every `@@` loop starts with an empty one, whatever ran
     before it, and each later step sends the status of the step before. The shipped CLI runs
@@ -287,14 +299,52 @@ Trusted:
   open after the prompt returns is in the Ctrl-C entry above.
   Limit: a name lookup that never returns leaves its thread behind, so threads can pile up
   although every request ends on time (#174).
+- **A model server that stops answering does not stop the shell** (#119, ADR-0018
+  point 7). A model request that ends at its deadline or in a connection error marks the
+  model unavailable for the session. A connection error is: no socket path, nothing
+  listening, a refused or reset connection, a failed TLS handshake, or a connection that
+  closes before the answer or in the middle of a chunked body. From then on a line that
+  needs the model (natural language, `@`, `@@`) gets "Model unavailable" and the reason at
+  once, and no request is sent. A typed command never looks at this state: it goes through
+  gate, confirm and session as before. An error status, a redirect, an oversized answer, an
+  answer that is not well-formed HTTP or JSON, and Ctrl-C leave the state as it was.
+  While the model is unavailable, and only while the REPL's loop runs, one background
+  thread sends a recovery check to the session's own endpoint every 5 seconds, the first
+  one 5 seconds after the failure. A check is `GET /health` under the same one deadline
+  and the same transport rules as a model request (next entry). Only status 200 counts as
+  recovered; any other status, a redirect, an error or a timeout does not, and the body is
+  never read. No check starts while an earlier one's worker thread is still alive, so a
+  name lookup that never returns stops the checks instead of adding a thread every
+  5 seconds. Nothing is checked before the first failure, after a recovery, or after the
+  loop has ended; a check that is running when the loop ends sends no further request
+  and changes nothing.
+  The local socket is asked `/health` and nothing else. Its server is llama.cpp's, which
+  answers 503 there while the model loads, at a time when `/v1/models` already answers 200.
+  A dev teacher may be an OpenAI-compatible server of another kind that has no `/health`.
+  If, and only if, its `/health` answers 404, the same check asks `GET /v1/models` under
+  the same deadline and takes status 200 as recovered; later checks of that session ask
+  only `/v1/models`. Without this, a session on such a server would stay unavailable after
+  one timeout.
+  When a check finds the model, the REPL writes one fixed line, "Model is back.", once per
+  outage: while it waits at its `nl> ` prompt, or just before the next one. It never
+  writes it into a model request, a confirm or a running command.
+  Limit: whoever answers at the endpoint chooses when that line appears, and can bring it
+  back again and again by answering the check with 200 and then letting the next request
+  run into its deadline. Each round costs the user one deadline. The server does not
+  choose the line's text.
+  Limit: a 200 answer cut short of its `Content-Length` is not seen as a closed
+  connection (#175): it is refused as malformed or accepted, as before, and the state
+  stays as it was.
 - **A request goes only to the endpoint chosen for the session** (#151). An `https://`
   endpoint never falls back to plain HTTP, no redirect is followed (a 3xx answer is an
   error), and no proxy variable is read.
 - **Only `--dev-teacher` moves a session off the default socket** (#152, ADR-0020 §3).
   Without the flag, a `teacher_url` in `config.toml`, a loopback one included, is refused
   with a message. When `XDG_RUNTIME_DIR` is unset, empty or not an absolute path, the
-  default socket has no path and no other path is tried: a session that uses it gets
-  "isn't running" for every request.
+  default socket has no path and no other path is tried: the first line that needs the
+  model gets "Model unavailable: no socket path: XDG_RUNTIME_DIR is not set.", and every
+  recovery check fails the same way without connecting anywhere, so the model stays
+  unavailable for that session.
 - **Model output is never piped into the shell without going through the gate.**
 - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
