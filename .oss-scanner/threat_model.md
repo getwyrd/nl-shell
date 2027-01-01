@@ -31,7 +31,8 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash 
 - **PTY session**: one persistent bash. Completion, exit codes and session snapshots arrive
   on a separate control channel (fd 3) that printed text can't reach; commands are sent
   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
-  while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
+  while a command runs. Sudo passthrough additionally keeps the password prompt line out
+  of the captured output (ADR-0015, spec `pty-protocol/v1` §6.1).
   At the first start and at every restart, nl-shell checks before it starts bash that the
   kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
   typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
@@ -170,6 +171,29 @@ Trusted:
   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
   `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
+  What holds in the session today (#13, spec `pty-protocol/v1` §6.1): the rcfile exports
+  a new random `SUDO_PROMPT` value at every start. A prompt in a command's output starts
+  passthrough only if the caller handed `Session.run` the gate's own result for exactly
+  that command text and the result is `privileged` and not rejected; an approval for
+  other text, a rejected one, or an object that is not a gate result refuses the command.
+  The model's risk label, printed text and `failure_classes.is_privileged` give no such
+  authority. The prompt line (prompt, feedback asterisks, erase sequences, up to the line
+  end) is shown on the terminal and is not in `CommandResult.output`, so it cannot reach
+  the state block, `:context` or a model request through the result. Capture goes on
+  after the first sudo prompt of a command only if one entered line was typed at it while
+  the PTY had echo off; a second prompt, a PAM prompt, a key typed before the prompt or
+  after Enter, and a prompt left with Ctrl-C keep capture stopped until the done record.
+  A prompt that is not recognised (another locale, a `SUDO_PROMPT` that `~/.bashrc` made
+  read-only) leaves the rule for every command in force: capture stops at the first
+  forwarded key.
+  What does not hold yet: the shipped CLI has no execution authority, so only tests reach
+  this path (#266). It is tested against a fake sudo that writes the recorded sudo-rs
+  bytes, not against real sudo-rs (#75). The session log and the history writer do not
+  exist yet (#18); the session tells its caller that passthrough happened
+  (`CommandResult.passthrough`) so that they can stay silent. Which commands ask with
+  PAM's `Password: ` (`su`, `pkexec`) is for the caller to say, and no caller says it
+  yet. The session does not run `sudo -k` itself (ADR-0015 point 6, under #266; see the
+  next entry).
 - **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
   after every privileged command unless the user sets `sudo.keep_credentials`; while the
   cache is warm, every mutating, session-altering or destructive confirm says the command
@@ -817,7 +841,10 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     gets is dropped, and that can be the command's own last error output.
   - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
     `CommandResult.output` stops there with `output_truncated` false, so the result and the
-    state block can lack output the user saw.
+    state block can lack output the user saw. A sudo prompt that comes after such a marker
+    is not looked for, so `CommandResult.passthrough` stays false for it (#13). Nothing
+    typed at it is captured, since the capture has ended; a later session log that relies
+    on that field alone would not know to stay silent.
   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
     locator, the first two of which full-screen programs use. The terminal then types a
@@ -848,6 +875,14 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     and nl-shell sees records out of order or an `H` that differs from the baseline. The
     session stays degraded until `restart()`. This is the race `Session.interrupt()`
     already warns about, now open to any keypress; nl-shell alone cannot close it.
+  - **A line typed just as sudo gives up on its prompt can be captured** (#13). During
+    sudo passthrough capture goes on after the prompt line if one entered line was typed
+    at it with echo off. nl-shell reads the PTY's echo setting before each write of typed
+    input, not with it. If sudo stops reading (its own timeout, a signal) and turns echo
+    on between that read and the write, and the write ends with Enter, the echo of that
+    write follows the prompt's line end and is captured. The window is the time between
+    two system calls. Forwarding itself is as in #102: passthrough changes neither when
+    keys are forwarded nor when forwarding stops.
   - **Some background output is dropped, not shown** (#120). Between commands the session
     counts as background output only what the PTY gives once bash is seen waiting for its
     next line (plus at most 50 ms for the prompt still on its way); the bytes before that
@@ -893,7 +928,13 @@ spec §6) do the same with an `os.openpty()` pair as the user's terminal: they t
 (Ctrl-C, typed-ahead input, a 200 KB burst), resize it, and check that forwarded input is
 in no result, object or log record, that alternate-screen output is not captured (for a
 terminal that decodes UTF-8, see Known gaps), and that the terminal's settings are put
-back. The recording stub backend (`RecordingStub` in
+back. The sudo-passthrough tests (`tests/test_sudo_passthrough.py`, spec §6.1) add a fake
+`sudo` on the session's PATH (`tests/fake_sudo.py`; it writes the recorded sudo-rs bytes,
+reads a password with echo off and elevates nothing) and a password made for each test:
+they check that the prompt line and the password are on the stand-in terminal and in no
+captured output, state item, `:context` text, bash history or recorded model request, and
+that a prompt printed without the gate's privileged result for the command is ordinary
+output. Real sudo-rs is tested in the reference VM only (#75). The recording stub backend (`RecordingStub` in
 `src/nl_shell/backend.py`) returns fixed model responses and records every model input it
 was sent, so the prompts, the proposal parser and the REPL are tested without a model or a
 GPU (`tests/test_backend.py`). The turn-pipeline test (`tests/test_turn_pipeline.py`)

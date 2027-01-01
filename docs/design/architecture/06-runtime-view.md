@@ -48,13 +48,19 @@ This flow describes the `ubuntu-26.04` target, whose sudo implementation is sudo
 Other targets must specify and validate their own sudo behavior.
 
 1. The user confirms a privileged command (the gate always asks).
-2. bash runs it; sudo-rs writes the session's own prompt (`SUDO_PROMPT`, random per
-   session) to the PTY.
-3. Because the running command is privileged *and* the prompt matches, the REPL enters
-   **passthrough**: capture stops. Keystrokes were already going to the PTY unlogged, as
-   for every running command.
-4. The prompt line, with its pwfeedback asterisks, is removed from captured output. The
-   command's done record on the control channel ends passthrough (ADR-0014, ADR-0015).
+2. bash runs it; sudo-rs writes the session's own prompt to the PTY: the `SUDO_PROMPT`
+   value (random per session) inside sudo-rs's wrapper, `[sudo: <value>] Password: `.
+   The bare value, or the wrapper around other text, is not the session's prompt.
+3. Because the running command is privileged *and* the prompt matches, the session enters
+   **passthrough**: capture stops. The REPL handed it the gate's result with the command;
+   without that, the prompt is ordinary output. Keystrokes were already going to the PTY
+   unlogged, as for every running command.
+4. The prompt line is kept out of the captured output up to its line end, with its
+   pwfeedback asterisks and the sequences that erase them (backspace, space, backspace
+   per asterisk). Capture goes on with the next line if exactly one entered line was typed
+   at the prompt while echo was off; a second prompt, or any other key, keeps it stopped
+   (pty-protocol v1 §6.1). The command's done record on the control channel ends
+   passthrough (ADR-0014, ADR-0015).
 
 sudo-rs caches credentials per tty. nl-shell closes the cache with a logged `sudo -k` after
 the done record, so the next sudo prompts again, unless the user sets
