@@ -463,5 +463,14 @@ metadata-only v2 form above, not a missing record.
   today it writes omitted records only. When the writer fails, the REPL says once that
   the session is no longer logged and goes on. No config key or flag turns the log off.
   #79 must exclude commands from omitted records, tainted records and turns with no
-  record, while allowing a safe command backed by a full, explicitly untainted record; it
-  is not implemented or verified here.
+  record, while allowing a safe command backed by a full, explicitly untainted record.
+  That is `nl_shell.history`, which reads the session files only (never
+  `~/.bash_history`: a line there has no record) through `session_log.read_records` and
+  `parse_line`. It takes the request and the command from `input.text` and `final` of a
+  qualifying record, and each text passes the filter of rule 2 again, with the seed set
+  and the sensitive locations of the request it is sent with, before it becomes a
+  `local-reference` item of the state block. `tests/test_history_retrieval.py` drives the
+  production REPL over two sessions and checks the two rows of the decision review above
+  that name #79 (the short `api_key=curl` case and the planted long literal), a turn with
+  no record, a safe command that is retrieved, and a command that was clean when it was
+  written and is covered by a seed of the later session.

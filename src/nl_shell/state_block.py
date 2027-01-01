@@ -17,6 +17,8 @@ The items, in order, and their labels:
     Last command output:\\n<text>    untrusted, always
     Environment: LANG=<value>       trusted; only a value the host inventory holds
     Environment: TERM=<value>       trusted; only a value the host inventory holds
+    Earlier request: <request>      local-reference (ADR-0016 point 4); one item for each
+    Command that ran: <command>     retrieved history example, both lines in one item
 
 What keeps text out:
 
@@ -31,6 +33,13 @@ What keeps text out:
 - Background output (spec ``pty-protocol/v1`` §6.6) is never read here.
 - ``LANG`` and ``TERM`` are the only environment entries (ADR-0030 §1). One that is not in
   the inventory, or not clean, is left out with its name and without a placeholder.
+- A history example (#79) is a pair of texts that ``nl_shell.history`` took from the
+  session log; this module reads no file. Its request, its command and the item's whole
+  text each pass ``check`` as kind ``command``, with the context and the seed set of the
+  current request. One that is not clean, or not of the fixed shape, is left out without a
+  placeholder. At most ``HISTORY_EXAMPLES`` items are made, of at most
+  ``HISTORY_BUDGET_BYTES`` together; they come last, so they are the first thing a size
+  rule for the whole block would drop. No such rule exists today.
 
 A withheld cwd, command or output leaves a fixed placeholder, labelled trusted: the text
 is nl-shell's own. The placeholders and the exit-status line are the only item texts that
@@ -64,10 +73,16 @@ __all__ = [
     "COMMAND_WITHHELD",
     "CWD_WITHHELD",
     "ENV_NAMES",
+    "HISTORY_BUDGET_BYTES",
+    "HISTORY_COMMAND",
+    "HISTORY_EXAMPLES",
+    "HISTORY_EXAMPLE_BYTES",
+    "HISTORY_PREFIX",
     "OUTPUT_CAP_BYTES",
     "OUTPUT_CUT",
     "OUTPUT_SECRET",
     "OUTPUT_UNCLEARED",
+    "HistoryExample",
     "Inventory",
     "LastCommand",
     "Output",
@@ -77,6 +92,8 @@ __all__ = [
     "context_for",
     "cwd_label",
     "env_candidates",
+    "history_item",
+    "history_text",
     "host_inventory",
     "host_locales",
     "host_terminals",
@@ -89,6 +106,7 @@ __all__ = [
 ]
 
 TRUSTED = "trusted"
+LOCAL_REFERENCE = "local-reference"
 UNTRUSTED = "untrusted"
 SECRET = "secret"
 
@@ -104,6 +122,24 @@ COMMAND_PREFIX = "Last command: "
 STATUS_PREFIX = "Last command exit status: "
 OUTPUT_PREFIX = "Last command output:\n"
 ENV_PREFIX = "Environment: "
+# One retrieved history example (#79) is one item of two parts: the request on the first
+# line, then the command, which runs to the end of the item and may have several lines.
+# The request never holds a line break (`history_text`), so the first LF of the item is the
+# one before the command and the two parts cannot be confused.
+HISTORY_PREFIX = "Earlier request: "
+HISTORY_COMMAND = "\nCommand that ran: "
+
+# The bounds of the history examples in one request, in bytes of UTF-8 item text.
+# - Three examples: as many as the first target's prompts file gives as fixed examples
+#   (`prompts/prompts.yaml` in the target folder), so the user's own never outnumber them.
+# - 512 bytes for one example: a typed request and a command line are far shorter; what
+#   is longer is a pasted script, which is no pattern for a one-command proposal. A longer
+#   example is left out, never cut: a cut command is another command.
+# - 1024 bytes together: a quarter of the per-output cap above. The examples are an aid,
+#   and the prompt of a small model has to keep room for the output of the last command.
+HISTORY_EXAMPLES = 3
+HISTORY_EXAMPLE_BYTES = 512
+HISTORY_BUDGET_BYTES = 1024
 
 # The fixed placeholders. Each stands for something that exists and was withheld.
 CWD_WITHHELD = "[Working directory withheld: the secret filter did not clear it]"
@@ -153,6 +189,15 @@ class LastCommand:
     typed: bool  # True: the user typed it. False: the model proposed it, edited or not.
     status: int
     output: Output = Output()
+
+
+@dataclass(frozen=True)
+class HistoryExample:
+    """One retrieved example (#79): what the user asked in an earlier turn and the command
+    that ran for it. ``nl_shell.history`` makes them from the session log."""
+
+    request: str  # the request as it was sent to the model then, on one line
+    command: str  # the exact text that was submitted to the session
 
 
 @dataclass(frozen=True)
@@ -296,6 +341,55 @@ def keep_output(
         return Output(withheld="uncleared"), seeds
 
 
+# --- history examples -------------------------------------------------------------------
+
+
+def history_text(example: object) -> str | None:
+    """The item text of one history example, or None when it is not of the fixed shape.
+
+    The shape: a request that is not empty and is one printable line (no line break, tab
+    or other control character, so the item's first LF is the one before the command), a
+    command that is not blank, and at most ``HISTORY_EXAMPLE_BYTES`` bytes in all. Nothing
+    is cut or rewritten to make an example fit."""
+    request = getattr(example, "request", None)
+    command = getattr(example, "command", None)
+    if not isinstance(request, str) or not isinstance(command, str):
+        return None
+    if not request.strip() or not request.isprintable() or not command.strip():
+        return None
+    text = HISTORY_PREFIX + request + HISTORY_COMMAND + command
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:  # a lone surrogate
+        return None
+    return text if size <= HISTORY_EXAMPLE_BYTES else None
+
+
+def history_item(
+    example: object, *, context: secret_filter.Context | None, seeds: secret_filter.SeedSet
+) -> StateItem | None:
+    """The state item of one history example, labelled ``local-reference``, or None.
+
+    The request, the command and the whole item text are each asked of
+    ``secret_filter.check`` as kind ``command``, with ``context`` and ``seeds`` of the
+    request that is being built: the seed set and the sensitive locations may differ from
+    those of the turn that wrote the record. The request and the command are the kinds the
+    log writer checked them with; the whole text is checked the way the writer will check
+    the item when it logs this request (spec ``session-log/v2`` §4.2). Only ``CLEAN`` for
+    all three passes; without a context nothing does."""
+    text = history_text(example)
+    if text is None or context is None:
+        return None
+    try:
+        for part in (example.request, example.command, text):  # type: ignore[attr-defined]
+            verdict = secret_filter.check(part, "command", context=context, seeds=seeds)
+            if verdict is not secret_filter.Verdict.CLEAN:
+                return None
+    except Exception:  # a filter that cannot answer clears nothing
+        return None
+    return StateItem(LOCAL_REFERENCE, text)
+
+
 # --- the block --------------------------------------------------------------------------
 
 
@@ -325,6 +419,7 @@ def build(
     background_waiting: bool,
     context: secret_filter.Context | None,
     seeds: secret_filter.SeedSet,
+    history: Sequence[object] = (),
 ) -> tuple[StateItem, ...]:
     """The state items of one request, labelled (see the module docstring).
 
@@ -333,7 +428,9 @@ def build(
     the environment the session's bash was started with. ``inventory`` has ``locales`` and
     ``terminals``. ``background_waiting`` says that background output is buffered; it
     only adds the placeholder. ``context`` and ``seeds`` are what ``secret_filter.check``
-    needs; with ``context`` None every text is withheld."""
+    needs; with ``context`` None every text is withheld. ``history`` holds the retrieved
+    examples (``HistoryExample``), most relevant first; this function reads no file, so a
+    caller that builds training input passes its own."""
 
     def clean(text: object, kind: str) -> bool:
         if context is None or not isinstance(text, str):
@@ -368,6 +465,17 @@ def build(
     for name, value in admit_env(env, inventory):
         if clean(value, "derived"):
             items.append(StateItem(TRUSTED, f"{ENV_PREFIX}{name}={value}"))
+    examples, left = 0, HISTORY_BUDGET_BYTES
+    for example in history if isinstance(history, (tuple, list)) else ():
+        if examples == HISTORY_EXAMPLES:
+            break
+        item = history_item(example, context=context, seeds=seeds)
+        if item is None:
+            continue
+        size = len(item.text.encode("utf-8"))
+        if size <= left and item not in items:
+            items.append(item)
+            examples, left = examples + 1, left - size
     return tuple(items)
 
 
@@ -379,6 +487,7 @@ _KIND_BY_PREFIX = (
     (STATUS_PREFIX, "exit"),
     (OUTPUT_PREFIX, "output"),
     (ENV_PREFIX, "env"),
+    (HISTORY_PREFIX, "history"),
 )
 _KIND_OF_PLACEHOLDER = {
     CWD_WITHHELD: "cwd",
@@ -392,8 +501,8 @@ _KIND_OF_PLACEHOLDER = {
 
 def kind(text: object) -> str | None:
     """The session-log kind of an item text that ``build`` made: ``cwd``, ``command``,
-    ``exit``, ``output`` or ``env``. None for any other text: the log cannot say what
-    such an item is, so its record is not written in full."""
+    ``exit``, ``output``, ``env`` or ``history``. None for any other text: the log cannot
+    say what such an item is, so its record is not written in full."""
     if not isinstance(text, str):
         return None
     if text in _KIND_OF_PLACEHOLDER:

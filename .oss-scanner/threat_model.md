@@ -88,9 +88,11 @@ Treat all of the following as attacker-controlled:
 5. **The model's own output.** The proposal is untrusted *as a command*: wrong, steered,
    or hiding a privileged or destructive step. Everything the gate does assumes it is
    adversarial. The same holds for the `@@` loop's "goal reached" verdict.
-6. **Retrieved history.** nl-shell writes executed commands to `~/.bash_history` and
-   retrieves them as few-shot examples. A command steered by untrusted text could come
-   back looking clean.
+6. **Retrieved history.** nl-shell takes earlier turns from its session log and sends them
+   as few-shot examples (#79, `src/nl_shell/history.py`). A command steered by untrusted
+   text could come back looking clean, so only a turn whose record says it was untainted
+   is taken (see "What must hold"). `~/.bash_history` is not read: a line there has no
+   record of what was in the prompt.
 7. **Quarantined-reader output.** It is derived from attacker text, even though its shape
    is fixed (ADR-0017).
 8. **The local model socket** (`$XDG_RUNTIME_DIR/nl-shell/model.sock`, ADR-0018): meant to be
@@ -123,8 +125,10 @@ Treat all of the following as attacker-controlled:
     its exit status, its output after the secret filter and the per-output cap, and `LANG`
     and `TERM` (#11, `src/nl_shell/state_block.py`). Every `@@` loop starts with an empty
     one, whatever ran before it, and each later step sends only the status of the step
-    before. The shipped CLI starts no session, so there it stays empty. The `ls` of the cwd
-    and retrieved history are not built.
+    before. The shipped CLI starts no session, so there it stays empty. The state block
+    of the proposal path also holds up to three history examples (#79): a request and a
+    command of an earlier turn each, possibly of another session and another directory.
+    The `ls` of the cwd is not built.
 
 Trusted:
 - what the user types and their confirm and edit decisions;
@@ -292,6 +296,37 @@ Trusted:
   caller only on request. The confirmation interaction accepts a pending flag and shows
   "background output waiting", which the turn loop passes through. The turn loop does not
   read the background buffer for display or state in this slice.
+- **History gives back only what an untainted turn of the user held** (ADR-0016 point 4,
+  spec `session-log/v2` §7, `src/nl_shell/history.py`). What can enter a model request
+  from history: the request and the command of an earlier turn, as one state item
+  labelled `local-reference`, never `trusted`. They are the `input.text` and the `final`
+  of a full record with `tainted: false` as a JSON boolean, a `decision` of `ran` or
+  `edited` and exit status 0, of a turn in which the user asked in words (`plain` or
+  `one`) and the model answered with a command. What cannot: anything of an omitted
+  record, of a line the reader skips (not JSON, `v` not 2, a repeated key, a `tainted`
+  that contradicts the labels in `context`), of a turn without a record, and of
+  `~/.bash_history`, which is never read; a typed command; a step of an `@@` goal; any
+  `context` value, `proposal` or other field, so an example that one request carried
+  cannot come back as the request or the command of a later one; output of any kind,
+  which the log does not hold. The trust argument: the files are the user's own and
+  private by mode (`0700`/`0600`); the request is what the user typed; the command is
+  what the model proposed for it from a prompt without any untrusted item, or the user's
+  own edit of that, and it passed the gate and ran, after the user's confirm unless the
+  gate classed it read-only. Each record was checked by the secret filter when it was
+  written, and each retrieved text is checked again before it is sent, with the seed set
+  and the sensitive locations of the current request; one that is not clean is absent,
+  and without a filter context nothing is retrieved. The reader opens the `sessions`
+  directory and each file without following a symbolic link, skips what is not the
+  user's own regular file or is writable by group or others, and stops at fixed budgets
+  (16 files, 1 MiB a file, 64 KiB a line, 4096 lines); what it skips is no error and no
+  record. Because an example is `local-reference`, it does not mark a proposal as
+  "suggested after reading untrusted text" and the clean-room request keeps it.
+  Not defended: a process of the same user that rewrites a session file or adds one (it
+  is out of scope, see Attackers; the file has no signature, and such a process can plant
+  any example); a request the user typed that was itself copied from untrusted text; an
+  old example that is wrong today. An example only shapes a proposal: the proposal still
+  goes through the gate and the confirm like any other. With `--dev-teacher` the examples
+  go to the teacher endpoint with the rest of the state block (item 11).
 - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
   The reader's answer is rejected whole, never repaired, on any schema failure (extra
@@ -736,7 +771,7 @@ In order:
 5. the confirm UI and output rendering filter;
 6. the reader's schema validation;
 7. the agent loop (`@@`, step limit, per-step confirm, `sudo -k`);
-8. session logging and history write-back (taint and secrets);
+8. session logging, history retrieval and history write-back (taint and secrets);
 9. the installer (signed weights, privilege use).
 
 Lower priority: the intent classifier (a wrong route still goes through the gate),
@@ -960,6 +995,13 @@ session and fixture authority, and read the state out of the recorded model requ
 `:context`. The session's cwd is a link in a `proc` tree under a temporary directory, and the
 locale and terminfo inventories are given, so the tests read nothing of the host. The test of
 the `locale -a` call runs this Python as a stand-in program.
+The history-retrieval tests (`tests/test_history_retrieval.py`) run one REPL session that
+writes a session file in the temporary state directory and a second one that is asked
+something, and read what the second sent to the stub. Records the writer would not make
+(a contradicted `tainted`, a repeated key, a record whose context holds a planted example)
+and hostile files (a symbolic link, a group-writable file, a FIFO, files past a budget) are
+written into that directory by hand. Each exclusion stands next to an example that is
+retrieved, and the test's bash history file holds lines that must never show up.
 
 ## How we rate severity
 

@@ -72,6 +72,7 @@ lands, it is canonical and this table points to it.
 | **Execution filter** | Keeping a training pair only if its command ran correctly in a fresh snapshot of the target's VM (initially 26.04) |
 | **GGUF** | llama.cpp's model file format; one format for every GPU vendor |
 | **Grounded generation** | The teacher writes training pairs from a tool's real man page, not from memory |
+| **History example** | A request of an earlier turn and the command that ran for it, taken from a full, untainted record of the session log (never from `~/.bash_history`) and sent in the state block as `local-reference` |
 | **Intent classifier** | Tiny model that decides whether plain input is bash or natural language |
 | **Locally complete** | Works fully offline on the user's own hardware (ADR-0003) |
 | **Passthrough** | REPL mode where keystrokes go straight to the PTY and nothing is captured; used for sudo |
@@ -82,7 +83,7 @@ lands, it is canonical and this table points to it.
 | **Reference VM** | A per-target VM (initially Ubuntu 26.04) used as source of truth and execution sandbox at build time |
 | **Risk class** | read-only, mutating, session-altering, destructive or privileged |
 | **Session snapshot** | Aliases, functions, traps, `PATH` and hook hashes reported after every command; the gate resolves command words against it |
-| **State block** | What the command model knows about the session: cwd, last command, exit code, output tail, ls, filtered env, retrieved history examples — each item with its taint label |
+| **State block** | What the command model knows about the session: cwd, last command, exit code, output tail, ls, filtered env, retrieved history examples (from the session log) — each item with its taint label |
 | **Student** | The small model that ships, fine-tuned from teacher-generated data |
 | **Taint** | Label on each context item saying who could have written it: trusted, local-reference or untrusted |
 | **Teacher** | The large model on the developer's hardware that generates training data |

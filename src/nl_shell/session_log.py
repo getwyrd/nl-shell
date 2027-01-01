@@ -37,6 +37,12 @@ The parts:
 ``sessions_dir(env)`` and ``input_mode(prefix)``
     Where the files go (ADR-0020 point 1), and the ``input.mode`` name of a prefix mode.
 
+``read_records(env) -> Iterator[dict]``
+    The reader (spec §7.1): the records of the user's own session files, newest first. It
+    only reads. A directory or file it may not trust, a line that is no record and
+    everything past its budgets is skipped without an error. History retrieval
+    (``nl_shell.history``, #79) is its caller.
+
 The module reads ``seq``, ``ran``, ``status`` and ``pipestatus`` of a ``CommandResult`` and
 nothing else of it: captured output gets no field.
 """
@@ -77,6 +83,7 @@ __all__ = [
     "encode",
     "input_mode",
     "parse_line",
+    "read_records",
     "sessions_dir",
 ]
 
@@ -289,11 +296,13 @@ def _plain(value: object) -> Any:
 _ITEM = object()  # the path step into a list
 # Text that bash reads or the user typed. Every other string is "other", or "derived" for
 # the value of a context item of a derived kind, or "command" for the value of a context
-# item of the kind `command`: that is the text an earlier turn submitted, which that turn's
-# record held as `final` under the same rules. The walk reaches every string whatever its
-# place; these places only select the filter's rules for it.
+# item of the kinds `command` and `history`. A `command` item is the text an earlier turn
+# submitted, which that turn's record held as `final` under the same rules. A `history`
+# item is made of the `input.text` and the `final` of an earlier record (#79), which that
+# record held under the same rules too. The walk reaches every string whatever its place;
+# these places only select the filter's rules for it.
 _COMMAND_PLACES = frozenset({("input", "text"), ("final",), ("proposal", "command")})
-COMMAND_KIND = "command"
+COMMAND_KINDS = ("command", "history")
 
 
 def _texts(value: object, place: tuple = ()) -> Iterator[tuple[str, str]]:
@@ -306,7 +315,7 @@ def _texts(value: object, place: tuple = ()) -> Iterator[tuple[str, str]]:
             kind = value.get("kind")
             if isinstance(kind, str):
                 rules = "derived" if kind in DERIVED_KINDS else (
-                    "command" if kind == COMMAND_KIND else None)
+                    "command" if kind in COMMAND_KINDS else None)
         for key, item in value.items():
             yield key, "other"
             if rules and key == "value" and isinstance(item, str):
@@ -708,3 +717,158 @@ def _enter(parent: int, name: str, *, last: bool) -> int:
         os.close(fd)
         raise
     return fd
+
+
+# --- reading (spec §7.1) ----------------------------------------------------------------
+
+# The budgets of one pass over the session files. Retrieval makes one pass for each model
+# request, so together they bound the time a request waits for its history.
+# - Files: the 16 newest sessions. The name starts with the session's start time, so the
+#   newest are found without opening a file; older sessions are less likely to match what
+#   the user does now.
+# - Bytes of one file: 1 MiB, the secret filter's input bound. A record is rarely above
+#   1 KiB (its largest part is an output tail of at most 4096 bytes), so this is a session
+#   of a thousand turns or more. A larger file is skipped whole: reading a part of it
+#   would need a rule for which part.
+# - Bytes of one line: 64 KiB. The writer's largest line is a few times the output cap.
+# - Lines in all: 4096, each handed to the JSON parser once.
+# - Directory entries: the listing has to be read to its end to find the newest names. A
+#   directory with more entries than this is not read at all.
+READ_MAX_FILES = 16
+READ_MAX_FILE_BYTES = 1 << 20
+READ_MAX_LINE_BYTES = 1 << 16
+READ_MAX_LINES = 4096
+READ_MAX_ENTRIES = 1 << 16
+
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+# A mode with one of these bits lets someone other than the owner change the content.
+_OTHERS_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_NAME_STAMP = "00000000T000000Z-"  # 0: a digit; the rest as written
+_NAME_HEX = frozenset("0123456789abcdef")
+_NAME_SUFFIX = ".jsonl"
+
+
+def _is_session_name(name: object) -> bool:
+    """``name`` has the shape the writer gives a session file (spec §6.4)."""
+    if not isinstance(name, str) or len(name) != len(_NAME_STAMP) + 8 + len(_NAME_SUFFIX):
+        return False
+    for char, shape in zip(name, _NAME_STAMP):
+        if (char not in _DIGITS) if shape == "0" else (char != shape):
+            return False
+    digits = name[len(_NAME_STAMP):-len(_NAME_SUFFIX)]
+    return name.endswith(_NAME_SUFFIX) and all(char in _NAME_HEX for char in digits)
+
+
+def _open_for_reading(directory: Path) -> int:
+    """A descriptor of the ``sessions`` directory, for reading only.
+
+    The walk is the writer's (``_open_private_dir``), without its changes: nothing is
+    created and no mode is set. The last component must be a real directory of this user,
+    not a symbolic link, and not writable by group or others: in such a directory another
+    user could put or replace files. Raises ``OSError`` or ``_Refused``."""
+    parts = directory.parts
+    fd = os.open(parts[0], _PASS_FLAGS)
+    try:
+        for index, name in enumerate(parts[1:], start=2):
+            last = index == len(parts)
+            flags = _DIR_FLAGS | os.O_RDONLY | os.O_NOFOLLOW if last else _PASS_FLAGS
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        found = os.fstat(fd)
+        if (len(parts) < 2 or not stat.S_ISDIR(found.st_mode)
+                or found.st_uid != os.geteuid() or found.st_mode & _OTHERS_WRITE):
+            raise _Refused("not a private directory of this user")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _newest_names(dir_fd: int) -> list[str]:
+    """The names of the newest session files in the directory, newest first, at most
+    ``READ_MAX_FILES``. The order is that of the names, which start with the session's
+    start time; no file is opened and no file time is read. An empty list when the
+    directory has more than ``READ_MAX_ENTRIES`` entries."""
+    names: list[str] = []
+    with os.scandir(dir_fd) as entries:  # it reads through its own copy of the descriptor
+        for count, entry in enumerate(entries, start=1):
+            if count > READ_MAX_ENTRIES:
+                return []
+            if _is_session_name(entry.name):
+                names.append(entry.name)
+                if len(names) > 2 * READ_MAX_FILES:
+                    names = sorted(names, reverse=True)[:READ_MAX_FILES]
+    return sorted(names, reverse=True)[:READ_MAX_FILES]
+
+
+def _read_file(dir_fd: int, name: str) -> bytes | None:
+    """The bytes of the session file ``name``, or None when it is not a file the reader
+    may use: it must be a regular file of this user, not a symbolic link, not writable by
+    group or others, and at most ``READ_MAX_FILE_BYTES`` long. All of this is checked on
+    the open descriptor."""
+    try:
+        fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError:  # a symbolic link gives ELOOP
+        return None
+    try:
+        found = os.fstat(fd)
+        if (not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid()
+                or found.st_mode & _OTHERS_WRITE or found.st_size > READ_MAX_FILE_BYTES):
+            return None
+        data = bytearray()
+        while len(data) <= READ_MAX_FILE_BYTES:
+            chunk = os.read(fd, READ_MAX_FILE_BYTES + 1 - len(data))
+            if not chunk:
+                return bytes(data)
+            data += chunk
+        return None  # the file grew past the budget while it was read
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_records(env: Mapping[str, str] | None = None) -> Iterator[dict[str, Any]]:
+    """The records of the user's session files under ``sessions_dir(env)``, newest first:
+    the newest file first, and in a file the last line first. Full and omitted records
+    are both given, each as ``parse_line`` returned it.
+
+    The reader never raises and never changes anything on disk. It gives nothing for a
+    directory that is missing, is a symbolic link, belongs to another user or is writable
+    by group or others. It skips a file that ``_read_file`` refuses, a line that is no
+    record (spec §7.1), a line longer than ``READ_MAX_LINE_BYTES``, and bytes after the
+    last LF of a file, which are no whole line. It stops at the budgets above.
+
+    The file of a session that is still running is read like any other: its earlier turns
+    are the newest history there is."""
+    try:
+        directory = sessions_dir(env)
+        if not directory.is_absolute():
+            return
+        dir_fd = _open_for_reading(directory)
+    except (OSError, RuntimeError, KeyError, ValueError, _Refused):
+        return
+    try:
+        try:
+            names = _newest_names(dir_fd)
+        except OSError:
+            return
+        lines_left = READ_MAX_LINES
+        for name in names:
+            data = _read_file(dir_fd, name)
+            if data is None:
+                continue
+            lines = data.split(b"\n")
+            lines.pop()  # what follows the last LF: nothing, or a line that is not whole
+            for line in reversed(lines):
+                if lines_left <= 0:
+                    return
+                if len(line) > READ_MAX_LINE_BYTES:
+                    continue
+                lines_left -= 1
+                record = parse_line(line)
+                if record is not None:
+                    yield record
+    finally:
+        os.close(dir_fd)

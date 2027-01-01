@@ -20,7 +20,10 @@ What the command model knows about the session. Built fresh for every request:
   Butterfish) — long output goes to the quarantined reader instead;
 - `ls` of the cwd;
 - a filtered environment (ADR-0030 §1);
-- retrieved examples from the user's own `~/.bash_history` (ADR-0010).
+- retrieved examples from the user's own earlier turns, taken from the session log
+  (ADR-0010 for retrieval as personalization, ADR-0016 point 4 for which turns qualify).
+  `~/.bash_history` is not a source: a line there has no record of what was in the prompt
+  when the command was proposed.
 
 The training input format is the same as this prompt (ADR-0009), so the student learns to use
 exactly what the REPL gives it. `:context` shows the exact model input.
@@ -36,6 +39,7 @@ objects in the prompt's `{state}` slot:
 | `Last command exit status: N` | the control channel's done record | — |
 | `Last command output:` and the text | the command's capture, scrubbed by the secret filter when the command ends, then cut to the last 4096 bytes at a line boundary | the gate's `secret` label; a filter failure; not clean as kind `derived` |
 | `Environment: LANG=…`, `Environment: TERM=…` | the environment the session's bash was started with | not in the host's locale or terminfo inventory; not clean |
+| `Earlier request: …`, a line break, `Command that ran: …` (one item for each example, at most three) | the session log: `input.text` and `final` of an earlier turn's record (below) | a record that does not qualify; a request or command that is not clean as kind `command` now; more than 512 bytes |
 
 Every text passes the secret filter's check (`nl_shell.secret_filter`, ADR-0030) before it
 becomes an item, and only a clean one passes. The filter needs the cwd, the home the session
@@ -46,9 +50,55 @@ something is missing. So does output the cap cut, and background output that is 
 that is dropped leaves nothing. The captured bytes are not kept after the scrub; the
 filter's seed set is kept in memory for the session.
 
-Not built: the `ls` of the cwd (no rule says what to do in a sensitive cwd), retrieved
-history (#79), and routing long output to the reader. The shipped CLI starts no session, so
-its state block is empty. The `@@` loop still sends only the exit status of its last step.
+History examples (#79, `nl_shell.history`). For each request of the proposal path the
+REPL reads the user's session files (spec `session-log/v2` §7) and adds the earlier turns
+that are closest to the request, each as one item labelled `local-reference`:
+
+- **Source.** Only the files under `$XDG_STATE_HOME/nl-shell/sessions/`, the file of the
+  running session included. The reader (`session_log.read_records`) opens the directory
+  and each file without following a symbolic link and skips what is not the user's own
+  regular file or is writable by group or others. It reads the 16 newest sessions (by
+  file name, which starts with the start time), files of at most 1 MiB, lines of at most
+  64 KiB and 4096 lines in all. What it skips is no error and no record.
+- **Which record gives an example.** A full record with `tainted: false`, a `decision` of
+  `ran` or `edited`, a string `final` and exit status 0, of a turn in which the user asked
+  in words and the model answered with a command: `input.mode` `plain` or `one` with a
+  command proposal. A typed command has no request text, and a step of an `@@` goal is one
+  command of several. An omitted record, a skipped line and a turn without a record give
+  nothing. `passthrough` and `secret_output` do not exclude a record: they describe what
+  was typed or printed while the command ran, which no field holds.
+- **What is taken.** Two texts: the request (`input.text` without the blanks around it
+  and without the `@`, so what the model was asked then) and the command (`final`).
+  Nothing is taken from a `context` value, so an example that one request carried never
+  becomes the request or the command of a later example.
+- **Selection.** The measure is the share of words two requests have in common: the
+  number of words in both, divided by the number of words in either, over lower-case
+  runs of letters and digits without the router's English function words. Examples are
+  ranked by that share against the current request, then newest first; one that shares
+  no word is not used, and a command is used once. At most three are sent, of at most
+  512 bytes each and 1024 bytes together; an example is left out whole, never cut. The
+  same files and the same request give the same examples in the same order.
+- **Check before sending.** The request, the command and the item's whole text each
+  pass the secret filter as kind `command`, with the seed set, the cwd and the sensitive
+  locations of the current request. Those may differ from the ones the record was
+  written under. An example that is not clean is absent; there is no placeholder. Without
+  a filter context nothing is retrieved.
+- **Shape.** The item text is `Earlier request: <request>`, one line break, then
+  `Command that ran: <command>` to the end of the item. The request is one printable
+  line, so the first line break of the item is the one before the command. The examples
+  are the last items of the block. The block has no size rule of its own today; one
+  that comes later drops them first.
+
+The training format includes the examples because it is this prompt (ADR-0009): the
+target's `request_template` with `state_block.render(state_block.build(…))` in `{state}`.
+`build` takes the examples as values and reads no file, so whoever builds training input
+(M2, M3) calls the same two functions with examples of its own and gets the same shape.
+No code builds training input yet.
+
+Not built: the `ls` of the cwd (no rule says what to do in a sensitive cwd), and routing
+long output to the reader. The shipped CLI starts no session, so its state block is empty
+and it retrieves nothing. The `@@` loop still sends only the exit status of its last step,
+and no history examples.
 
 ## 8.2 Taint
 
@@ -69,7 +119,8 @@ What the label changes depends on the command's class:
 | privileged | confirm | **clean-room re-derivation**: the proposal is discarded and the model asked again with trusted and local-reference items only; only that answer is shown |
 
 Taint follows text across history: the session log records each turn's taint, and
-retrieval skips tainted turns.
+retrieval skips tainted turns (section 8.1). A retrieved example is `local-reference`,
+never `trusted`; the clean-room request keeps it.
 
 Taint is about **who could have written the text**, not whether it looks harmful. A clean
 `ls` listing is still untrusted, because a file name is attacker-chosen.
