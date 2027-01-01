@@ -264,7 +264,11 @@ Trusted:
   sensitive path, or the filter fails, the line is the omitted record: `v`, `seq`, `ts`,
   `tainted`, `secret_output`, `passthrough` and `omitted: true`, and no text. No field is
   ever dropped or rewritten on its own. Captured output, keystrokes forwarded to a running
-  command and what is typed during sudo passthrough have no field. The `sessions`
+  command and what is typed during sudo passthrough have no field. The output of the
+  turn's own command is scrubbed before the record is checked, so a value that this output
+  shows to be a credential is a seed for the check of the typed and the submitted text.
+  This also holds for a command whose snapshot degraded the session; a command that gave
+  no done record has no output that could be scrubbed. The `sessions`
   directory has mode `0700` and each file `0600`, created that way under any umask; a
   `sessions` directory that is a symbolic link or belongs to another user is refused, and
   a file is only ever created new, never opened through a link. When the directory or a

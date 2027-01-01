@@ -752,6 +752,10 @@ class Repl:
                 turn.result = done
                 if done.ran:
                     turn.decision = sent
+                    # Its output is scrubbed all the same. What the scrub finds is a seed
+                    # before this turn's record is checked, and a scrub that fails gives
+                    # the omitted record, as for a command that came back whole.
+                    self._scrub(session, done, verdict, ran_in)
                 else:
                     turn.secret_output = False
             return "Command submission did not complete."
@@ -824,6 +828,18 @@ class Repl:
         ``ran_in`` is the session's cwd from before the command was submitted. A command
         such as ``cat .ssh/config; cd /tmp`` names its file below that directory, so the
         command and its output are checked with it as well as with the cwd of now."""
+        kept = self._scrub(session, result, verdict, ran_in)
+        self._last = state_block.LastCommand(source, typed, result.status, kept, ran_in)
+
+    def _scrub(
+        self, session: Session, result: CommandResult, verdict: gate.Result, ran_in: str | None
+    ) -> state_block.Output:
+        """Scrub and cut the output of a command that ran, and give what may be kept.
+
+        Every command with a done record goes through here, also one that is not kept for
+        the next request: the scrub adds what it finds to the session's seed set, and the
+        log record of the same turn is checked with that set (ADR-0030 §2). A scrub that
+        fails marks the turn, so its record is the omitted one."""
         env, seeds = self._filter_facts(session)
         kept, self._seeds = state_block.keep_output(
             result.output,
@@ -836,7 +852,7 @@ class Repl:
         )
         if kept.filter_failed:
             self._turn.filter_failed = True
-        self._last = state_block.LastCommand(source, typed, result.status, kept, ran_in)
+        return kept
 
     def _state_items(self) -> Sequence[StateItem]:
         """The labelled items of the current request, before prompt selection: the
