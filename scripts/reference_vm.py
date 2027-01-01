@@ -85,6 +85,7 @@ TRANSFER_TIMEOUT = 1800          # reading the media volume, or one upload
 CONNECT_TIMEOUT = 10             # ssh's own connection timeout
 MEDIA_CAP = 16 * 1024**3         # most bytes read from a media volume without a pinned size
 GUEST_OUTPUT_CAP = 64 * 1024**2  # most bytes read from the known-state program, both streams
+CAPTURE_CAP = 16 * 1024**2       # most bytes kept of any other program's output, both streams
 DIFF_LINES = 20                  # most differing entries printed per part
 MIN_INSTALLED_BYTES = 512 * 1024**2
 
@@ -488,10 +489,12 @@ class Host:
             check: bool = True, stream: bool = False, show: bool = True,
             cap: int | None = None) -> subprocess.CompletedProcess:
         """Run one program. `stream` sends its output to our stderr as it comes (long
-        installs); otherwise the output is captured and returned. `cap` is for captured
-        output that the guest decides the size of: no more than that many bytes of it are
-        read, on any exit status (`read_capped`). Inside `wait_until` the program gets no
-        more than the time that wait has left, and is not started when none is left."""
+        installs); otherwise the output is captured and returned. No more than `cap` bytes
+        of captured output are read, on any exit status (`read_capped`): CAPTURE_CAP
+        unless the caller names another limit. A login attempt and a libvirt query are
+        answered by the guest or by libvirt, so neither decides how much memory this
+        script takes. Inside `wait_until` the program gets no more than the time that wait
+        has left, and is not started when none is left."""
         if show:
             self.show(argv, stdin_text)
         if self.dry:
@@ -501,17 +504,17 @@ class Host:
             if timeout <= 0:
                 raise TimedOut(f"no time left for: {what}")
         try:
-            if cap is not None and not stream:
-                status, out, err = read_capped(argv, what=what, timeout=timeout, cap=cap,
-                                               stdin_text=stdin_text)
+            if not stream:
+                status, out, err = read_capped(
+                    argv, what=what, timeout=timeout, stdin_text=stdin_text,
+                    cap=CAPTURE_CAP if cap is None else cap)
                 proc = subprocess.CompletedProcess(argv, status, out.decode(errors="replace"),
                                                    err.decode(errors="replace"))
-            else:
+            else:  # nothing is kept: the output goes to our stderr as it comes
                 proc = subprocess.run(
                     argv, input=stdin_text, text=True, errors="replace", timeout=timeout,
                     stdin=None if stdin_text is not None else subprocess.DEVNULL,
-                    stdout=sys.stderr if stream else subprocess.PIPE,
-                    stderr=None if stream else subprocess.PIPE,
+                    stdout=sys.stderr, stderr=None,
                     env={**os.environ, "LC_ALL": "C"},
                 )
         except FileNotFoundError:

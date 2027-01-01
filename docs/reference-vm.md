@@ -26,10 +26,13 @@ The installer is a volume in the pool. To put it there, once:
 
 ```bash
 iso=ubuntu-26.04-live-server-amd64.iso
-curl -LO "https://releases.ubuntu.com/26.04/$iso"
-virsh -c qemu:///system vol-create-as images "$iso" "$(stat -c %s "$iso")" --format raw
-virsh -c qemu:///system vol-upload --pool images "$iso" "$iso"
+curl -fLO "https://releases.ubuntu.com/26.04/$iso" &&
+  virsh -c qemu:///system vol-create-as images "$iso" "$(stat -c %s "$iso")" --format raw &&
+  virsh -c qemu:///system vol-upload --pool images "$iso" "$iso"
 ```
+
+The three commands are chained on purpose: if the download fails, or a volume of that name
+is already in the pool, nothing is uploaded over it.
 
 You do not have to check the download yourself. `build` reads the volume back through
 libvirt and stops unless its SHA-256 is the one pinned in `reference-vm.toml`, which is

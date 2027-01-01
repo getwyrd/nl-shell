@@ -1112,6 +1112,33 @@ def test_the_capped_reader_kills_and_reaps_a_program_that_sends_too_much(
     assert threading.active_count() == threads
 
 
+@pytest.mark.parametrize("stdout_bytes, stderr_bytes", [(400_000, 0), (0, 400_000)])
+def test_a_captured_call_without_a_limit_of_its_own_is_capped_too(
+        tmp_path, monkeypatch, stdout_bytes, stderr_bytes):
+    """A login attempt or a libvirt query names no cap. Its output is still not read
+    without end: the guest or libvirt decides how much of it there is."""
+    script = load_script()
+    monkeypatch.setattr(script, "CAPTURE_CAP", 300_000)
+    note = tmp_path / "pid"
+    argv = [sys.executable, "-c", SENDS_AND_STAYS, str(note), str(stdout_bytes), str(stderr_bytes)]
+    host = script.Host("stand-in:///", boot_timeout=30)
+    host.out = open(os.devnull, "w")
+    with host.out, pytest.raises(script.TooLarge, match="one SSH login attempt"):
+        host.run(argv, what="one SSH login attempt", check=False, show=False, timeout=30)
+    assert gone(int(note.read_text()))
+
+
+def test_a_captured_call_returns_text_and_status_as_before():
+    script = load_script()
+    host = script.Host("stand-in:///")
+    proc = host.run([sys.executable, "-c",
+                     "import sys; print('out'); print('err', file=sys.stderr); sys.exit(4)"],
+                    what="a small program", check=False, show=False, timeout=30)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (4, "out\n", "err\n")
+    with pytest.raises(script.Failed, match=r"a small program failed \(exit 4\): err"):
+        host.run(proc.args, what="a small program", show=False, timeout=30)
+
+
 def test_the_capped_reader_returns_status_and_both_streams_up_to_the_cap():
     script = load_script()
     echo = ("import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n"
@@ -1198,9 +1225,10 @@ def test_a_wait_gives_the_programs_it_runs_only_the_time_it_has_left(monkeypatch
     def virsh_takes_eight_seconds(argv, **options):
         given.append(options["timeout"])
         clock.now += 8
-        return subprocess.CompletedProcess(argv, 0, "running\n", "")
+        return 0, b"running\n", b""
 
-    monkeypatch.setattr(script.subprocess, "run", virsh_takes_eight_seconds)
+    # A captured call is read by `read_capped`, which gets the time limit.
+    monkeypatch.setattr(script, "read_capped", virsh_takes_eight_seconds)
     with pytest.raises(script.TimedOut, match="timed out after 20 s waiting for: the shutdown"):
         host.wait_until(lambda first: host.state("ref-a", show=False) == "shut off", timeout=20,
                         what="the shutdown")
