@@ -135,6 +135,12 @@ and `alias ll='ls -l'` stays session-altering. Stored code that the gate cannot 
 `trap "$x" EXIT` or the file of `BASH_ENV`, is at least destructive. The builtins and their options are
 the table `stores_code` of `commands.toml`.
 
+The script of a child shell such as `bash -c '…'` or `bash <<<'…'` stays code the gate cannot read,
+but the gate judges the code that it stores in the same way: a handler there runs when the child
+exits. So a proposal of `bash -c 'trap "sudo -i" EXIT'` is rejected, while
+`bash -c 'trap "echo bye" EXIT; ls'` stays destructive and can be confirmed. The other commands in
+such a script add nothing.
+
 Code the gate cannot read can still show something. When `bash -c '…'` holds one simple command that ends in a
 variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
 proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the

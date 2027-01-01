@@ -602,6 +602,12 @@ Trusted:
   at least `destructive`. In a script from a feed, a `sudo` in such code counts as reading that feed,
   and in an environment entry or a prefix assignment, as reading the feed of its command
   (`PROMPT_COMMAND='sudo ls' bash -i <<<x`).
+  The same goes for the code that the script of a child shell stores, where a handler runs at the
+  latest when the child exits. The gate reads the literal text of `-c`, and a here-string or
+  here-document that the shell takes for its script, for a shell with a target row (`bash`, `sh`, `su`
+  and the like). So a proposal of `bash -c 'trap "sudo -i" EXIT'` is rejected, and
+  `bash <<<'trap "sudo -i" EXIT'` is rejected for either origin. Everything else in such a script keeps
+  the unreadable-code floor.
   Residual gaps:
   - a value that a builtin writes by name (`read PROMPT_COMMAND`) has only the session-altering class;
   - what stored code changes for other commands, and the directory in which it runs (#192);
@@ -611,7 +617,12 @@ Trusted:
     that gets one of the variables, and the feed of a later command that inherits an exported one
     (`export PROMPT_COMMAND='sudo ls'; bash -i <<<x`): the command is `privileged`, but the gate does not
     reject the feed;
-  - the text of a plain `bash -c '…'` keeps the floor above and shows no elevation.
+  - apart from its stored code, the text of a plain `bash -c '…'` keeps the floor above and shows no
+    elevation: `bash -c 'sudo -i'` is `destructive` and not rejected. Its stored code is not read
+    either when the session's shell expands the text first (`bash -c "trap 'sudo -i' EXIT; $x"`), when
+    a pipe or a file brings it, behind an option that the row does not read as bash does
+    (`bash +e -c '…'`), behind a wrapper without a row (`ionice bash -c '…'`), or as the text of
+    `script -c`, `runuser -c` or `eval`.
 
   The gate rejects a builtin that
   writes or exports `SUDO_PROMPT` or `SUDO_ASKPASS` by a literal name (`export NAME`, `read NAME`,

@@ -82,6 +82,7 @@ EFFECTS = {
     "child-variable",
     "environment-file",
     "names",
+    "stdin-script",  # the shell reads its script from stdin, whatever its operands are
 } | CODE_EFFECTS
 # Reviewed split-string implementations a target row can select.
 SPLIT_GRAMMARS = {"uutils": uutils_env.expand}
@@ -118,6 +119,16 @@ class Stored(NamedTuple):
     fed: bool = False
 
 
+class Script(NamedTuple):
+    """Text that a shell of the command runs and that the gate does not assess in full. The gate
+    reads it only for the code that it stores (§4.1, *Stored code*)."""
+
+    # None stands for the here-feed of the command, until ``classify`` fills it in.
+    text: str | None
+    # The shell that runs it may have a feed as its stdin.
+    fed: bool = False
+
+
 @dataclass(frozen=True)
 class Verdict:
     cls: str
@@ -132,6 +143,8 @@ class Verdict:
     moves_cwd: bool = False
     # The code that the command stores for later.
     stored: tuple[Stored, ...] = ()
+    # The scripts of the shells that the command starts, which are read only for such code.
+    scripts: tuple[Script, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,6 +315,8 @@ def _rule(data, system_dirs, parent_options=None):
         raise ValueError("effect has no option grammar")
     if set(effects.values()) - EFFECTS:
         raise ValueError("unknown option effect")
+    if "stdin-script" in effects.values() and mode != "shell":
+        raise ValueError("only a shell reads its script from stdin")
     grammar = data.get("grammar")
     if (
         data.get("operand_role") == "stored-code"
@@ -915,6 +930,24 @@ def stored_in_assignments(
     return found, prefixes
 
 
+# What a level of quoting puts between the letters of a name: `tr""ap`, `tr$''ap`, or a line that
+# goes on.
+_QUOTING = re.compile("['\"$\\\\\n]")
+# An escape that `$'…'` turns into any character, or into such a line end.
+_SPELLS_ANY = re.compile(r"\\[0-7xuUn]")
+
+
+def may_store_code(text: str, storers: Iterable[str]) -> bool:
+    """Whether a walk of ``text`` can find stored code that the gate reads: the name of a builtin
+    that stores code, `PROMPT_COMMAND` or an exported function. The other variables give only the
+    floor. The name can stand in a script inside the text, which has a level of quoting more, so
+    all quoting is taken out first. An escape of `$'…'` can spell any name."""
+    if _SPELLS_ANY.search(text):
+        return True
+    bare = _QUOTING.sub("", text)
+    return any(name in bare for name in (*storers, "PROMPT_COMMAND", "BASH_FUNC_"))
+
+
 def _option_shown(word):
     """This word as an option, when it surely is one although its end is not literal:
     ``--user="$u"`` or ``-t"$p"``. No option is named `?`, so a name that is not complete stays
@@ -1270,6 +1303,8 @@ class _Assessment:
     stdin_classed: bool = False
     # The code that the command stores, in order. All trials share it: it only raises.
     stored: dict[Stored, None] = field(default_factory=dict)
+    # The scripts of the shells that the command starts. All trials share them too.
+    scripts: dict[Script, None] = field(default_factory=dict)
 
     def add(self, cls, reason, reject=False):
         if not self.settled_only:
@@ -1568,6 +1603,38 @@ class _Assessment:
         # What decision B′ reads is behind the floor already, and code in it stays opaque.
         if code is not None and not self.partial:
             self.stored[code] = None
+
+    def child_script(self, row, opts, operands, unknown, stdin):
+        """Record the script of a shell that this command starts, as far as the words show it. That
+        is the value of the row's text option. Bash and dash take `-c` for a flag and the first
+        operand for the text (`bash -c -e TEXT`), so that operand counts as well, unless the value
+        is a word that no shell takes for an option. Without a text option the shell reads its
+        stdin, unless the words prove that it only prints something or that an operand names the
+        file with the script. All of this only adds, so a word counts for each thing that it may
+        be."""
+        effects = [row.effects.get(opt) for opt, _ in opts]
+        texts = [value for effect, (_, value) in zip(effects, opts) if effect == "text"]
+        if not texts:
+            # A lone `-` ends the options.
+            named = operands[1:] if operands and _literal(operands[0]) == "-" else operands
+            proven = not unknown and "stdin-script" not in effects
+            queried = proven and "query" in effects and not operands
+            file = proven and bool(named) and names_a_file(named[0])
+            if stdin.kind in {"feed", "undecided"} and not queried and not file:
+                self.scripts[Script(None, True)] = None
+            return
+        follows = all(
+            value is not None
+            and value.literal
+            and not isinstance(value, _Attached)
+            and not value.text.startswith("-")
+            for value in texts
+        )
+        for word in texts + ([] if follows else operands[:1]):
+            # Only a text in which a walk can find such code is read, and asks for the stdin of
+            # the shell, which can take a walk too. Any other keeps its verdict and the allowance.
+            if word is not None and _text_known(word) and may_store_code(word.text, self.storers):
+                self.scripts[Script(word.text, self.fed(stdin))] = None
 
     def store_code(self, word, args, stdin):
         """Record the code that a builtin stores for later. What the words leave open counts as
@@ -2070,6 +2137,9 @@ class _Assessment:
                     signal |= readers
                 else:
                     signal_unread |= readers
+        if row.mode == "shell" and not uncertain:
+            # A word that only may be the command proves no shell.
+            self.child_script(row, opts, args, unknown, stdin)
         if unknown:
             if row.attrs.get("feed") and not dynamic:
                 self.add("privileged", "indeterminate elevation option", True)
@@ -2701,14 +2771,24 @@ def classify(
             direct=direct,
         )
     )
+    feed = _shown_script(invocation)
+    # A feed that the walk does not show, such as a pipe, stays unread. So does one in which no
+    # walk can find stored code.
+    read_feed = feed is not None and may_store_code(feed, policy.storers)
+    scripts = (
+        script if script.text is not None else script._replace(text=feed)
+        for script in state.scripts
+        if script.text is not None or read_feed
+    )
     return Verdict(
         state.cls,
         tuple(state.reasons) or (NOT_ALLOWLISTED,),
         state.rejected,
         stdin_classed=state.stdin_classed,
-        script=_shown_script(invocation) if state.reads_feed else None,
+        script=feed if state.reads_feed else None,
         moves_cwd=state.moves_cwd,
         stored=tuple(state.stored),
+        scripts=tuple(scripts),
     )
 
 
