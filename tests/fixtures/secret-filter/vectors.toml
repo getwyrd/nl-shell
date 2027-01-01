@@ -586,6 +586,19 @@ expect = ["[REDACTED]"]
 spans = ["cut <<BEGIN-KEY>>\nAAAAinventedAAAA\n<<END-KEY>>\ndone\n"]
 expect = ["[REDACTED]\ndone\n"]
 [[scrub.case]]
+# The head line is read as the terminal shows it: a colour change inside the delimiter
+# does not hide it.
+spans = ["-----BEGIN \u001b[31mPRIVATE KEY-----\nAAAAinventedAAAA\n"]
+expect = ["[REDACTED]"]
+[[scrub.case]]
+# A credential that the head line names is masked where it is repeated.
+spans = ["partial password=invented-head-value\ninvented-head-value again\n"]
+expect = ["[REDACTED]\n[REDACTED] again\n"]
+[[scrub.case]]
+# The same when the head line starts with bytes that are not UTF-8.
+spans_hex = ["fffe20746f6b656e3d696e76656e7465642d686561642d76616c75650a696e76656e7465642d686561642d76616c7565206f6b0a"]
+expect = ["[REDACTED]\n[REDACTED] ok\n"]
+[[scrub.case]]
 # A block that begins and ends in the head line leaves nothing open.
 spans = ["cut <<BEGIN-KEY>> AAAA <<END-KEY>>\nplain line\n"]
 expect = ["[REDACTED]\nplain line\n"]
@@ -905,6 +918,25 @@ kind = "command"
 expect = "covered"
 [[check.case]]
 text = 'docker run -e "TOKEN=$INVENTED_VALUE" app'
+kind = "command"
+expect = "clean"
+[[check.case]]
+# Single quotes count wherever the name stands in them.
+text = """echo '{"password":"$inventedLiteral"}'"""
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "echo 'prefix password=$inventedLiteral suffix'"
+kind = "command"
+expect = "covered"
+[[check.case]]
+# Inside double quotes a single quote is text, and bash expands the reference.
+text = """sh -c "docker run -e 'TOKEN=$INVENTED_VALUE' app\""""
+kind = "command"
+expect = "clean"
+[[check.case]]
+# An apostrophe that nothing closes quotes nothing.
+text = "why doesn't password=$INVENTED_VALUE work"
 kind = "command"
 expect = "clean"
 [[check.case]]

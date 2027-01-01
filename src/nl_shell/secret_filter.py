@@ -309,7 +309,9 @@ def _scrub(spans, truncated, context, seeds) -> Scrubbed:
         head = truncated and index == 0
         in_key = False
         if head:
-            data, in_key = _after_cut_head(data)
+            data, cut_line = _after_cut_head(data)
+            in_key, named = _read_head(cut_line, places)
+            payloads.update(named)
         text = _normalize(_decode(data))
         found = _match(text, _SCRUB_MODE, places, in_key)
         payloads.update(found.payloads)
@@ -390,11 +392,10 @@ def _head_controls(data: bytes):
                 yield position, _OTHER_C1
 
 
-def _after_cut_head(data: bytes) -> tuple[bytes, bool]:
-    """Drop the cut head line of a truncated capture: everything before the first line
-    feed that is not inside a control string (ADR-0030 §3). Returns the rest, which
-    starts at that line feed or is empty when the whole span is head, and whether the
-    head left a private-key block open.
+def _after_cut_head(data: bytes) -> tuple[bytes, bytes]:
+    """Split off the cut head line of a truncated capture: everything before the first
+    line feed that is not inside a control string (ADR-0030 §3). Returns the rest, which
+    starts at that line feed or is empty when the whole span is head, and the head.
 
     A control string can hold line feeds, so the head is followed through them. If the
     first control in the span closes a string (ST, or BEL as xterm ends an OSC), the cut
@@ -415,11 +416,28 @@ def _after_cut_head(data: bytes) -> tuple[bytes, bool]:
         elif kind != _OTHER_C1:  # inside a string only ST, BEL and ESC end it
             in_string = kind == _OPENS
     if cut < 0:
-        return b"", False
-    # The head is dropped whatever it holds. A BEGIN delimiter in it with no END after
-    # it means that what follows is the body of a key.
-    opened = _match_private_keys(data[:cut].decode("utf-8", "replace"), _Found())
-    return data[cut:], opened
+        return b"", data
+    return data[cut:], data[:cut]
+
+
+def _read_head(head: bytes, places: _Places) -> tuple[bool, set[str]]:
+    """What the cut head line still says although none of it is shown: whether it leaves
+    a private-key block open, so that what follows is the body of a key, and the
+    credential payloads it names, so that their copies further on are masked (ADR-0030
+    §2, literal copies). The line is read as the terminal would show it. Where it cannot
+    be read that way (it may start inside a character or a control sequence) it is read
+    as it stands, and it never makes the call fail."""
+    text = head.decode("utf-8", "replace")
+    try:
+        text = _normalize(text)
+    except _Stop:
+        pass
+    in_key = _match_private_keys(text, _Found())
+    try:
+        payloads = _match(text, _SCRUB_MODE, places).payloads
+    except _Stop:
+        payloads = set()
+    return in_key, payloads
 
 
 def _first_c1(data: bytes) -> int:
@@ -841,6 +859,7 @@ class _Quotes:
     def __init__(self, line: str) -> None:
         self._line = line
         self._known: dict[str, tuple[int, int]] = {}  # quote -> (asked from, answer)
+        self._single: list[tuple[int, int]] | None = None  # single-quoted regions
 
     def closing(self, quote: str, start: int) -> int:
         """The first ``quote`` at or after ``start`` that no backslash escapes, or -1."""
@@ -858,6 +877,45 @@ class _Quotes:
             at = line.find(quote, at + 1)
         self._known[quote] = (start, at)
         return at
+
+    def single_quoted(self, position: int) -> bool:
+        """Whether bash reads ``position`` inside single quotes that close on this line,
+        where it expands nothing. The line is read once, as bash quotes: a backslash
+        outside quotes takes the next character, double quotes run to their unescaped
+        end and hold single quotes as text, and single quotes run to the next one. A
+        single quote that nothing closes (an apostrophe in a sentence) quotes nothing."""
+        if self._single is None:
+            line = self._line
+            size = len(line)
+            regions: list[tuple[int, int]] = []
+            at = 0
+            while at < size:
+                char = line[at]
+                if char == "\\":
+                    at += 2
+                elif char == '"':
+                    at += 1
+                    while at < size and line[at] != '"':
+                        at += 2 if line[at] == "\\" else 1
+                    at += 1
+                elif char == "'":
+                    close = line.find("'", at + 1)
+                    if close < 0:
+                        break
+                    regions.append((at, close))
+                    at = close + 1
+                else:
+                    at += 1
+            self._single = regions
+        regions = self._single
+        low, high = 0, len(regions)
+        while low < high:  # the last region that opens before ``position``
+            middle = (low + high) // 2
+            if regions[middle][0] < position:
+                low = middle + 1
+            else:
+                high = middle
+        return low > 0 and position < regions[low - 1][1]
 
 
 def _help_row(line: str) -> tuple[int, int]:
@@ -1000,12 +1058,13 @@ def _named_at(line: str, start: int, end: int, mode: _Mode, in_authority: bool,
     # in `-e "KEY=value"` or `-H 'Authorization: value'`. Its unquoted value cannot run
     # past the quote that closes the argument.
     limit = size
-    literal = False  # the argument is in single quotes: bash expands nothing in it
     if not key_quoted and start > 0 and line[start - 1] in _QUOTES:
         close = quotes.closing(line[start - 1], value)
         if close >= 0:
             limit = close
-            literal = line[start - 1] == "'"
+    # In text that bash reads, a value inside single quotes is a literal: `$NAME` there
+    # is text and no reference (ADR-0030 §2).
+    literal = mode.shell_text and quotes.single_quoted(value)
 
     name = _classify(line[name_start:end], is_option)
     if not name.is_credential:
@@ -1063,9 +1122,7 @@ def _value(line: str, at: int, limit: int, mode: _Mode, json_key: bool, form: st
     quoted parts, and unquoted text up to whitespace or a structural delimiter. Unquoted
     text also ends at ``limit``, the quote that closes the argument the value stands in.
     A quoted part is read to its own closing quote, wherever that is. ``literal`` says
-    that the argument stands in single quotes, where ``$NAME`` is text and no reference.
-    Whether those quotes stand inside double quotes is not looked at: such a reference is
-    then taken for a payload, which only masks more."""
+    that the value stands inside single quotes, where ``$NAME`` is text and no reference."""
     size = len(line)
     if at >= limit:
         return _Value((), "", at, ())
