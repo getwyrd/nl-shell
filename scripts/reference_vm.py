@@ -751,7 +751,10 @@ def fetch_media(host: Host, pool: str, volume: str, spec: PackageSet, destinatio
     """Copy the media volume out through libvirt, hashing the bytes as they come. Returns
     the SHA-256; raises unless it is the pinned one. The copy is what the kernel and initrd
     are taken from, so they come from checked bytes."""
-    argv = host.virsh_argv("vol-download", "--pool", pool, volume, "/dev/stdout")
+    # virsh ends every command with a newline on stdout unless it is quiet. Here stdout is
+    # the media itself, so that newline would be one byte too many for the pinned size and
+    # would change the hash.
+    argv = host.virsh_argv("-q", "vol-download", "--pool", pool, volume, "/dev/stdout")
     host.show(argv)
     if host.dry:
         host.say(f"the bytes are hashed as they arrive and kept in {destination}; "

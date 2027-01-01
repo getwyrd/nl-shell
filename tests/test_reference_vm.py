@@ -95,7 +95,11 @@ if tool == "sudo":
 elif tool == "virsh":
     if args[0] != "-c" or args[1] != world["uri"]:
         fail("virsh was called without the connection URI", 64)
-    command, rest = args[2], args[3:]
+    # Real virsh writes a newline to stdout after every command unless it is told `-q`.
+    # The other answers below end with that newline already; a download needs it spelled
+    # out, because there stdout is the volume's content.
+    quiet = args[2] == "-q"
+    command, rest = args[2 + quiet], args[3 + quiet:]
     if command == "list" and rest == ["--all", "--name"]:
         print("".join(name + "\n" for name in domains))
     elif command == "vol-list":
@@ -112,6 +116,8 @@ elif tool == "virsh":
             fail("Storage volume not found")
         with open(rest[3], "wb") as out:
             out.write(Path(volume["content"]).read_bytes())
+        if not quiet:
+            sys.stdout.write("\n")
     elif command == "vol-create-as":
         if rest[1] in pools[rest[0]]:
             fail("storage volume exists already")
@@ -374,7 +380,8 @@ def test_build_reads_the_media_through_libvirt_before_it_creates_anything(host):
     result = build(host)
     assert result.returncode == OK, result.stderr
     calls = host.calls()
-    read = ["vol-download", "--pool", POOL, MEDIA_VOLUME, "/dev/stdout"]
+    # `-q`: without it virsh adds a newline to the content it writes to stdout.
+    read = ["-q", "vol-download", "--pool", POOL, MEDIA_VOLUME, "/dev/stdout"]
     download = next(index for index, call in enumerate(calls)
                     if call["tool"] == "virsh" and call["argv"][2:] == read)
     first_change = next(index for index, call in enumerate(calls)
@@ -860,7 +867,7 @@ def test_dry_run_prints_the_commands_and_the_answers_and_runs_nothing(host):
     out = result.stdout
     assert "nothing below is run" in out.splitlines()[0]
     for expected in (
-        f"+ virsh -c {URI} vol-download --pool {POOL} {MEDIA_VOLUME} /dev/stdout",
+        f"+ virsh -c {URI} -q vol-download --pool {POOL} {MEDIA_VOLUME} /dev/stdout",
         f"+ virsh -c {URI} vol-create-as {POOL} ref-a.qcow2 10GiB --format qcow2",
         f"+ virt-install --connect {URI} --name ref-a --transient ",
         f"+ virt-install --connect {URI} --name ref-a --import ",
