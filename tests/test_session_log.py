@@ -11,6 +11,7 @@ missing module is a failing test, not a collection error.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -201,13 +202,66 @@ def test_a_safe_turn_is_a_full_record_with_the_exact_text(state, command):
 
 def test_a_command_that_did_not_run_has_no_seq_exit_or_pipestatus(state):
     not_started = command_result(ran=False, seq=9, status=0, pipestatus=(0,))
-    record, _ = log_one(typed_and_run("printf hello;", result=not_started))
+    record, _ = log_one(turn("printf hello;", gate=gate_result(), result=not_started,
+                             final="printf hello;", final_by_user=True))
     assert_full(record)
     assert (record["seq"], record["exit"], record["pipestatus"]) == (None, None, [])
+    assert record["decision"] == "none" and record["final"] == "printf hello;"
     record, _ = log_one(turn("printf hello;", gate=gate_result("mutating"), decision="declined"))
     assert_full(record)
     assert (record["seq"], record["exit"], record["pipestatus"]) == (None, None, [])
     assert record["final"] is None and record["decision"] == "declined"
+
+
+@pytest.mark.parametrize("decision", ["ran", "edited"])
+def test_a_done_record_that_says_nothing_ran_cannot_be_logged_as_run(state, decision):
+    """History retrieval takes a command from a record that says `ran` or `edited`
+    (spec §7 rule 2), so the writer does not say so for a command that did not run."""
+    not_started = command_result(ran=False, seq=9, status=0, pipestatus=(0,))
+    facts = turn("printf hello;", gate=gate_result(), result=not_started, decision=decision,
+                 final="printf hello;", final_by_user=True)
+    with pytest.raises(ValueError, match="`decision`"):
+        session_log().build(facts, filter_context=filter_context(), seeds=seeds_of())
+    with session_log().SessionLog() as log:
+        with pytest.raises(ValueError, match="`decision`"):
+            log.write(facts, filter_context=filter_context(), seeds=seeds_of())
+        assert log.path is None or read_back(log.path)[0] == []
+
+
+def test_a_record_that_says_a_command_ran_holds_the_text_and_one_with_a_seq_says_so(state):
+    """Both ways of the tie between `decision` and the execution fields (spec §2 rule 4),
+    for the writer and for a line that is read back."""
+    module = session_log()
+    with pytest.raises(ValueError, match="`final`"):
+        module.build(turn("printf hello;", gate=gate_result(), result=command_result(),
+                          decision="ran"), filter_context=filter_context(), seeds=seeds_of())
+    for decision in ("none", "declined", "rejected"):
+        with pytest.raises(ValueError, match="`decision`"):
+            module.build(turn("printf hello;", gate=gate_result(), result=command_result(),
+                              decision=decision, final="printf hello;"),
+                         filter_context=filter_context(), seeds=seeds_of())
+    record, _ = log_one(typed_and_run("printf hello;"))
+    assert module.parse_line(module.encode(record)) == record
+    assert module.parse_line(module.encode({**record, "final": None})) is None
+    for decision in ("none", "declined", "rejected"):
+        assert module.parse_line(module.encode({**record, "decision": decision})) is None
+
+
+@pytest.mark.parametrize("mode", ["ask", "meta"])
+def test_a_question_or_a_meta_line_holds_no_decision(state, mode):
+    """A `?` line and a `:` line are turns with the decision `none` (spec §5 rule 3)."""
+    module = session_log()
+    record, _ = log_one(turn("what is this", mode=mode))
+    assert record["decision"] == "none"
+    for decision in ("ran", "edited", "declined", "rejected"):
+        final = "ls" if decision in ("ran", "edited") else None
+        result = command_result() if final else None
+        with pytest.raises(ValueError, match="`decision`"):
+            module.build(turn("what is this", mode=mode, decision=decision, final=final,
+                              result=result),
+                         filter_context=filter_context(), seeds=seeds_of())
+    ran = {**record, "decision": "ran", "final": "ls", "seq": 4, "exit": 0, "pipestatus": [0]}
+    assert module.parse_line(module.encode(ran)) is None
 
 
 def test_the_fields_of_a_confirmed_proposal_are_written_as_given(state):
@@ -360,6 +414,30 @@ def test_a_sessions_directory_that_is_a_link_is_refused_for_the_whole_session(st
         log.write(typed_and_run("printf hello;"), filter_context=filter_context(),
                   seeds=seeds_of())
     assert list(sessions(state).iterdir()) == [] and list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("lost", ["state", "nl-shell", "sessions"])
+def test_a_directory_another_session_creates_first_is_used(state, monkeypatch, lost):
+    # Two sessions write their first record at once: both find the directory missing, one
+    # creates it, and the other's mkdir fails because it now exists.
+    real_mkdir = os.mkdir
+    raced = []
+
+    def mkdir(name, mode=0o777, *, dir_fd=None):
+        if name == lost and not raced:
+            raced.append(name)
+            real_mkdir(name, 0o755, dir_fd=dir_fd)  # the other session, with its own umask
+            raise FileExistsError(errno.EEXIST, "File exists", name)
+        return real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    record, _ = log_one(typed_and_run("printf hello;"))
+    assert raced == [lost]
+    assert_full(record)
+    # The sessions directory is checked on its descriptor as always; one above it is the
+    # user's and stays as the other session left it.
+    assert mode_of(sessions(state)) == 0o700
+    assert mode_of(state) == (0o755 if lost == "state" else 0o700)
 
 
 def test_a_dangling_link_or_a_file_in_place_of_the_directory_is_refused(state, tmp_path):
