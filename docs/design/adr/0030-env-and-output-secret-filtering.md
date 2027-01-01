@@ -91,7 +91,10 @@ contiguous span.
   and YAML, a comma-separated value without intervening whitespace is one payload;
   JSON structure delimiters are not part of a JSON value. A value that opens with `[`
   or `{` is a list or an object written on one line: its contents through the matching
-  bracket are one payload, and the strings of a list are payloads too. A quoted value
+  bracket are one payload, and the strings of a list are payloads too; so is, at any
+  depth inside it, the string that follows a quoted key with a credential name, and each
+  string of a list that follows such a key; for a header name among those keys, the
+  header's own seeds as well (see Headers). A quoted value
   or a bracket that nothing closes on its line runs through the end of the line. A name
   that directly follows an opening quote stands inside a quoted argument, as in
   `-e "KEY=value"`, and its unquoted value ends at the quote that closes the argument.
@@ -100,7 +103,11 @@ contiguous span.
   a proposal's command, executed text), a value that is exactly one parameter
   expansion, `$NAME` or `${NAME}`, unquoted or inside double quotes, is not a payload:
   it is not masked, not seeded and not covered. Inside single quotes it is a literal
-  and stays a payload. In the same text a following token that starts with a
+  and stays a payload, wherever in the quoted text the name stands and also when the
+  quoted text runs over several lines. Which text is inside single quotes is read as
+  bash quotes it: a single quote inside double quotes is text, except inside a command
+  substitution `$(…)`; the text of a comment opens no quote; and a single quote that
+  nothing closes quotes nothing. Backquotes and here-documents are not read. In the same text a following token that starts with a
   redirection operator (`<` or `>`, also after a file-descriptor number, and `&>`) is
   never the payload of a long option, and an unquoted value ends at one. Neither rule
   applies to captured output or to any other text: in a JSON or YAML file a value such
@@ -135,13 +142,16 @@ contiguous span.
   userinfo get the numeric exception.
 - **URL userinfo.** For an ASCII scheme followed by `://`, look for userinfo in the
   same non-whitespace URL token. Scanning starts after `://`. The authority is the text
-  up to the first `/`, `?` or `#`, or the end of the token. The userinfo colon is the
+  up to the first `/`, `?` or `#`, up to the first character that no URL holds
+  unescaped (`"`, `<`, `>`, `\`, `^`, a backquote, `{`, `|`, `}`), or the end of the
+  token; so the host of a URL in a compact JSON text ends at the quote that closes its
+  string, and the key after it is read as a key. The userinfo colon is the
   first `:` in the authority; it must follow a nonempty username and stand before the
   separator. Without such a colon nothing is masked. If the authority holds an `@`, the
   separator is its last `@`. If it holds none and the token has a later `@`, the token
   has userinfo only when the text from the userinfo colon to the end of the authority
   is not a port (a port is empty or one to five ASCII digits). The password then holds
-  an unencoded `/`, `?` or `#`, and the separator is the last `@` before the first
+  an unencoded `/`, `?` or `#`, or one of those characters, and the separator is the last `@` before the first
   slash that follows the first later `@`, or the last `@` in the token if there is no
   such slash. An authority that starts with `[` (an IP literal) has userinfo only when
   the authority itself holds an `@`. Mask the entire
@@ -168,7 +178,11 @@ contiguous span.
   Check bare basenames only in a clearly file-operand position, or with explicit
   relative-path syntax. Exactly two positions count: a word after the command word
   `cat`, `head`, `tail`, `less` or `more` that does not start with `-`; and the value
-  of a long option named `file` or ending in a `file` component (`--key-file`). An
+  of a long option named `file` or ending in a `file` component (`--key-file`). A
+  command ends, and the next command word starts, at an unquoted `|`, `;`, `&`,
+  parenthesis or backquote, also inside a word: in `cat id_user|wc` the operand is
+  `id_user`, and in `echo ok;cat id_user` and `$(cat id_user)` the command word is
+  `cat`. The `&` of a redirection (`2>&1`, `&>file`) ends no command. An
   ordinary word in prose or a search pattern such as `git grep id_user` is not a
   file operand. Separately, mask `~`, `~/…` and absolute paths at or below the session's home
   directory only in collected env values and captured output, including their derived
@@ -245,9 +259,15 @@ potentially cut leading line through its first complete line boundary with `[RED
 (or mask the entire span if there is no such boundary). Track whether that boundary is
 inside a control sequence or an open private-key block so no partial command sequence
 or PEM body is exposed: when the first control of the retained span is a string
-terminator, the cut fell inside a control string, and the masked head runs to the first
-line boundary after that terminator; an `END … PRIVATE KEY` delimiter with no begin
-before it masks everything before it (rule 2). Scan the rest normally. Apply the per-output model token cap
+terminator (ST or BEL), the cut fell inside a control string, and the masked head runs
+to the first line boundary after that terminator; a control string that the head line
+opens belongs to the head through its terminator in the same way, and through the end
+of the span when nothing ends it; an `END … PRIVATE KEY` delimiter with no begin
+before it masks everything before it (rule 2), and a `BEGIN … PRIVATE KEY` delimiter in
+the head line with no end in that line masks what follows it, as if the whole block were
+in view. The head line is not shown, but it is read, as the terminal would show it: a
+credential payload that it names is a seed (rule 2, literal copies), so a copy of it in the rest of the
+capture is masked. Scan the rest normally. Apply the per-output model token cap
 after matching, clipping only between complete characters and preserving whole redaction
 markers. No separate unfiltered tail is available.
 
@@ -432,7 +452,9 @@ metadata-only v2 form above, not a missing record.
   request that needs them, and neither they nor the seed set are rebuilt at a restart
   (the REPL restarts no session yet); `LANG` is matched with
   `/usr/bin/locale -a`, run with `LC_ALL=C` only, at most two seconds and 1 MiB, and
-  `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`;
+  `TERM` with the entries of `/etc/terminfo`, `/lib/terminfo` and `/usr/share/terminfo`,
+  read for at most two seconds and 16,384 directory entries in all, and past either
+  limit no `TERM` is reported;
   the session hands over one joined capture, so the spans around a passthrough or
   alternate-screen gap are scrubbed as one text; nothing is routed to the reader; and
   the `@@` loop's own requests still carry the exit status only. The `secret` label is

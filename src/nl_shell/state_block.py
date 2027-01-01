@@ -52,7 +52,7 @@ import os
 import select
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from nl_shell import secret_filter, targets
@@ -427,6 +427,12 @@ LOCALE_TIMEOUT_S = 2.0
 # Bounds for both inventories: bytes read from `locale -a`, and names kept.
 INVENTORY_BYTES = 1 << 20
 INVENTORY_NAMES = 65536
+# Directory entries the terminfo traversal may visit, all directories together and the
+# names it rejects included: the full ncurses database has about 3,000, so this is five
+# times that, and a directory filled with other files cannot hold up the first request.
+TERMINFO_ENTRIES = 16384
+# Seconds the traversal may take: the time the locale listing gets, for a slow disk.
+TERMINFO_TIMEOUT_S = 2.0
 
 
 def read_cwd(pid: object, proc_root: str = "/proc") -> str | None:
@@ -455,20 +461,41 @@ def sensitive_locations(target_id: object) -> tuple[tuple[str, ...], tuple[str, 
     return found.paths, found.names
 
 
-def host_terminals(dirs: Sequence[str] = TERMINFO_DIRS) -> frozenset[str] | None:
+def host_terminals(
+    dirs: Sequence[str] = TERMINFO_DIRS,
+    *,
+    limit: int = TERMINFO_ENTRIES,
+    timeout: float = TERMINFO_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+) -> frozenset[str] | None:
     """The terminal names in the system terminfo directories: the entries of
-    ``<dir>/<first character>/``. None when no directory can be read or the names pass
-    ``INVENTORY_NAMES``."""
+    ``<dir>/<first character>/``. None when no directory can be read, when the traversal
+    visits more than ``limit`` directory entries in all (rejected names count too) or when
+    it is not done ``timeout`` seconds after it began, by ``clock``. A traversal that is
+    stopped gives no names at all: a part of the inventory would admit one ``TERM`` and
+    drop another by the order of the directory."""
+    deadline = clock() + timeout
+    visited = 0
+
+    def spent() -> bool:
+        nonlocal visited
+        visited += 1
+        return visited > limit or clock() >= deadline
+
     names: set[str] = set()
     readable = False
     for root in dirs:
         try:
             with os.scandir(root) as sections:
                 for section in sections:
+                    if spent():
+                        return None
                     if not section.is_dir():
                         continue
                     with os.scandir(section.path) as entries:
                         for entry in entries:
+                            if spent():
+                                return None
                             name = entry.name
                             if name[:1] == section.name and _value_shape(name) and entry.is_file():
                                 names.add(name)
@@ -477,7 +504,10 @@ def host_terminals(dirs: Sequence[str] = TERMINFO_DIRS) -> frozenset[str] | None
             readable = True
         except OSError:
             continue
-    return frozenset(names) if readable else None
+    # The last directory may have answered late: the deadline holds for the result too.
+    if not readable or clock() >= deadline:
+        return None
+    return frozenset(names)
 
 
 def host_locales(

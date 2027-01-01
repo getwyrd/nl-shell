@@ -2,7 +2,9 @@
 
 Nothing here runs a command: the gate only assesses the text. Each test builds its own files
 under ``tmp_path`` and passes that cwd and home to ``gate.classify``. The gate reads metadata
-only, so the devices under ``/dev`` and the files under ``/proc`` are looked at, never opened.
+only, and what it is told of any other path (``/dev``, ``/proc``, ``/etc``) comes from ``Host``,
+not from the machine that runs the suite. One test looks at the machine, behind the ``vm``
+marker: ``test_the_stand_in_tells_what_the_kernel_tells``.
 
 Every call is made in a test body or in a helper that it calls, and ``nl_shell.gate`` is imported
 there. The three tests under "the existing signature" pass only what ``classify`` took before
@@ -15,6 +17,7 @@ back by itself.
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import shutil
@@ -35,7 +38,71 @@ UNCHECKED = "cannot be checked"
 LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
 RANK = {"read-only": 0, "mutating": 1, "session-altering": 1, "destructive": 2, "privileged": 3}
 
+PID = "4242"
+DEVICE = stat.S_IFCHR | 0o666
+FOLDER = stat.S_IFDIR | 0o755
+PLAIN = stat.S_IFREG | 0o444
+
 both_origins = pytest.mark.parametrize("origin", ["typed", "proposal"])
+
+
+class Host:
+    """What the gate is told of the file system outside the directories that the tests build.
+
+    It stands in for the ``os`` of ``nl_shell.gate.sensitive``, which takes ``lstat`` and
+    ``readlink`` from there and nothing else. A path under pytest's temporary directory, or
+    above it, is the real one. Any other path is what ``modes`` and ``links`` say, and a path
+    in neither does not exist. ``asked`` holds the paths that were answered from here."""
+
+    def __init__(self, base: str, pid: str = PID):
+        self.base = base
+        self.modes = {
+            "/dev": FOLDER,
+            "/etc": FOLDER,
+            "/etc/shadow": PLAIN,
+            "/proc": FOLDER,
+            "/proc/cpuinfo": PLAIN,
+            **{f"/dev/{name}": DEVICE for name in ("null", "tty", "urandom", "zero")},
+            **{f"/proc/{process}/{name}": PLAIN
+               for process in ("self", pid) for name in ("status", "stat", "limits")},
+        }
+        self.links = {"/proc/mounts": "self/mounts"}
+        self.asked: list[str] = []
+
+    def _built(self, path: str) -> bool:
+        return (path + "/").startswith(self.base + "/") or self.base.startswith(
+            path.rstrip("/") + "/"
+        )
+
+    def lstat(self, path: str) -> os.stat_result:
+        if self._built(path):
+            return os.lstat(path)
+        self.asked.append(path)
+        mode = stat.S_IFLNK | 0o777 if path in self.links else self.modes.get(path)
+        if mode is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return os.stat_result((mode, *(0,) * 9))
+
+    def readlink(self, path: str) -> str:
+        if self._built(path):
+            return os.readlink(path)
+        if path not in self.links:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
+        return self.links[path]
+
+
+@pytest.fixture(autouse=True)
+def host(request, tmp_path_factory, monkeypatch):
+    """``Host`` in place of the machine's file system, for every test but a ``vm`` one."""
+    if request.node.get_closest_marker("vm"):
+        return None
+    from nl_shell.gate import sensitive
+
+    stand_in = Host(str(tmp_path_factory.getbasetemp()))
+    # Before this issue the module had no ``os``: the tests must still get to their assertion.
+    # ``test_a_host_path_is_what_the_file_system_says_it_is`` fails if the gate does not ask here.
+    monkeypatch.setattr(sensitive, "os", stand_in, raising=False)
+    return stand_in
 
 
 def shipped():
@@ -137,7 +204,6 @@ RAISED = [
 ]
 SECRET_ROWS = (37, 38, 39, 40, 42, 50)
 CONTROLS = [
-    (41, "grep -r token ~/src", (NA,)),
     (43, "printenv", (LIVE,)),
     (44, "cat README.md", (LIVE,)),
     (51, "cat /proc/self/status", (LIVE,)),
@@ -163,6 +229,17 @@ def test_a_control_row_gets_no_reason_of_this_step(tmp_path, origin, row, comman
     assert result.sensitive_locations == ()
     # `printenv` dumps the environment: the label, and no other class (§8.4).
     assert result.output_label == ("secret" if row == 43 else None)
+
+
+@both_origins
+def test_row_41_is_no_match_of_the_shipped_grep(tmp_path, origin):
+    # The shipped `grep` has no `-r` (#12), so the row is not the control that the spec wrote.
+    # Without `-r`, grep reads no directory, and the §2 file-type rule says so.
+    result = World(tmp_path).assess("grep -r token ~/src", origin=origin)
+    assert result.reasons == (
+        NA, "grep: argument is not a literal: ~/src", f"{NOT_REGULAR}: ~/src",
+    )
+    assert (result.output_label, result.sensitive_locations) == (None, ())
 
 
 def test_a_near_miss_of_a_listed_path_is_not_sensitive(tmp_path):
@@ -480,19 +557,63 @@ def test_the_files_of_a_process_are_sensitive_on_every_target(path):
 @pytest.mark.parametrize("name", ["status", "stat", "limits"])
 def test_three_files_of_a_process_are_open(tmp_path, name):
     world = World(tmp_path)
-    for path in (f"/proc/self/{name}", f"/proc/{os.getpid()}/{name}", f"/proc//self/{name}"):
+    for path in (f"/proc/self/{name}", f"/proc/{PID}/{name}", f"/proc//self/{name}"):
         assert world.assess(f"cat {path}").reasons == (LIVE,), path
     assert ours(world.assess("cat /proc/cpuinfo")) == []
 
 
-def test_a_link_to_a_process_file_is_sensitive(tmp_path):
+def test_a_link_to_a_process_file_is_sensitive(tmp_path, host):
     world = World(tmp_path)
     (world.cwd / "e").symlink_to("/proc/self/environ")
     result = world.assess("cat e")
     assert result.reasons == (LIVE, "reads /proc/self/environ")
     # `/proc/mounts` is a link into `/proc/self` (§8.1 resolves, §8.6 then applies).
-    if os.path.islink("/proc/mounts"):
-        assert "reads /proc/self/mounts" in world.assess("cat /proc/mounts").reasons
+    assert world.assess("cat /proc/mounts").reasons == (LIVE, "reads /proc/self/mounts")
+    del host.links["/proc/mounts"]
+    host.modes["/proc/mounts"] = PLAIN
+    assert world.assess("cat /proc/mounts").reasons == (LIVE,)
+
+
+def test_a_host_path_is_what_the_file_system_says_it_is(tmp_path, host):
+    """The rows on `/dev` and `/proc` hold because of the type that ``Host`` gives, not because
+    of the name: with another type, or without the file, each result changes."""
+    world = World(tmp_path)
+    assert world.assess("cat /dev/tty").reasons == (LIVE, f"{NOT_REGULAR}: /dev/tty")
+    assert world.assess("cat /proc/self/status").reasons == (LIVE,)
+    assert world.assess("ls </dev/null").reasons == (LIVE, f"{NOT_REGULAR}: /dev/null")
+    assert {"/dev/tty", "/proc/self/status", "/dev/null"} <= set(host.asked)
+    host.modes.update({"/dev/tty": PLAIN, "/proc/self/status": FOLDER, "/dev/null": PLAIN})
+    assert world.assess("cat /dev/tty").reasons == (LIVE,)
+    assert world.assess("cat /proc/self/status").reasons == (
+        LIVE, f"{NOT_REGULAR}: /proc/self/status",
+    )
+    assert world.assess("ls </dev/null").reasons == (LIVE,)
+    for path in ("/dev/tty", "/proc/self/status", "/dev"):
+        del host.modes[path]
+    assert world.assess("cat /dev/tty").reasons == (LIVE, f"{MISSING}: /dev/tty")
+    assert world.assess("cat /proc/self/status").reasons == (
+        LIVE, f"{MISSING}: /proc/self/status",
+    )
+    assert world.assess("ls </dev/null").reasons == (LIVE, f"{MISSING}: /dev/null")
+
+
+@pytest.mark.vm
+def test_the_stand_in_tells_what_the_kernel_tells(tmp_path):
+    """The one test that looks at the machine: what ``Host`` says of `/dev`, `/proc` and `/etc`
+    is what the reference VM says, and the gate reads it there as it reads the stand-in."""
+    pid = str(os.getpid())
+    stand_in = Host(str(tmp_path), pid)
+    for path, mode in stand_in.modes.items():
+        assert stat.S_IFMT(os.lstat(path).st_mode) == stat.S_IFMT(mode), path
+    for path, target in stand_in.links.items():
+        assert os.readlink(path) == target, path
+    world = World(tmp_path)
+    for path in ("/dev/urandom", "/dev/zero", "/dev/tty", "/dev/null"):
+        assert world.assess(f"cat {path}").reasons == (LIVE, f"{NOT_REGULAR}: {path}")
+    for path in ("/proc/self/status", f"/proc/{pid}/stat", "/proc/self/limits", "/proc/cpuinfo"):
+        assert world.assess(f"cat {path}").reasons == (LIVE,), path
+    assert world.assess("cat /proc/mounts").reasons == (LIVE, "reads /proc/self/mounts")
+    assert world.assess("cat /proc/self/environ").reasons == (LIVE, "reads /proc/self/environ")
 
 
 # --- recursive readers -------------------------------------------------------------------
@@ -538,25 +659,27 @@ def test_a_recursive_reader_above_a_listed_path_is_raised(tmp_path, command):
 
 
 @pytest.mark.parametrize(
-    "command",
+    "command, file_type",
     [
-        "grep token ~",
-        "grep -n token ~",
-        "cp ~ /mnt/backup",
-        "cp -v ~ /mnt/backup",
-        "find ~ -name token",
-        "ls ~",
-        "du -sh ~",
-        "grep -r token ~/src",
-        "cp -r ~/src /mnt/backup",
-        "tar cf /mnt/backup.tar ~/src",
-        "rsync ~/src /mnt/backup",
-        "find ~/src -exec cat {} +",
+        # `grep` is a content reader of the shipped allowlist (#12). A directory is no file that
+        # it reads without `-r`, which has no entry: the §2 file-type rule names the operand.
+        ("grep token ~", [f"{NOT_REGULAR}: ~"]),
+        ("grep -n token ~", [f"{NOT_REGULAR}: ~"]),
+        ("cp ~ /mnt/backup", []),
+        ("cp -v ~ /mnt/backup", []),
+        ("find ~ -name token", []),
+        ("ls ~", []),
+        ("du -sh ~", []),
+        ("grep -r token ~/src", [f"{NOT_REGULAR}: ~/src"]),
+        ("cp -r ~/src /mnt/backup", []),
+        ("tar cf /mnt/backup.tar ~/src", []),
+        ("rsync ~/src /mnt/backup", []),
+        ("find ~/src -exec cat {} +", []),
     ],
 )
-def test_without_the_recursive_form_an_ancestor_is_not_raised(tmp_path, command):
+def test_without_the_recursive_form_an_ancestor_is_not_raised(tmp_path, command, file_type):
     result = World(tmp_path).assess(command)
-    assert ours(result) == [], result
+    assert ours(result) == file_type, result
     assert (result.output_label, result.sensitive_locations) == (None, ())
 
 

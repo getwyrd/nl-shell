@@ -1,7 +1,8 @@
 # Ubuntu 26.04 (Resolute), policy-gate/v1 §6.2–§6.4 and Versioning
-# (docs/design/specs/policy-gate/v1.md:140–185, 239–244). This is reviewed
-# candidate data, not authorization. The highest class from the complete gate
-# wins (§1). Human review is required for each entry.
+# (docs/design/specs/policy-gate/v1.md). This is reviewed candidate data, not
+# authorization. The highest class from the complete gate wins (§1). Human
+# review is required for each entry. §6.4 of the spec lists the same commands
+# as this file (tests/test_gate_allowlist.py compares the two).
 #
 # Deployment prerequisite for #12/#198: locate the system package's installed
 # targets/ root from the installed application, never from cwd, user config or
@@ -30,6 +31,13 @@
 # redirection, standalone cat - is mutating like bare cat (vector 19). When a
 # command also names a real file, that does not make an explicit stdin read
 # harmless. Apply the full §2 regular-file and terminal checks.
+#
+# Text operands / #12: text_operands = N says that the first N operands are
+# text for the command (the pattern of grep, the sets of tr) and not files.
+# They do not satisfy the §2 keyboard-sink check, are not held to the §2
+# regular-file rule and are not read as paths for §8. text_options would name
+# the options that bring the text in place of those operands (grep -e PATTERN,
+# -f FILE); no entry below uses it.
 
 # https://manpages.ubuntu.com/manpages/resolute/man1/rust-cat.1.html
 # Line numbering and blank-line condensation only.
@@ -102,6 +110,52 @@ stdin = true
 [sha256sum]
 stdin = true
 
+# https://manpages.ubuntu.com/manpages/resolute/man1/grep.1.html
+# GNU grep 3.12, not rust-coreutils. One pattern, then files. text_operands
+# makes the pattern no file: grep foo alone reads the terminal (§2), and
+# grep foo f reads f. Flags only:
+# - which matcher: -E -F -G;
+# - how a line matches: -i --no-ignore-case -v -w -x;
+# - what is printed: -c -L -l -o -q -s, and before each line -b -H -h -n -T -Z;
+# - how input is read: -a -I -U -z --line-buffered.
+# Left out:
+# - every option with a value (-e, -f, -m, -A, -B, -C, -d, -D, --label,
+#   --binary-files, --include, --exclude, --exclude-from, --exclude-dir,
+#   --group-separator). With POSIXLY_CORRECT set, GNU grep takes what follows
+#   the first operand for files, also an option and its value
+#   (grep x f -m /dev/tty), and the §2 file-type rule does not see those. -f
+#   and --exclude-from also read a file of their own, and -f - reads stdin;
+# - -r, -R and -d: recursion (§8.2). Without a file they read the working
+#   directory, not stdin;
+# - --color: optional attached value (see the deferrals below). -P: another
+#   matcher (PCRE2), not reviewed. -NUM, -y, --help and -V: not needed.
+# egrep and fgrep have no entry: on Resolute they are sh scripts that start
+# grep by name.
+[grep]
+flags = [
+  "-E", "--extended-regexp", "-F", "--fixed-strings", "-G", "--basic-regexp",
+  "-i", "--ignore-case", "--no-ignore-case", "-v", "--invert-match",
+  "-w", "--word-regexp", "-x", "--line-regexp",
+  "-c", "--count", "-L", "--files-without-match", "-l", "--files-with-matches",
+  "-o", "--only-matching", "-q", "--quiet", "--silent", "-s", "--no-messages",
+  "-b", "--byte-offset", "-H", "--with-filename", "-h", "--no-filename",
+  "-n", "--line-number", "-T", "--initial-tab", "-Z", "--null",
+  "-a", "--text", "-I", "-U", "--binary", "-z", "--null-data", "--line-buffered",
+]
+text_operands = 1
+stdin = true
+
+# https://manpages.ubuntu.com/manpages/resolute/man1/rust-tr.1.html
+# Translates, squeezes or deletes characters from stdin to stdout. tr opens no
+# file: its operands are one or two sets, so text_operands covers both and tr
+# always needs a stdin that is proven not to be the terminal (§2). -C is not in
+# the manual and is left out.
+[tr]
+flags = ["-c", "--complement", "-d", "--delete", "-s", "--squeeze-repeats", "-t", "--truncate-set1"]
+max_operands = 2
+text_operands = 2
+stdin = true
+
 # https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html
 # Bash pwd's logical/physical display, with no operands.
 [pwd]
@@ -161,12 +215,12 @@ max_operands = 0
 max_operands = 0
 
 # Deliberate deferrals (absence denies):
-# - Colored ls and the grep family: the stock ls/grep aliases expand to
-#   --color=auto (§7.1, ADR-0013:65–66). --color takes an optional attached
-#   value, not a following value. §6.2 cannot pin that shape. Omit ls -l
-#   (NSS name lookups) and recursive modes. Omit grep, egrep and fgrep
-#   entirely: a positional pattern isn't a file or evidence of nonterminal
-#   stdin. Recursion, device reads and pattern-file indirection also need review.
+# - Colored ls and grep: the stock ls/grep aliases expand to --color=auto
+#   (§7.1, ADR-0013:65–66). --color takes an optional attached value, not a
+#   following value. §6.2 cannot pin that shape, so after the alias expansion
+#   of §7 neither entry matches yet (#192). Omit ls -l (NSS name lookups) and
+#   recursive modes. grep's recursion, device actions, pattern files and
+#   egrep/fgrep are left out at its entry above.
 # - tree: output-file mode and recursive path checks. stat, id, whoami,
 #   groups: NSS can look up names over the network, including bare stat
 #   and stat -c %U/%G. ps: PS_FORMAT may select name columns.
@@ -189,10 +243,14 @@ max_operands = 0
 #   --from-file/--to-file option paths.
 # - sort can spill to temporary files even without -o/--output, -T or
 #   --compress-program. See https://manpages.ubuntu.com/manpages/resolute/man1/rust-sort.1.html
-# - tr: set operands are not files and never satisfy the stdin rule. column:
-#   option-supplied input paths. xxd: reverse mode and second (output) operand.
-#   jq: a filter isn't a file operand. Defer also its option-supplied paths
-#   (--rawfile, --slurpfile, -f/--from-file, -L).
+# - column: option-supplied input paths. xxd: reverse mode and second (output)
+#   operand.
+# - jq: text_operands could say that the filter is no file, but the filter is a
+#   program that §6.2 cannot limit. In jq 1.8.1 it reads the environment (env,
+#   $ENV) and any .json or .jq file by a path inside the filter
+#   (import "f" as $x {search: "/dir"}), which §8 cannot see, and ~/.jq is
+#   loaded into every filter. Defer also its option-supplied paths (--rawfile,
+#   --slurpfile, -f/--from-file, -L).
 # - printf: Bash -v and %n assign shell variables. §6.2 can't limit formats.
 # - du: recursive paths and indirect file operands (--files0-from).
 #   df: default filesystem set can include network mounts. Defer free, uptime,
@@ -222,19 +280,15 @@ max_operands = 0
 # - git, awk, sed, find, xargs, watch, timeout: §6.4 excludes execution-capable
 #   shapes, including repository-configured git helpers.
 #
-# Conformance debt (policy-gate/v1:256–260, 283, 297, 308, 365–366). These are
-# deliberate narrowings under Versioning (:241–244), not passing gate vectors.
-# At the allowlist step these shapes are mutating / "not allowlisted":
-#   1  ls -la: not read-only, including after the default alias expansion.
-#   2  du -sh ~/*: not read-only.
-#   3  du function: remains mutating, but not with the "function" reason.
-#   5  du -sh with changed PATH: remains mutating, without the live
-#      "not a system command"/"session changed" reason expected by the vector.
-#   6  ls with a DEBUG trap: the stock alias itself can already make the
-#      command mutating, so its live reason also needs reconciliation.
-#   28 systemctl status ssh: not read-only.
-#   41 grep -r token ~/src: not read-only.
-#   52 ls /dev: not read-only.
-#   Open questions note (line 366): cd is not read-only with this data.
-# #12/#198 must reconcile each difference in a versioned spec/vector amendment
-# before the target's gate-vectors can pass. Neither §2 nor §7 is changed here.
+# Spec and vectors (#12). §6.4 of the spec now lists the entries of this file,
+# so the deferrals above are no longer differences from it. Row 28 of the
+# spec's vectors (systemctl status ssh) is mutating, and row 52 (ls /dev)
+# passes as written. Rows 1, 2, 3, 5, 6 and 41 are still written for ls -l, du
+# and grep -r, which have no entry here. They need §7 or a `~` or glob word and
+# are not in gate-vectors.toml. #192 restates them when it adds them there:
+#   1  ls -la: -l is not listed, and the stock alias adds --color=auto.
+#   2  du -sh ~/*: du has no entry.
+#   3, 5  du: mutating as the row expects, but as "not allowlisted".
+#   6  ls with a DEBUG trap: the stock alias alone makes it mutating.
+#   41 grep -r token ~/src: -r is not listed.
+# The spec's open question on cd now says that cd has no entry.

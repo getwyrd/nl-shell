@@ -68,7 +68,9 @@ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate
 The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
 `inventory.toml`, `sensitive.toml`, `gate-vectors.toml` and `prompts/`, plus
 `sudo-pty-vectors.toml`, the privilege prompts captured on the reference VM (#24), which
-only tests read. The gate reads the reviewed system directories and the directory symlinks
+only tests read, and `reference-vm.toml`, the installer hash and package set that
+`scripts/reference_vm.py` builds that VM from (#22, [runbook](../../reference-vm.md)),
+which nl-shell never reads. The gate reads the reviewed system directories and the directory symlinks
 that lead to them from `commands.toml`. `inventory.toml` is output of
 `scripts/harvest_inventory.py` to compare that data with; the gate does not read it.
 Targets are not packaged yet (#48, #50).

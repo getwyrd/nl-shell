@@ -19,10 +19,10 @@ sequenceDiagram
     participant M as Command model
     participant G as Policy gate
     participant B as bash (PTY)
-    U->>R: "show disk usage of my home folder, sorted"
+    U->>R: "which lines of notes.txt mention the backup"
     R->>R: route: natural language
     R->>M: prompt = state block + intent
-    M-->>R: du -sh ~/* | sort -h  (risk: read-only)
+    M-->>R: grep -n backup notes.txt  (risk: read-only)
     R->>G: parse and class
     G-->>R: read-only, context clean
     R->>B: run

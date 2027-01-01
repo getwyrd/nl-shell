@@ -16,7 +16,10 @@ Nothing here reads the host: the working directory comes from a ``proc`` tree un
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import io
+import itertools
 import json
 import os
 import sys
@@ -129,10 +132,10 @@ class FakeSession:
         pass
 
 
-def drive(monkeypatch, session, turns, responses=()):
+def drive(monkeypatch, session, turns, responses=(), inventory=lambda: INVENTORY):
     """Run the REPL over ``turns``. Every command is classed read-only, so it runs without
-    a confirm; ``session.labels`` gives a command's ``output_label``. Returns the stub and
-    what the REPL printed."""
+    a confirm; ``session.labels`` gives a command's ``output_label``. ``inventory`` stands
+    in for the host's. Returns the stub and what the REPL printed."""
     lines = iter(turns)
 
     def read(prompt):
@@ -155,7 +158,7 @@ def drive(monkeypatch, session, turns, responses=()):
     # the production change.
     monkeypatch.setattr(repl, "_session", session, raising=False)
     monkeypatch.setattr(repl, "_authority", authority, raising=False)
-    monkeypatch.setattr(repl, "_inventory", lambda: INVENTORY, raising=False)
+    monkeypatch.setattr(repl, "_inventory", inventory, raising=False)
     assert repl.run() == 0
     return stub, out.getvalue()
 
@@ -438,6 +441,39 @@ def test_lang_and_term_outside_the_inventory_are_omitted(monkeypatch, tmp_path, 
             assert name not in raw
     for value in changed.values():
         assert value == "xterm-256color" or value not in raw
+
+
+def test_a_crowded_terminfo_directory_reports_no_term(monkeypatch, tmp_path, crowded_terminfo):
+    from nl_shell import state_block
+
+    def host(root):
+        return lambda: state_block.Inventory(
+            locales=INVENTORY.locales, terminals=state_block.host_terminals([root])
+        )
+
+    plain = tmp_path / "terminfo"
+    _terminfo(plain, ["x/xterm-256color", "x/x not a name"])
+    stubs = []
+    for number, root in enumerate((plain, crowded_terminfo)):
+        session = FakeSession(tmp_path / str(number))
+        stub, _ = drive(
+            monkeypatch, session, ["@what is set"], responses=[NO_COMMAND], inventory=host(str(root))
+        )
+        stubs.append(stub)
+    within, beyond = stubs
+    assert state_of(within.inputs[0]) == [
+        trusted("Working directory: /home/example/proj"),
+        trusted("Environment: LANG=en_US.UTF-8"),
+        trusted("Environment: TERM=xterm-256color"),
+    ]
+    # The crowded directory holds `xterm-256color` too. The traversal stops at its bound,
+    # so there is no terminfo inventory: TERM is dropped with its name, LANG is not.
+    assert state_of(beyond.inputs[0]) == [
+        trusted("Working directory: /home/example/proj"),
+        trusted("Environment: LANG=en_US.UTF-8"),
+    ]
+    assert "TERM" not in raw_state(beyond.inputs[0])
+    assert "xterm" not in raw_state(beyond.inputs[0])
 
 
 def test_the_reported_term_is_the_one_bash_was_spawned_with(monkeypatch, tmp_path):
@@ -858,6 +894,109 @@ def test_host_terminals_lists_the_system_directories_only(tmp_path):
         {"xterm", "xterm-256color", "xterm-alias", "vt100"})
     assert state_block.host_terminals([missing]) is None
     assert state_block.host_terminals([]) is None
+
+
+def _terminfo(root, paths):
+    """A terminfo directory at ``root`` with an empty file at each of ``paths``."""
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(b"")
+
+
+@pytest.fixture(scope="module")
+def crowded_terminfo(tmp_path_factory):
+    """A terminfo directory with one real name and more entries than the traversal may
+    visit; the others fail the name check."""
+    from nl_shell import state_block
+
+    bound = getattr(state_block, "TERMINFO_ENTRIES", 16384)
+    root = tmp_path_factory.mktemp("crowded") / "terminfo"
+    _terminfo(root, ["x/xterm-256color", *(f"x/x not a name {number}" for number in range(bound))])
+    return root
+
+
+def _scandir(seen, broken=()):
+    """``os.scandir`` that adds the name of each entry it hands out to ``seen`` and fails
+    with an I/O error at the end of a directory in ``broken``."""
+    real = os.scandir
+
+    @contextlib.contextmanager
+    def scandir(path):
+        def entries():
+            with real(path) as found:
+                for entry in found:
+                    seen.append(entry.name)
+                    yield entry
+            if str(path) in broken:
+                raise OSError(errno.EIO, "fixture")
+
+        yield entries()
+
+    return scandir
+
+
+def test_host_terminals_stops_at_its_entry_bound(monkeypatch, crowded_terminfo):
+    from nl_shell import state_block
+
+    bound = getattr(state_block, "TERMINFO_ENTRIES", 16384)
+    seen = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", _scandir(seen))
+        found = state_block.host_terminals([str(crowded_terminfo)])
+    # One section and `bound` + 1 files. No part of the inventory comes back, whether or
+    # not the real name was among the entries visited, and the rest is not read.
+    assert found is None
+    assert len(seen) == bound + 1
+
+
+def test_host_terminals_counts_every_entry_of_every_directory(monkeypatch, tmp_path):
+    from nl_shell import state_block
+
+    system, other = tmp_path / "terminfo", tmp_path / "share"
+    _terminfo(system, ["x/xterm", "x/xterm-256color", "x/x not a name", "v/vt100"])
+    _terminfo(other, ["l/linux"])
+    missing = str(tmp_path / "missing")
+    names = frozenset({"xterm", "xterm-256color", "vt100", "linux"})
+    # Two sections and four files, then one section and one file: rejected names count.
+    assert state_block.host_terminals([str(system)], limit=6) == names - {"linux"}
+    assert state_block.host_terminals([str(system)], limit=5) is None
+    assert state_block.host_terminals([missing, str(system), str(other)], limit=8) == names
+    assert state_block.host_terminals([missing, str(system), str(other)], limit=7) is None
+    assert state_block.host_terminals([str(other), str(system)], limit=7) is None
+    # A directory that fails part way keeps its count: the bound holds on the error path.
+    only = tmp_path / "broken"
+    _terminfo(only, ["x/xterm", "x/xterm-256color", "x/x not a name"])
+    for limit, stopped in ((6, False), (5, True)):
+        seen = []
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", _scandir(seen, broken={str(only / "x")}))
+            found = state_block.host_terminals([str(only), str(other)], limit=limit)
+        assert (found is None) is stopped and len(seen) == 6
+
+
+def test_host_terminals_stops_at_its_deadline(tmp_path):
+    from nl_shell import state_block
+
+    system = tmp_path / "terminfo"
+    _terminfo(system, ["x/xterm", "x/xterm-256color", "x/x not a name", "v/vt100"])
+    names = frozenset({"xterm", "xterm-256color", "vt100"})
+
+    def run(timeout):
+        """The result and how often the clock was read. The clock moves one second each
+        time: once at the start, once for each of the six entries, once at the end."""
+        ticks = itertools.count()
+        found = state_block.host_terminals(
+            [str(system)], timeout=timeout, clock=lambda: float(next(ticks))
+        )
+        return found, next(ticks)
+
+    assert run(8.0) == (names, 8)
+    # The traversal is done, but only at the deadline: a late result is not accepted.
+    assert run(7.0) == (None, 8)
+    assert run(6.0) == (None, 7)
+    # It stops where the time runs out and reads no further.
+    assert run(2.0) == (None, 3)
+    assert run(0.0) == (None, 2)
 
 
 def _program(body):

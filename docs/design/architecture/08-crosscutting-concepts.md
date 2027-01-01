@@ -88,17 +88,25 @@ use `ubuntu-26.04`), in [`specs/policy-gate/v1.md`](../specs/policy-gate/v1.md) 
 
 | Class | Examples | Behaviour |
 |---|---|---|
-| read-only | `ls`, `du`, `systemctl status` — only what the allowlist names | runs directly |
+| read-only | `ls`, `cat notes.txt`, `grep -n todo notes.txt` — only what the allowlist names | runs directly |
 | mutating | `mkdir`, `apt install`, `git status` (repository config can run commands) | shown, then confirmed |
 | session-altering | `alias`, `source`, `export PATH=…`, function definitions | confirmed, with a warning that later commands are classed differently |
 | destructive | `rm -r`, `dd`, `mkfs`, `chmod -R`, `kill -9 -1` | explicit confirm |
 | privileged | `sudo`, `pkexec`, `su`, `doas` | always confirm |
 
 Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix assignment,
-a redirection or a non-literal command word makes it at least mutating. Before anything
+a redirection or a non-literal command word makes it at least mutating. So does a listed
+reader that would wait for the keyboard: `cat`, `grep todo` or `tr a b` with no file and no
+pipe, and `cat notes.txt -`. The target's list is short on purpose: `du`, `sort`,
+`systemctl status` and `jq` are not on it (spec §6.4). Before anything
 runs unconfirmed, every command word is resolved against the **live session snapshot**:
 aliases are expanded, and a function, a non-system executable or changed session hooks
-make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
+make it at least mutating. The gate's facts about a line hold for a new shell, and the
+gate does not yet check all the session state they rest on (the command hash table,
+loaded builtins, some options, the exported environment). The snapshot reports that state
+(spec `pty-protocol/v1` §3); the live-session step that reads it is not built (#192). A
+line is read-only only when every such item is covered; until then, none is (spec
+`policy-gate/v1` §7.8, ADR-0031). A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
 here-document or here-string into sudo, redirections to fd 3, and any write or export of
 `SUDO_PROMPT` or `SUDO_ASKPASS` that the gate can read, also by a builtin that takes the name, such
 as `read SUDO_PROMPT`). The model's label can raise a class, never lower it. Unparseable means at
@@ -134,6 +142,14 @@ load into `env` first, and the command stays at least destructive. Loader variab
 earlier command or inherited by the session are not visible to this check; that needs the live
 session snapshot (#192).
 
+The snapshot reports the shell state that read-only judgement depends on and an earlier line can
+change (spec `pty-protocol/v1` §3): the shell options, the three variables that must be unset
+(`BASH_COMPAT`, `EXECIGNORE`, `auto_resume`), whether the exported environment and bash's
+executable mappings (a loaded builtin) still equal the ones at the first prompt, and bash's working
+directory, read from outside. The prompt hook also empties bash's table of remembered command
+paths before every line. The session only reports these values; the gate does not read them yet
+(#192).
+
 Some programs open a shell when they get no command of their own, such as `unshare`, `chroot /mnt` or
 `script`, and `at` queues text for one. The gate treats what they read from stdin as code:
 `echo ls | unshare` is destructive. It also reads the text of a here-string or here-document, so
@@ -152,6 +168,12 @@ stored, as if it ran then. So `trap 'sudo -i' EXIT` is privileged, `alias ls='su
 and `alias ll='ls -l'` stays session-altering. Stored code that the gate cannot read, such as
 `trap "$x" EXIT` or the file of `BASH_ENV`, is at least destructive. The builtins and their options are
 the table `stores_code` of `commands.toml`.
+
+The script of a child shell such as `bash -c '…'` or `bash <<<'…'` stays code the gate cannot read,
+but the gate judges the code that it stores in the same way: a handler there runs when the child
+exits. So a proposal of `bash -c 'trap "sudo -i" EXIT'` is rejected, while
+`bash -c 'trap "echo bye" EXIT; ls'` stays destructive and can be confirmed. The other commands in
+such a script add nothing.
 
 Code the gate cannot read can still show something. When `bash -c '…'` holds one simple command that ends in a
 variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
