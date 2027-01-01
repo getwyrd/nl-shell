@@ -86,7 +86,9 @@ contiguous span.
   and YAML, a comma-separated value without intervening whitespace is one payload;
   JSON structure delimiters are not part of a JSON value. A value that opens with `[`
   or `{` is a list or an object written on one line: its contents through the matching
-  bracket are one payload, and the strings of a list are payloads too. A quoted value
+  bracket are one payload, and the strings of a list are payloads too; so is, at any
+  depth inside it, the string that follows a quoted key with a credential name, and each
+  string of a list that follows such a key. A quoted value
   or a bracket that nothing closes on its line runs through the end of the line. A name
   that directly follows an opening quote stands inside a quoted argument, as in
   `-e "KEY=value"`, and its unquoted value ends at the quote that closes the argument.
@@ -134,13 +136,16 @@ contiguous span.
   userinfo get the numeric exception.
 - **URL userinfo.** For an ASCII scheme followed by `://`, look for userinfo in the
   same non-whitespace URL token. Scanning starts after `://`. The authority is the text
-  up to the first `/`, `?` or `#`, or the end of the token. The userinfo colon is the
+  up to the first `/`, `?` or `#`, up to the first character that no URL holds
+  unescaped (`"`, `<`, `>`, `\`, `^`, a backquote, `{`, `|`, `}`), or the end of the
+  token; so the host of a URL in a compact JSON text ends at the quote that closes its
+  string, and the key after it is read as a key. The userinfo colon is the
   first `:` in the authority; it must follow a nonempty username and stand before the
   separator. Without such a colon nothing is masked. If the authority holds an `@`, the
   separator is its last `@`. If it holds none and the token has a later `@`, the token
   has userinfo only when the text from the userinfo colon to the end of the authority
   is not a port (a port is empty or one to five ASCII digits). The password then holds
-  an unencoded `/`, `?` or `#`, and the separator is the last `@` before the first
+  an unencoded `/`, `?` or `#`, or one of those characters, and the separator is the last `@` before the first
   slash that follows the first later `@`, or the last `@` in the token if there is no
   such slash. An authority that starts with `[` (an IP literal) has userinfo only when
   the authority itself holds an `@`. Mask the entire

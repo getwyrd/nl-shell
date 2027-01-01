@@ -64,6 +64,15 @@ id = "plural-and-list"
 [[scrub.case]]
 spans = ["API_TOKENS=invented-tok-a,invented-tok-b\nGITHUB_TOKENS: invented-tok-c\n"]
 expect = ["API_TOKENS=[REDACTED]\nGITHUB_TOKENS: [REDACTED]\n"]
+[[scrub.case]]
+# An object is masked as one payload. The string after a credential-named key in it,
+# at any depth, and the strings of a list after such a key, are seeds as well; other
+# strings of the object are not.
+spans = ['{"credentials":{"user":"invented-user","password":"invented-nested"}}\ninvented-nested by invented-user\n']
+expect = ['{"credentials":{[REDACTED]}}\n[REDACTED] by invented-user\n']
+[[scrub.case]]
+spans = ['{"credentials":{"meta":{"api_key":"invented-deep"},"tokens":["invented-one","invented-two"]}}\ninvented-deep invented-one invented-two\n']
+expect = ['{"credentials":{[REDACTED]}}\n[REDACTED] [REDACTED] [REDACTED]\n']
 
 [[scrub]]
 id = "env-seed"
@@ -94,6 +103,14 @@ expect = ["origin https://x-access-token:[REDACTED]@github.com/o/r.git (fetch)"]
 [[scrub.case]]
 spans = ["postgres://app:invented-db-secret@db:5432/app"]
 expect = ["postgres://app:[REDACTED]@db:5432/app"]
+[[scrub.case]]
+# A URL with no path in a compact JSON object: its host ends at the closing quote, and
+# the key after it is a key.
+spans = ['{"url":"https://example.invalid","password":"invented-after-url"}']
+expect = ['{"url":"https://example.invalid","password":"[REDACTED]"}']
+[[scrub.case]]
+spans = ['{"url":"https://example.invalid:8080","token":"in@vented-after-url"}']
+expect = ['{"url":"https://example.invalid:8080","token":"[REDACTED]"}']
 
 [[scrub]]
 id = "url-reserved"

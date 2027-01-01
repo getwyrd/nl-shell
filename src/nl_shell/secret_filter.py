@@ -703,6 +703,10 @@ _DIGITS = frozenset("0123456789")
 # Where the path of a URL ends inside its token: the query or fragment, or punctuation
 # that joins the URL to other text.
 _URL_PATH_STOPS = frozenset("?#,;\"'`()[]{}<>|")
+# Where the authority of a URL ends: at its path, query or fragment, and at a character
+# that no URL holds unescaped (RFC 3986), such as the quote that closes a JSON string.
+# Without the second group the next key of a compact JSON object counted as host text.
+_AUTHORITY_STOPS = frozenset("/?#\"<>\\^`{|}")
 
 
 @dataclass(frozen=True)
@@ -740,7 +744,7 @@ def _match_urls(line: str, mode: _Mode, found: _Found) -> list[_Url]:
                 token_end += 1
             last_at = line.rfind("@", authority, token_end)
         authority_end = authority
-        while authority_end < token_end and line[authority_end] not in "/?#":
+        while authority_end < token_end and line[authority_end] not in _AUTHORITY_STOPS:
             authority_end += 1
         guarded = authority_end
         colon = line.find(":", authority, authority_end)
@@ -1258,29 +1262,58 @@ def _value(line: str, at: int, limit: int, mode: _Mode, json_key: bool, form: st
 def _bracketed(line: str, at: int, limit: int, quotes: _Quotes) -> _Value:
     """A value that opens with `[` or `{` is a list or an object written on one line. Its
     contents are one payload, through the matching bracket or, when none closes it, through
-    the end of the line. The strings of a list are payloads too."""
+    the end of the line. The strings of a list are payloads too, and so is, at any depth,
+    the string that follows a quoted key with a credential name, or each string of the
+    list that follows such a key: the contents are masked as one, and these are what a
+    later copy would show."""
     is_list = line[at] == "["
     depth = 0
     strings = []
     position = at
     close = -1
+    key: _Name | None = None  # the credential-named key whose value comes next
+    key_list = -1  # the depth of the list that is the value of such a key
     while position < limit:
         char = line[position]
         if char in _QUOTES:
             end = quotes.closing(char, position + 1)
             if end < 0 or end >= limit:
                 break
-            if is_list and depth == 1:
-                strings.append(line[position + 1:end])
+            text = line[position + 1:end]
             position = end + 1
+            after = position
+            while after < limit and line[after] in _BLANK:
+                after += 1
+            if line.startswith(":", after):  # a key
+                name = _classify(text, False)
+                key = name if name.is_credential else None
+                position = after + 1
+            else:
+                if key is not None:
+                    if _is_payload(text, key):
+                        strings.append(text)
+                    if depth != key_list:
+                        key = None
+                elif is_list and depth == 1:
+                    strings.append(text)
             continue
         if char in "[{":
             depth += 1
+            if char == "[" and key is not None and key_list < 0:
+                key_list = depth
+            else:
+                key = None
+                key_list = -1
         elif char in "]}":
+            if depth == key_list:
+                key = None
+                key_list = -1
             depth -= 1
             if depth == 0:
                 close = position
                 break
+        elif char == "," and depth != key_list:
+            key = None
         position += 1
     end = limit if close < 0 else close
     payload = line[at + 1:end]
