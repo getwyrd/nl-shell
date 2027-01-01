@@ -15,7 +15,8 @@ Normative, versioned contracts (see `../README.md`).
 | [Command proposal](proposal/v1.md) | v1 | draft | ADR-0018 |
 | [Agent loop](agent-loop/v1.md) | v1 | draft | ADR-0004, ADR-0015 |
 | [Quarantined reader output](reader-schema/v1.md) | v1 | draft | ADR-0017, ADR-0018 |
-| [Session log](session-log/v1.md) | v1 | draft | ADR-0014, ADR-0016, ADR-0020 |
+| [Session log](session-log/v1.md) | v1 | superseded by v2 | ADR-0014, ADR-0016, ADR-0020 |
+| [Session log](session-log/v2.md) | v2 | draft | ADR-0014, ADR-0016, ADR-0020, ADR-0025, ADR-0030 |
 
 Further candidates:
 
