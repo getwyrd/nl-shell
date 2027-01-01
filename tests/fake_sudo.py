@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import secrets
 import shlex
 import shutil
 import stat
@@ -22,6 +23,9 @@ import sys
 from pathlib import Path
 
 FAKE = Path(__file__).resolve().parent / "fakes" / "sudo"
+
+# The same parameters as in the fake, which imports nothing from here.
+SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 
 
 def guards_in_force() -> bool:
@@ -46,8 +50,9 @@ def environment(directory: Path, *, password: str | None = None, prompt: str | N
     """The current environment with the fake first on PATH; its launcher is
     ``directory / "sudo"``.
 
-    ``password`` is the one the fake accepts. Only its SHA-256 goes into the environment,
-    so the password itself is nowhere in the environment of the program under test.
+    ``password`` is the one the fake accepts. Only a key derived from it with scrypt and a
+    fresh salt goes into the environment, so the password itself is nowhere in the
+    environment of the program under test.
     ``prompt`` becomes ``SUDO_PROMPT``; without it the variable is removed and the fake
     writes the stock prompt. ``warm`` makes the fake act as with a warm credential cache.
     """
@@ -66,10 +71,12 @@ def environment(directory: Path, *, password: str | None = None, prompt: str | N
 
     env = dict(os.environ)
     env["PATH"] = f"{directory}{os.pathsep}{env.get('PATH', '')}"
-    for name in ("SUDO_PROMPT", "NL_SHELL_FAKE_SUDO_PASSWORD_SHA256", "NL_SHELL_FAKE_SUDO_WARM"):
+    for name in ("SUDO_PROMPT", "NL_SHELL_FAKE_SUDO_PASSWORD_KEY", "NL_SHELL_FAKE_SUDO_WARM"):
         env.pop(name, None)
     if password is not None:
-        env["NL_SHELL_FAKE_SUDO_PASSWORD_SHA256"] = hashlib.sha256(password.encode()).hexdigest()
+        salt = secrets.token_bytes(16)
+        key = hashlib.scrypt(password.encode(), salt=salt, **SCRYPT)
+        env["NL_SHELL_FAKE_SUDO_PASSWORD_KEY"] = f"{salt.hex()}:{key.hex()}"
     if prompt is not None:
         env["SUDO_PROMPT"] = prompt
     if warm:
