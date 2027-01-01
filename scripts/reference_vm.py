@@ -89,6 +89,7 @@ DIFF_LINES = 20                  # most differing entries printed per part
 MIN_INSTALLED_BYTES = 512 * 1024**2
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}\Z")
+UUID_FORM_RE = re.compile(r"[0-9A-Fa-f]{32}\Z")  # a UUID's digits, its hyphens taken out
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -703,6 +704,13 @@ def check_name(name: str, what: str = "guest") -> None:
     if not NAME_RE.match(name):
         raise Failed(f"not a usable {what} name: {name!r} (letters, digits, '.', '_', '-'; "
                      "at most 63 characters; starts with a letter or digit)")
+    # virsh takes a guest argument as a domain ID when it is a number and as a UUID when it
+    # has a UUID's form, and only then as a name. Such a name could address another guest
+    # than the one of that name, past the ownership check.
+    if what == "guest" and (name.isdigit() or UUID_FORM_RE.match(name.replace("-", ""))):
+        raise Failed(f"not a usable {what} name: {name!r} (virsh would read it as a domain "
+                     "ID or UUID, not as a name; use a name with a letter that is not a "
+                     "hexadecimal digit)")
 
 
 def state_dir(name: str) -> Path:

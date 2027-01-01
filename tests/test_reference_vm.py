@@ -914,6 +914,36 @@ def test_a_name_that_is_not_plain_is_rejected_before_anything_is_called(host, na
     assert not (host.state_home / "nl-shell").exists()
 
 
+@pytest.mark.parametrize("name", ["1", "42", "007", "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9",
+                                  "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9",
+                                  "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                                  "0a1b2c3d4e5f6071-8293a4b5c6d7e8f9"])
+def test_a_guest_name_virsh_reads_as_an_id_or_a_uuid_is_rejected_before_anything_is_called(
+        host, name):
+    """virsh looks a guest argument up as a domain ID, then as a UUID, then as a name. A
+    guest named `1` would be the running domain with ID 1 to every later virsh call."""
+    for arguments in (("restore", name), ("verify", name), ("ssh", name, "--", "true"),
+                      ("build", name, "--pool", POOL, "--media-volume", MEDIA_VOLUME)):
+        result = host.run(*arguments)
+        assert result.returncode == FAILED, (arguments, result.stderr)
+        assert "domain ID or UUID" in result.stderr
+    assert host.calls() == []
+    assert not (host.state_home / "nl-shell").exists()
+
+
+@pytest.mark.parametrize("name", ["ref-1", "1a", "vm42", "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8fg",
+                                  "0a1b2c3d4e5f60718293a4b5c6d7e8f", "deadbeef"])
+def test_a_guest_name_that_only_looks_like_an_id_or_a_uuid_is_taken(host, name):
+    result = host.run("verify", name)
+    assert "not a usable" not in result.stderr, result.stderr
+
+
+def test_a_snapshot_may_be_named_like_a_number(host):
+    """A snapshot is looked up by name only, so the rule is for guest names."""
+    result = host.run("restore", "ref-a", "--snapshot", "1")
+    assert "not a usable" not in result.stderr, result.stderr
+
+
 @pytest.mark.parametrize("old, new, message", [
     (hashlib.sha256(MEDIA).hexdigest(), "abc", "[media] sha256"),
     (hashlib.sha256(MEDIA).hexdigest(), "A" * 64, "[media] sha256"),

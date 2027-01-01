@@ -37,7 +37,9 @@ the value in <https://releases.ubuntu.com/26.04/SHA256SUMS>.
 
 ## Build
 
-Pick a name for the guest; `nl-shell-ref` is used below. Read what a build would do first.
+Pick a name for the guest; `nl-shell-ref` is used below. A name that is a number or has the
+form of a UUID is refused: `virsh` would read it as a domain ID or UUID and could address
+another guest. Read what a build would do first.
 The dry run prints every command and the answers the installer gets, and runs nothing:
 
 ```bash
