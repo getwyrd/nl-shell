@@ -55,6 +55,7 @@ left out; there is no placeholder for it. Without a filter context nothing is re
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from fractions import Fraction
@@ -143,8 +144,11 @@ def score(request: object, earlier: object) -> Fraction:
 
 
 def _share(ours: frozenset[str], theirs: frozenset[str]) -> Fraction:
-    union = len(ours | theirs)
-    return Fraction(len(ours & theirs), union) if union else Fraction(0)
+    # The union is counted, not built: a pasted request can hold very many words, and a
+    # copy of its word set for each of thousands of candidates takes seconds.
+    both = len(ours & theirs)
+    union = len(ours) + len(theirs) - both
+    return Fraction(both, union) if union else Fraction(0)
 
 
 def select(
@@ -197,8 +201,10 @@ def _candidates(
     The files are read in a daemon thread, so a read that never comes back holds neither
     the request nor the exit of the process. While such a read is out no second one is
     started: every request until it ends gets None at once. What a late read returns is
-    dropped; it serves no later request."""
+    dropped; it serves no later request. A read that ends after the deadline and before
+    this thread looks is late too."""
     global _reader
+    deadline = time.monotonic() + timeout
     found: list[tuple[HistoryExample, ...]] = []
 
     def read() -> None:
@@ -214,8 +220,8 @@ def _candidates(
         worker = threading.Thread(target=read, name="nl-shell-history-read", daemon=True)
         _reader = worker
         worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive() or time.monotonic() > deadline:
         return None
     return found[0] if found else None
 

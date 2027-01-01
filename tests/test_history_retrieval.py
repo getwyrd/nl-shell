@@ -978,6 +978,52 @@ def test_a_read_that_does_not_come_back_costs_the_examples_and_not_the_request(
     assert history.READ_TIMEOUT_S <= 1
 
 
+def test_a_read_that_ends_after_the_deadline_is_not_used(monkeypatch, tmp_path):
+    """The reader can end between the deadline and the moment the waiting thread looks.
+    Its records are past the deadline then, and none is taken (spec §7 rule 5)."""
+    from nl_shell import history
+
+    write_file(name_at(0), [record("print the database name", "echo appdb")])
+    context = filter_context()
+    plain = secret_filter.seeds_from_env({})
+    wanted = (state_block.HistoryExample("print the database name", "echo appdb"),)
+    clock = [100.0]
+    real = session_log.read_records
+
+    def slow(env=None):
+        found = list(real(env))
+        clock[0] += 5.0  # the read took five seconds by the clock retrieval goes by
+        yield from found
+
+    monkeypatch.setattr(history.time, "monotonic", lambda: clock[0])
+    assert history.retrieve("print the database name", context=context, seeds=plain,
+                            timeout=10) == wanted
+    monkeypatch.setattr(session_log, "read_records", slow)
+    assert history.retrieve("print the database name", context=context, seeds=plain,
+                            timeout=10) == wanted
+    assert history.retrieve("print the database name", context=context, seeds=plain,
+                            timeout=2) == ()
+
+
+def test_a_very_long_request_does_not_slow_the_selection():
+    """The measure counts the union of the two word sets without building it: a request
+    of 50,000 words against the most candidates the reader gives took seconds before."""
+    import time
+    from fractions import Fraction
+
+    from nl_shell import history
+
+    request = " ".join(f"word{n}" for n in range(50_000))
+    candidates = [state_block.HistoryExample(f"other request number {n}", f"echo {n}")
+                  for n in range(session_log.READ_MAX_LINES)]
+    candidates.append(state_block.HistoryExample("word7 word8 elsewhere", "echo found"))
+    before = time.monotonic()
+    picked = history.select(request, candidates, admit=lambda candidate: 10)
+    assert time.monotonic() - before < 1.0
+    assert picked == (candidates[-1],)
+    assert history.score(request, "word7 word8 elsewhere") == Fraction(2, 50_001)
+
+
 @pytest.mark.parametrize("text", [
     "Working directory: /srv", "Last command: Earlier request: x", "Earlier request", "",
 ])
