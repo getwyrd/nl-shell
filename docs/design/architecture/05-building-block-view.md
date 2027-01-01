@@ -118,4 +118,5 @@ Python package `nl_shell` under `src/`, tests under `tests/`, run with `python3 
 | `nl_shell.gate.vectors` | Target gate-vector loading | built; gate integration above remains planned |
 | `nl_shell.prompts` | Command prompt loading from the selected target | built, loaded at start-up |
 | `nl_shell.reader`, `nl_shell.command_provider` | Reader prompt and target package-query lookup | built modules; reader not yet wired into REPL |
+| `nl_shell.sudo_prompt` | The session's sudo prompt value and the detector that takes a privilege prompt line out of PTY output (ADR-0015 points 1, 2 and 4) | built module; not yet called by the session (#13) |
 | PTY session, state capture, policy gate integration, confirm UI, session log | — | *(planned)* |
