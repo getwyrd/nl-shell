@@ -1,10 +1,19 @@
-"""The read-eval loop and the exact-source gate, review and submission boundary."""
+"""The read-eval loop and the exact-source gate, review and submission boundary.
+
+The loop also keeps the session's model state (``nl_shell.model_state``, ADR-0018
+point 7). A model request that ends in a timeout or a connection error marks the model
+unavailable; until the background check finds it again, a line that needs the model gets
+the "Model unavailable" reply at once and no request is sent. Typed commands never look
+at that state. The recovery line is written only while the read at the ``nl> `` prompt is
+pending, or just before that prompt: never into a model request, a confirm or a command.
+"""
 
 from __future__ import annotations
 
 import json
 import shutil
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TextIO
@@ -12,6 +21,7 @@ from typing import TYPE_CHECKING, Protocol, TextIO
 from nl_shell import agent, confirm, gate, input_modes, proposal, render, secret_filter, state_block
 from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
+from nl_shell.model_state import ModelState
 from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
 from nl_shell.session import Approval, CommandRefused, SessionError
@@ -39,13 +49,17 @@ NO_BACKEND = (
     "the model client arrives with #77."
 )
 NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
-# The replies when the backend raises `BackendError`. Interim: ADR-0018 §7's "model
-# unavailable" state is deferred, and the issue that builds it owns changing these texts
-# and the tests that pin them (tests/test_teacher_client.py).
-SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
+# ADR-0018 point 7. The reply when a model request ends in a timeout or a connection
+# error, and for every line that needs the model while it is unavailable; the reason is
+# the error's own text. Then the line written once the background check finds the model
+# again.
+MODEL_UNAVAILABLE = "Model unavailable: {reason}."
+MODEL_BACK = "Model is back."
+# The reply for any other `BackendError` (an error status, a redirect, an oversized or
+# malformed answer): it says nothing about whether the model is available.
 SERVER_UNUSABLE = "The model server could not be used: {reason}."
 # The reply when Ctrl-C ends the wait for a proposal. It says nothing about the server:
-# a cancel is none of ADR-0018 §7's reasons to call the model unavailable.
+# a cancel is none of ADR-0018 point 7's reasons to call the model unavailable.
 REQUEST_CANCELLED = "Model request cancelled."
 REASON_TEXT = {
     "unclear-request": "the request is unclear",
@@ -72,15 +86,6 @@ def show_proposal(result: object, *, width: int = 80) -> str:
         template = CLARIFY if result.kind == "clarify" else REFUSE
         return template.format(reason=REASON_TEXT[result.reason])
     return NO_USABLE_PROPOSAL
-
-
-def backend_failure(exc: Exception) -> str:
-    """The reply when the backend could not get an answer (``BackendError``)."""
-    from nl_shell.teacher_client import ServerNotRunning
-
-    if isinstance(exc, ServerNotRunning):
-        return SERVER_NOT_RUNNING.format(detail=exc)
-    return SERVER_UNUSABLE.format(reason=exc)
 
 
 @dataclass(frozen=True)
@@ -183,6 +188,8 @@ class Repl:
         edit: Callable[[str], str] | None = None,
         agent_cleanup: AgentCleanup | None = None,
         keep_credentials: bool = False,
+        model_state: ModelState | None = None,
+        while_reading: Callable[[Callable[[], None]], None] | None = None,
         inventory: Callable[[], state_block.Inventory] | None = None,
     ) -> None:
         if backend is not None and prompts is None:
@@ -216,6 +223,21 @@ class Repl:
         self._locations: object = _UNREAD
         # The model input of the last request, for `:context`.
         self._last_input: tuple[Message, ...] | None = None
+        # Whether the model answers. Whoever builds the session passes the state it also
+        # put into `status_lines`; without one, the Repl makes its own, with the backend's
+        # recovery check if it has one (`TeacherClient.healthy`).
+        if model_state is None:
+            model_state = ModelState.for_backend(backend)
+        self._model = model_state
+        # How another thread writes while `read` waits at the `nl> ` prompt: it hands over
+        # a function that writes, to be called once. The default calls it where it is,
+        # which is right for a `read` that draws nothing; `interactive` passes
+        # prompt_toolkit's way.
+        self._while_reading = while_reading or (lambda write: write())
+        # True while `read(PROMPT)` is pending. The lock orders that flag, the recovery
+        # line and the prompt: the line is written before the flag is set or while it is.
+        self._at_prompt = False
+        self._prompt_lock = threading.Lock()
 
     @classmethod
     def interactive(
@@ -227,12 +249,39 @@ class Repl:
         prompts: Prompts | None = None,
         session: Session | None = None,
         authority: Authority | None = None,
+        model_state: ModelState | None = None,
     ) -> "Repl":
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import run_in_terminal
 
         reader: PromptSession[str] = PromptSession()
-        return cls(
-            reader.prompt,
+
+        def read(prompt: str) -> str:
+            # `pre_run` is called on the prompt's event loop before the prompt is drawn:
+            # a recovery found since `run` last looked is written there, above it.
+            return reader.prompt(prompt, pre_run=repl._write_recovery)
+
+        def while_reading(write: Callable[[], None]) -> None:
+            """Have the prompt's own event loop call ``write`` (any thread may ask).
+
+            ``run_in_terminal`` erases the prompt, calls ``write`` and draws the prompt
+            again with what was typed so far. With no prompt up, or one that ends first,
+            ``write`` is not called: ``pre_run`` or ``run`` writes the line instead.
+            """
+            loop = reader.app.loop
+            if loop is None:
+                return
+            context = reader.app.context
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: run_in_terminal(write),
+                    context=None if context is None else context.copy(),
+                )
+            except RuntimeError:
+                pass  # the loop closed: the prompt has ended
+
+        repl = cls(
+            read,
             sys.stdout,
             status_lines,
             target_id=target_id,
@@ -241,13 +290,26 @@ class Repl:
             session=session,
             authority=authority,
             edit=lambda source: reader.prompt(EDIT_PROMPT, default=source),
+            model_state=model_state,
+            while_reading=while_reading,
         )
+        return repl
 
     def run(self) -> int:
-        """Loop until an exit command or end of input. Returns the exit status."""
+        """Loop until an exit command or end of input. Returns the exit status.
+
+        The background check for an unavailable model runs only while this does.
+        """
+        self._model.watch(self._model_recovered)
+        try:
+            return self._turns()
+        finally:
+            self._model.stop()
+
+    def _turns(self) -> int:
         while True:
             try:
-                line = self._read(PROMPT)
+                line = self._read_line()
             except EOFError:
                 return 0
             except KeyboardInterrupt:
@@ -263,6 +325,47 @@ class Repl:
             except _AgentCleanupFailed:
                 self._say(AGENT_CLEANUP_FAILED)
                 return 1
+
+    def _read_line(self) -> str:
+        """Read at the ``nl> `` prompt: the one wait the recovery line may be written in."""
+        with self._prompt_lock:
+            if self._model.take_recovery():
+                self._say(MODEL_BACK)
+            self._at_prompt = True
+        try:
+            return self._read(PROMPT)
+        finally:
+            with self._prompt_lock:
+                self._at_prompt = False
+
+    def _model_recovered(self) -> None:
+        """The background check found the model again. Called in the check's thread."""
+        with self._prompt_lock:
+            at_prompt = self._at_prompt
+        # Otherwise a request, a confirm or a command is in progress, or the loop has
+        # ended: the line waits for the next `nl> ` prompt, if there is one.
+        if at_prompt:
+            self._while_reading(self._write_recovery)
+
+    def _write_recovery(self) -> None:
+        """Write the recovery line if it is owed and the ``nl> `` read is pending."""
+        with self._prompt_lock:
+            if self._at_prompt and self._model.take_recovery():
+                self._say(MODEL_BACK)
+
+    def _model_failed(self, exc: Exception) -> str:
+        """The reply when the backend could not get an answer (``BackendError``).
+
+        A timeout and a connection error mark the model unavailable; any other failure
+        leaves the state as it is.
+        """
+        from nl_shell.teacher_client import DeadlineExceeded, ServerNotRunning, TransportError
+
+        if isinstance(exc, (DeadlineExceeded, ServerNotRunning, TransportError)):
+            reason = str(exc)
+            self._model.failed(reason)
+            return MODEL_UNAVAILABLE.format(reason=reason)
+        return SERVER_UNUSABLE.format(reason=exc)
 
     def _say(self, text: str) -> None:
         print(render.escape(text), file=self._out)
@@ -522,14 +625,20 @@ class Repl:
         while True:
             items = state.items
             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+            # Nothing is built or sent while the model is unavailable, so `:context`
+            # keeps the last input that was really sent.
+            waiting = self._model.waiting_reason()
+            if waiting is not None:
+                return MODEL_UNAVAILABLE.format(reason=waiting)
             messages = prompts.build(self._prompts, request, state=state.text)
             self._last_input = messages
             try:
                 raw = self._backend.complete(messages)
             except BackendError as exc:
-                return backend_failure(exc)
+                return self._model_failed(exc)
             except KeyboardInterrupt:
                 return REQUEST_CANCELLED
+            self._model.answered()
             candidate = proposal.parse(raw)
             if not isinstance(candidate, proposal.Command):
                 return show_proposal(candidate)
@@ -623,12 +732,16 @@ class Repl:
             def still_current() -> bool:
                 return live() and session.snapshot is snapshot
 
+            waiting = self._model.waiting_reason()
+            if waiting is not None:
+                return MODEL_UNAVAILABLE.format(reason=waiting)
             messages = prompts.build(loaded, request, state=state)
             self._last_input = messages
             try:
                 raw = backend.complete(messages, schema=agent.SCHEMA)
             except BackendError as exc:
-                return backend_failure(exc)
+                return self._model_failed(exc)
+            self._model.answered()
             candidate = agent.parse(raw)
             if isinstance(candidate, agent.Stop):
                 return "Agent loop stopped."

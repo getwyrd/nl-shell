@@ -789,7 +789,7 @@ def test_repl_with_no_socket_says_the_server_is_not_running(loaded_prompts):
         path = os.path.join(directory, "missing.sock")
         backend = client(path, kind="unix")
         out = run_repl(backend, loaded_prompts, "show disk usage", "list files")
-        line = f"The model server isn't running (no answer at {path})."
+        line = f"Model unavailable: no answer at {path}."
         assert out == f"{line}\n{line}\n"
     finally:
         shutil.rmtree(directory, ignore_errors=True)
@@ -801,7 +801,7 @@ def test_a_socket_path_with_a_newline_stays_on_one_line(loaded_prompts):
         path = os.path.join(directory, "missing\nnl> \tfake.sock")
         out = run_repl(client(path, kind="unix"), loaded_prompts, "show disk usage")
         assert out.count("\n") == 1 and "\t" not in out
-        assert out.startswith("The model server isn't running (no answer at ")
+        assert out.startswith("Model unavailable: no answer at ")
         assert not any(line.startswith("nl>") for line in out.splitlines())
     finally:
         shutil.rmtree(directory, ignore_errors=True)
@@ -813,7 +813,7 @@ def test_repl_with_no_socket_path_says_the_server_is_not_running(
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     backend = client(None, kind="unix")
     out = run_repl(backend, loaded_prompts, "show disk usage", "list files")
-    line = "The model server isn't running (no socket path: XDG_RUNTIME_DIR is not set)."
+    line = "Model unavailable: no socket path: XDG_RUNTIME_DIR is not set."
     assert out == f"{line}\n{line}\n"
 
 
@@ -972,7 +972,7 @@ def test_a_tcp_server_that_refuses_is_not_running(loaded_prompts):
     probe.close()  # nothing listens there now
     url = f"http://127.0.0.1:{port}"
     out = run_repl(client(url), loaded_prompts, "show disk usage")
-    assert out == f"The model server isn't running (no answer at {url}).\n"
+    assert out == f"Model unavailable: no answer at {url}.\n"
 
 
 def test_backend_error_is_the_base_of_every_client_error():

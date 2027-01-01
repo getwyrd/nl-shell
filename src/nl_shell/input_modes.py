@@ -84,7 +84,7 @@ StatusLine = Callable[[], str]
 # later run in the same process, and a Repl built with no lines shows only the version.
 # A later issue adds a line by adding its callable to the tuple `nl_shell.cli.main` builds
 # for the session, after the active-target and loaded-prompt-file lines (#77 endpoint and
-# backend); nothing here changes.
+# backend; #119 the model state, which is why a line is a callable); nothing here changes.
 def version_line() -> str:
     return f"nl-shell {nl_shell.__version__}"
 
