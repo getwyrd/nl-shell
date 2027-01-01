@@ -61,4 +61,5 @@ def test_main_runs_the_interactive_repl(monkeypatch, tmp_path):
         f"prompts: {root / 'testos-1' / 'prompts' / 'prompts.yaml'}",
         "model endpoint: unix socket /nonexistent/nl-shell-test-run/nl-shell/model.sock",
         "model backend: local model server (chat-completions over the socket)",
+        "model: not contacted yet",
     ]
