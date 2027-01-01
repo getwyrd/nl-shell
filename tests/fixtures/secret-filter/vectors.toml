@@ -558,12 +558,51 @@ expect = ["[REDACTED]\nok"]
 spans = ["title part\nmore title\u001b\\visible\nnext line"]
 expect = ["[REDACTED]\nnext line"]
 [[scrub.case]]
+# The same with BEL, which ends an OSC string in xterm.
+spans = ["title part\nmore title\u0007visible\nnext line"]
+expect = ["[REDACTED]\nnext line"]
+[[scrub.case]]
+# The cut head line opens a control string: the head runs on to the first line feed
+# after the string's end, whichever of the two terminators ends it.
+spans = ["cut\u001b]title\nmore title\u0007visible\nnext line"]
+expect = ["[REDACTED]\nnext line"]
+[[scrub.case]]
+spans = ["cut\u001bPdata\nmore data\u001b\\visible\nnext line"]
+expect = ["[REDACTED]\nnext line"]
+[[scrub.case]]
+# A string the head opens and nothing closes: the whole span is head.
+spans = ["cut\u001b]title\nmore title\nnext line"]
+expect = ["[REDACTED]"]
+[[scrub.case]]
+# A control sequence in the head line is no string: the head ends at its line feed.
+spans = ["cut\u001b[0m rest\nline two"]
+expect = ["[REDACTED]\nline two"]
+[[scrub.case]]
+# The cut head line holds the begin of a key block: what follows is its body, through
+# the end delimiter or, without one, through the end of the span.
+spans = ["cut <<BEGIN-KEY>>\nAAAAinventedAAAA\n"]
+expect = ["[REDACTED]"]
+[[scrub.case]]
+spans = ["cut <<BEGIN-KEY>>\nAAAAinventedAAAA\n<<END-KEY>>\ndone\n"]
+expect = ["[REDACTED]\ndone\n"]
+[[scrub.case]]
+# A block that begins and ends in the head line leaves nothing open.
+spans = ["cut <<BEGIN-KEY>> AAAA <<END-KEY>>\nplain line\n"]
+expect = ["[REDACTED]\nplain line\n"]
+[[scrub.case]]
 # Only the first span has a cut head.
 spans = ["cut\nfirst", "second span"]
 expect = ["[REDACTED]\nfirst", "second span"]
 
 [[scrub]]
 id = "bound-more"
+[[scrub.case]]
+# One word of file options, each inside the value of the one before it.
+repeat = [{ prefix = "tool ", unit = "--file=", bytes = 56000, suffix = "x" }]
+within_seconds = 2
+[[scrub.case]]
+repeat = [{ prefix = "tool ", unit = '--file=""', bytes = 56000, suffix = "x" }]
+within_seconds = 2
 [[scrub.case]]
 repeat = [{ unit = "x://a:b?", bytes = 262144, suffix = "@h" }]
 within_seconds = 10
@@ -855,6 +894,19 @@ id = "reference-literal"
 text = "tool --token '$GH_TOKEN'"
 kind = "command"
 expect = "covered"
+[[check.case]]
+# The whole argument is in single quotes: bash passes the text `$INVENTED_VALUE`.
+text = "docker run -e 'TOKEN=$INVENTED_VALUE' app"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = "docker run -e 'TOKEN=${INVENTED_VALUE}' app"
+kind = "command"
+expect = "covered"
+[[check.case]]
+text = 'docker run -e "TOKEN=$INVENTED_VALUE" app'
+kind = "command"
+expect = "clean"
 [[check.case]]
 text = 'tool --token "$GH_TOKEN"'
 kind = "other"

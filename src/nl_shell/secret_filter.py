@@ -307,10 +307,11 @@ def _scrub(spans, truncated, context, seeds) -> Scrubbed:
     for index, span in enumerate(spans):
         data = bytes(span)
         head = truncated and index == 0
+        in_key = False
         if head:
-            data = _after_cut_head(data)
+            data, in_key = _after_cut_head(data)
         text = _normalize(_decode(data))
-        found = _match(text, _SCRUB_MODE, places)
+        found = _match(text, _SCRUB_MODE, places, in_key)
         payloads.update(found.payloads)
         texts.append(text)
         heads.append(head)
@@ -338,28 +339,87 @@ def _decode(data: bytes) -> str:
         raise _Stop("encoding") from None
 
 
-def _after_cut_head(data: bytes) -> bytes:
+_HEAD_BYTES = (b"\n", b"\x07", b"\x1b", b"\xc2")  # line feed, BEL, ESC, the lead byte of a C1
+_STRING_OPENER_BYTES = frozenset(b"]PX^_")  # after ESC: OSC, DCS, SOS, PM, APC
+_C1_STRING_OPENER_BYTES = frozenset(b"\x90\x98\x9d\x9e\x9f")
+_OPENS, _CLOSES, _OTHER_ESCAPE, _OTHER_C1, _LINE_FEED = range(5)
+
+
+def _head_controls(data: bytes):
+    """The line feeds, escape sequences and C1 controls of ``data``, in order, as
+    ``(position, kind)``; the kind says whether the control opens or closes a control
+    string. One pass: each of the four bytes is searched for again only after the scan
+    has passed its last place."""
+    size = len(data)
+    places = [data.find(byte) for byte in _HEAD_BYTES]
+    at = 0
+    while True:
+        first = -1
+        for index, byte in enumerate(_HEAD_BYTES):
+            if 0 <= places[index] < at:
+                places[index] = data.find(byte, at)
+            if places[index] >= 0 and (first < 0 or places[index] < places[first]):
+                first = index
+        if first < 0:
+            return
+        position = places[first]
+        at = position + 1
+        byte = data[position]
+        if byte == 0x0A:
+            yield position, _LINE_FEED
+        elif byte == 0x07:
+            yield position, _CLOSES
+        elif position + 1 < size and data[position + 1] != 0x0A:
+            following = data[position + 1]
+            if byte == 0x1B:
+                at = position + 2
+                if following == 0x5C:  # ESC \
+                    yield position, _CLOSES
+                elif following in _STRING_OPENER_BYTES:
+                    yield position, _OPENS
+                else:
+                    yield position, _OTHER_ESCAPE
+            elif following == 0x9C:
+                at = position + 2
+                yield position, _CLOSES
+            elif following in _C1_STRING_OPENER_BYTES:
+                at = position + 2
+                yield position, _OPENS
+            elif 0x80 <= following <= 0x9F:
+                at = position + 2
+                yield position, _OTHER_C1
+
+
+def _after_cut_head(data: bytes) -> tuple[bytes, bool]:
     """Drop the cut head line of a truncated capture: everything before the first line
-    feed (ADR-0030 §3). If the first control in the span is a string terminator, the cut
-    fell inside a control string, which can hold line feeds; the head then runs to the
-    first line feed after that terminator. The result starts at that line feed, or is
-    empty when the whole span is head."""
-    cut = data.find(b"\n")
+    feed that is not inside a control string (ADR-0030 §3). Returns the rest, which
+    starts at that line feed or is empty when the whole span is head, and whether the
+    head left a private-key block open.
+
+    A control string can hold line feeds, so the head is followed through them. If the
+    first control in the span closes a string (ST, or BEL as xterm ends an OSC), the cut
+    fell inside one and the head starts inside it. A string that the head line opens
+    belongs to the head up to its end. As in ``_normalize``, any ESC ends a string and
+    may open the next one."""
+    in_string = False
+    for _, kind in _head_controls(data):
+        if kind != _LINE_FEED:
+            in_string = kind == _CLOSES
+            break
+    cut = -1
+    for position, kind in _head_controls(data):
+        if kind == _LINE_FEED:
+            if not in_string:
+                cut = position
+                break
+        elif kind != _OTHER_C1:  # inside a string only ST, BEL and ESC end it
+            in_string = kind == _OPENS
     if cut < 0:
-        return b""
-    escape = data.find(b"\x1b")
-    c1 = _first_c1(data)
-    terminator_end = -1
-    if escape >= 0 and (c1 < 0 or escape < c1):
-        if data[escape + 1:escape + 2] == b"\\":
-            terminator_end = escape + 2
-    elif c1 >= 0 and data[c1 + 1] == 0x9C:
-        terminator_end = c1 + 2
-    if terminator_end > cut:
-        cut = data.find(b"\n", terminator_end)
-        if cut < 0:
-            return b""
-    return data[cut:]
+        return b"", False
+    # The head is dropped whatever it holds. A BEGIN delimiter in it with no END after
+    # it means that what follows is the body of a key.
+    opened = _match_private_keys(data[:cut].decode("utf-8", "replace"), _Found())
+    return data[cut:], opened
 
 
 def _first_c1(data: bytes) -> int:
@@ -543,10 +603,11 @@ def _normalize(text: str) -> str:
 # --- the matchers -----------------------------------------------------------------------
 
 
-def _match(text: str, mode: _Mode, places: _Places) -> _Found:
-    """Run every matcher except the literal copies over one normalized text."""
+def _match(text: str, mode: _Mode, places: _Places, in_key: bool = False) -> _Found:
+    """Run every matcher except the literal copies over one normalized text. ``in_key``
+    says that the text starts inside a private-key block (its begin was in a cut head)."""
     found = _Found()
-    _match_private_keys(text, found)
+    _match_private_keys(text, found, in_key)
     start = 0
     size = len(text)
     while start <= size:
@@ -576,12 +637,13 @@ _LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
 _LABEL_REACH = 64  # how far before "PRIVATE KEY" the BEGIN or END may stand
 
 
-def _match_private_keys(text: str, found: _Found) -> None:
+def _match_private_keys(text: str, found: _Found, in_key: bool = False) -> bool:
     """Mask from a ``BEGIN … PRIVATE KEY`` delimiter through the next ``END … PRIVATE KEY``
     delimiter, or through the end of the text when no end follows. An end delimiter with
     no begin before it means the text starts inside a key block (a cut capture, ``tail`` of
-    a key file): everything before it is masked too."""
-    open_at = -1
+    a key file): everything before it is masked too. With ``in_key`` the text is known to
+    start inside a block. Returns whether a block is still open at the end."""
+    open_at = 0 if in_key else -1
     at = text.find(_KEY_WORDS)
     while at >= 0:
         after = at + len(_KEY_WORDS)
@@ -607,6 +669,7 @@ def _match_private_keys(text: str, found: _Found) -> None:
         at = text.find(_KEY_WORDS, after)
     if open_at >= 0:
         found.mask(open_at, len(text))
+    return open_at >= 0
 
 
 # --- URL userinfo ---
@@ -840,6 +903,7 @@ def _match_named(line: str, mode: _Mode, urls: list[_Url],
     values of ``--file`` and ``--…-file`` options, which the path matcher reads as file
     operands."""
     file_values: list[tuple[int, int]] = []
+    file_word = [0, 0]  # where the last file option's value ends; options read inside it
     size = len(line)
     help_option, help_end = _help_row(line) if mode.help_rows else (-1, -1)
     quotes = _Quotes(line)
@@ -858,15 +922,25 @@ def _match_named(line: str, mode: _Mode, urls: list[_Url],
         if at == help_option:
             at = help_end
         else:
-            at = _named_at(line, at, end, mode, in_authority, quotes, found, file_values)
+            at = _named_at(line, at, end, mode, in_authority, quotes, found, file_values,
+                           file_word)
     return file_values
 
 
+# How many file options are read inside the value of another one (`--file=--key-file=x`).
+# Each is read to the end of its word, so without a limit a word of n such options takes
+# n * n steps (ADR-0030 §2 asks for linear time).
+_NESTED_FILE_OPTIONS = 4
+
+
 def _named_at(line: str, start: int, end: int, mode: _Mode, in_authority: bool,
-              quotes: _Quotes, found: _Found, file_values: list[tuple[int, int]]) -> int:
+              quotes: _Quotes, found: _Found, file_values: list[tuple[int, int]],
+              file_word: list[int]) -> int:
     """Handle the run of name characters ``line[start:end]``; return where to go on.
     ``in_authority`` says that the run is the user name or host of a URL, where a colon
-    introduces the password or the port and not a value."""
+    introduces the password or the port and not a value. ``file_word`` is kept between
+    the calls for one line: where the value of the last file option ends, and how many
+    file options have been read inside it."""
     size = len(line)
     name_start = start
     while name_start < end and line[name_start] not in _NAME_START:
@@ -926,17 +1000,26 @@ def _named_at(line: str, start: int, end: int, mode: _Mode, in_authority: bool,
     # in `-e "KEY=value"` or `-H 'Authorization: value'`. Its unquoted value cannot run
     # past the quote that closes the argument.
     limit = size
+    literal = False  # the argument is in single quotes: bash expands nothing in it
     if not key_quoted and start > 0 and line[start - 1] in _QUOTES:
         close = quotes.closing(line[start - 1], value)
         if close >= 0:
             limit = close
+            literal = line[start - 1] == "'"
 
     name = _classify(line[name_start:end], is_option)
     if not name.is_credential:
         if is_option and name.components and name.components[-1] == "file" and form != "colon":
+            if value >= file_word[0]:
+                file_word[1] = 0
+            elif file_word[1] == _NESTED_FILE_OPTIONS:
+                return end  # the outer values were judged; this one is part of their word
+            else:
+                file_word[1] += 1
             word = _value(line, value, limit, mode, False, form, quotes)
             if word.pieces:
                 file_values.append(word.pieces[0])
+            file_word[0] = max(file_word[0], word.end)
         return end
 
     if name.is_header and form == "colon" and not _opens_quote(line, value, limit):
@@ -949,7 +1032,7 @@ def _named_at(line: str, start: int, end: int, mode: _Mode, in_authority: bool,
             stop -= 1  # curl's bracketed HTTP/2 trace: keep the wrapper
         word = _Value(((value, stop),), line[value:stop], limit, ())
     else:
-        word = _value(line, value, limit, mode, key_quoted, form, quotes)
+        word = _value(line, value, limit, mode, key_quoted, form, quotes, literal)
     if word.pieces and _is_payload(word.payload, name) \
             and not _is_marker_only(word.payload, mode):
         for piece in word.pieces:
@@ -975,11 +1058,14 @@ class _Value:
 
 
 def _value(line: str, at: int, limit: int, mode: _Mode, json_key: bool, form: str,
-           quotes: _Quotes) -> _Value:
+           quotes: _Quotes, literal: bool = False) -> _Value:
     """Read the value that starts at ``at`` (ADR-0030 §2, named values): the contents of
     quoted parts, and unquoted text up to whitespace or a structural delimiter. Unquoted
     text also ends at ``limit``, the quote that closes the argument the value stands in.
-    A quoted part is read to its own closing quote, wherever that is."""
+    A quoted part is read to its own closing quote, wherever that is. ``literal`` says
+    that the argument stands in single quotes, where ``$NAME`` is text and no reference.
+    Whether those quotes stand inside double quotes is not looked at: such a reference is
+    then taken for a payload, which only masks more."""
     size = len(line)
     if at >= limit:
         return _Value((), "", at, ())
@@ -993,7 +1079,7 @@ def _value(line: str, at: int, limit: int, mode: _Mode, json_key: bool, form: st
             return _Value((), "", at, ())
         if mode.shell_text and _is_redirection(line, at, limit):
             return _Value((), "", at, ())
-    if mode.shell_text:
+    if mode.shell_text and not literal:  # in `'NAME=$X'` the value is the text `$X`
         reference_end = _reference_end(line, at, limit)
         if reference_end >= 0:
             return _Value((), "", reference_end, ())  # `$NAME` is not the secret itself
