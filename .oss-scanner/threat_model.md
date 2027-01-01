@@ -793,12 +793,16 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - **Other evasions of the hooks** are under review (#145).
 
   **Accepted known risks (#147, #148, #149).** The maintainer accepted these three on
-  2027-01-01 as known risks for turning on live execution (#266). All three need a
-  process that a command the user confirmed left running. That process already runs as
-  the user, which this threat model puts out of scope ("Attackers"); text alone cannot
-  start one without a confirm. What stays open is narrower than "out of scope": such a
-  process can damage a later paste (#147, #148) or leave terminal settings changed
-  (#149) while the session reports healthy. Two conditions belong to the acceptance:
+  2027-01-01 as known risks for turning on live execution (#266). #147 and #148 need a
+  process that a command the user confirmed left running. #149 does not: a confirmed
+  command, a trap or a background job can change those terminal fields, and the change
+  stays after the command that made it has ended, with no process left. In all three
+  the code that does it already runs as the user, which this threat model puts out of
+  scope ("Attackers"); text alone cannot run it without a confirm. What stays open is
+  narrower than "out of scope": a leftover process can damage a later paste (#147,
+  #148), and terminal settings can stay changed (#149), while the session reports
+  healthy. The acceptance of #149 covers the lasting change too, not only a running
+  process. Two conditions belong to the acceptance:
   every `run()` gets a timeout when execution is turned on (#266), so a command that
   Ctrl-C no longer reaches cannot hang the session for good; and each entry above stays
   listed here until it is closed. Earlier attempts to close #149 are recorded in that
