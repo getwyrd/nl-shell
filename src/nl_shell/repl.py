@@ -738,11 +738,15 @@ class Repl:
             return "Command submission did not complete."
         except (SessionError, OSError, KeyboardInterrupt) as exc:
             done = exc.result if isinstance(exc, SessionDegraded) else None
-            if done is None:
+            if done is None and getattr(session, "submitted", True) is False:
+                # The session failed before the paste (a degraded session, a prompt check
+                # that failed): bash got nothing of the text, as for a refused command.
+                turn.final, turn.final_by_user, turn.secret_output = None, False, False
+            elif done is None:
                 # Submitted, and no done record came back. The record keeps the text and
                 # the decision of a command that was sent, with no sequence number and no
-                # status. Whether bash got the text is not known here: the session raises
-                # the same errors before the paste and after it.
+                # status. A session that does not say whether it wrote the text is read
+                # as one that did.
                 turn.decision = sent
             else:
                 # The command reached its done record, and the snapshot after it degraded

@@ -434,6 +434,38 @@ def test_a_command_without_a_done_record_keeps_its_text_and_no_status(monkeypatc
     assert all((r["exit"], r["pipestatus"]) == (None, []) for r in records)
 
 
+def test_a_command_the_session_never_wrote_is_not_recorded_as_run(monkeypatch, tmp_path):
+    # `Session.run` can fail before the paste: the session was degraded already, or the
+    # prompt check before the paste failed. `Session.submitted` says which it was.
+    class Unwritten(FakeSession):
+        submitted = True
+
+        def run(self, source, **kwargs):
+            self.submitted = source not in self.unwritten
+            return super().run(source, **kwargs)
+
+    for make in (lambda: SessionDegraded("H differs"), lambda: SessionError("the shell went away"),
+                 lambda: OSError("no PTY"), KeyboardInterrupt):
+        held = []
+        for source in ("echo early", "echo late"):
+            for old in log_files():
+                old.unlink()
+            session = Unwritten(tmp_path)
+            session.unwritten = {"echo early"}
+            session.outcomes = {source: make()}
+            out = drive(monkeypatch, session, ["\\" + source])
+            assert STOPPED not in out and "Command submission did not complete." in out
+            _, (record,) = read_log()
+            assert record["secret_output"] is False and record["seq"] is None
+            held.append(summary(record))
+        assert held == [
+            # Not written: no `final`, so history retrieval cannot take it (spec §7.2).
+            ("raw", "\\echo early", "none", None, False, "read-only", None),
+            # Written, and no done record came: the text of a command that was sent.
+            ("raw", "\\echo late", "ran", "echo late", True, "read-only", None),
+        ], make
+
+
 def test_a_command_that_degrades_the_session_keeps_its_own_done_record(monkeypatch, tmp_path):
     # Two real sessions side by side. In the first the command runs to its done record and
     # the snapshot after it degrades the session (`shopt -u promptvars`, as in
