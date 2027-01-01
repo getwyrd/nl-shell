@@ -1001,7 +1001,10 @@ something, and read what the second sent to the stub. Records the writer would n
 (a contradicted `tainted`, a repeated key, a record whose context holds a planted example)
 and hostile files (a symbolic link, a group-writable file, a FIFO, files past a budget) are
 written into that directory by hand. Each exclusion stands next to an example that is
-retrieved, and the test's bash history file holds lines that must never show up.
+retrieved, and the test's bash history file holds lines that must never show up. A stalled
+file system is stood in for by a reader that does not return: the test checks that the
+request goes on without examples after the deadline, and that no second read is started
+while the first is out. No real network or FUSE mount is used.
 
 ## How we rate severity
 

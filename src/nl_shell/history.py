@@ -39,7 +39,13 @@ request or the command of a later one.
 How examples are picked (``select``): by the share of words the two requests have in
 common, then by recency. See ``score``. The same files and the same request always give
 the same examples in the same order: the order of the files is the order of their names,
-and nothing depends on a clock, a file time or a hash order.
+and nothing depends on a file time or a hash order. A clock is used for one thing only,
+the deadline of the read (``READ_TIMEOUT_S``): past it there are no examples at all,
+never a part of them.
+
+The files are read before the model is asked, and a read from a stalled network or FUSE
+mount has no bound of its own. So the read runs in a worker thread and the request waits
+for it no longer than the deadline; see ``_candidates``.
 
 Before an example is picked it must pass the secret filter with the context and seeds of
 the current request (``state_block.history_item``). An example that does not pass is
@@ -48,6 +54,7 @@ left out; there is no placeholder for it. Without a filter context nothing is re
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from fractions import Fraction
@@ -56,7 +63,16 @@ from nl_shell import input_modes, secret_filter, session_log, state_block
 from nl_shell.router import FUNCTION_WORDS
 from nl_shell.state_block import HistoryExample
 
-__all__ = ["MODES", "example", "examples", "retrieve", "score", "select", "words"]
+__all__ = ["MODES", "READ_TIMEOUT_S", "example", "examples", "retrieve", "score", "select",
+           "words"]
+
+# How long a request waits for the session files to be read. The reader's budgets bound
+# the bytes, not the time: a regular file on a stalled mount blocks in `read` however
+# little is asked for. Reading what the budgets allow from a local disk takes a small
+# part of this.
+READ_TIMEOUT_S = 0.5
+_reader_lock = threading.Lock()
+_reader: threading.Thread | None = None  # the last read that was started
 
 # The `input.mode` values of a turn in which the user asked in words (spec §5.2).
 MODES = ("plain", "one")
@@ -172,15 +188,49 @@ def select(
     return tuple(picked)
 
 
+def _candidates(
+    env: Mapping[str, str] | None, timeout: float
+) -> tuple[HistoryExample, ...] | None:
+    """The examples the session files hold, the newest first, or None when they were not
+    read within ``timeout`` seconds.
+
+    The files are read in a daemon thread, so a read that never comes back holds neither
+    the request nor the exit of the process. While such a read is out no second one is
+    started: every request until it ends gets None at once. What a late read returns is
+    dropped; it serves no later request."""
+    global _reader
+    found: list[tuple[HistoryExample, ...]] = []
+
+    def read() -> None:
+        try:
+            with closing(session_log.read_records(env)) as records:
+                found.append(examples(records))
+        except Exception:  # as in `retrieve`: a failure costs the examples
+            found.append(())
+
+    with _reader_lock:
+        if _reader is not None and _reader.is_alive():
+            return None
+        worker = threading.Thread(target=read, name="nl-shell-history-read", daemon=True)
+        _reader = worker
+        worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return None
+    return found[0] if found else None
+
+
 def retrieve(
     request: str,
     *,
     context: secret_filter.Context | None,
     seeds: secret_filter.SeedSet,
     env: Mapping[str, str] | None = None,
+    timeout: float = READ_TIMEOUT_S,
 ) -> tuple[HistoryExample, ...]:
     """The history examples for ``request``, the closest first; ``()`` when there are
-    none, when ``context`` is None (no text can be checked) and when anything fails.
+    none, when ``context`` is None (no text can be checked), when the session files are
+    not read within ``timeout`` seconds and when anything fails.
 
     ``context`` and ``seeds`` are the secret filter's facts of the current request.
     ``env`` says where the session files are (``session_log.sessions_dir``)."""
@@ -192,8 +242,9 @@ def retrieve(
         return None if item is None else len(item.text.encode("utf-8"))
 
     try:
-        with closing(session_log.read_records(env)) as records:
-            candidates = examples(records)
+        candidates = _candidates(env, timeout)
+        if candidates is None:
+            return ()
         return select(request, candidates, admit=admit)
     except Exception:  # retrieval is an aid: a failure costs the examples, not the turn
         return ()

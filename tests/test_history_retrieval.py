@@ -931,6 +931,53 @@ def test_retrieve_checks_every_example_with_the_filter_of_the_current_request(tm
                             env={"XDG_STATE_HOME": str(tmp_path / "none")}) == ()
 
 
+def test_a_read_that_does_not_come_back_costs_the_examples_and_not_the_request(
+        monkeypatch, tmp_path):
+    """The session files are read before the model is asked. A read from a stalled mount
+    never returns, so the request waits for it only up to the deadline, no second read is
+    started while the first is out, and what comes late is dropped."""
+    import threading
+    import time
+
+    from nl_shell import history
+
+    write_file(name_at(0), [record("print the database name", "echo appdb")])
+    context = filter_context()
+    plain = secret_filter.seeds_from_env({})
+    wanted = (state_block.HistoryExample("print the database name", "echo appdb"),)
+    assert history.retrieve("print the database name", context=context, seeds=plain) == wanted
+
+    real = session_log.read_records
+    release = threading.Event()
+    started = []
+
+    def stalled(env=None):
+        started.append(threading.current_thread())
+        release.wait(30)
+        yield from real(env)
+
+    monkeypatch.setattr(session_log, "read_records", stalled)
+    try:
+        before = time.monotonic()
+        assert history.retrieve("print the database name", context=context, seeds=plain,
+                                timeout=0.05) == ()
+        # While that read is out, the next request does not wait at all and starts none.
+        assert history.retrieve("print the database name", context=context, seeds=plain,
+                                timeout=30) == ()
+        assert time.monotonic() - before < 5
+        assert len(started) == 1
+        worker = started[0]
+        assert worker.daemon and worker is not threading.current_thread()
+    finally:
+        release.set()
+    worker.join(10)
+    assert not worker.is_alive()
+    # The late read served no one, and the next request reads again.
+    assert history.retrieve("print the database name", context=context, seeds=plain) == wanted
+    assert len(started) == 2
+    assert history.READ_TIMEOUT_S <= 1
+
+
 @pytest.mark.parametrize("text", [
     "Working directory: /srv", "Last command: Earlier request: x", "Earlier request", "",
 ])
