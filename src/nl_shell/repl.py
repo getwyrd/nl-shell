@@ -32,7 +32,7 @@ from nl_shell.gate.parse import RANK
 from nl_shell.input_modes import Mode, StatusLine
 from nl_shell.reader import StateItem
 from nl_shell.router import Route, route
-from nl_shell.session import Approval, CommandRefused, SessionError
+from nl_shell.session import Approval, CommandRefused, SessionDegraded, SessionError
 
 if TYPE_CHECKING:
     from nl_shell.backend import Backend
@@ -635,12 +635,24 @@ class Repl:
             # The session refused the text before it wrote anything: nothing was submitted.
             turn.final, turn.final_by_user, turn.secret_output = None, False, False
             return "Command submission did not complete."
-        except (SessionError, OSError, KeyboardInterrupt):
-            # Submitted, and no done record came back. The record keeps the text and the
-            # decision of a command that was sent, with no sequence number and no status.
-            # Whether bash got the text is not known here: the session raises the same
-            # errors before the paste and after it.
-            turn.decision = sent
+        except (SessionError, OSError, KeyboardInterrupt) as exc:
+            done = exc.result if isinstance(exc, SessionDegraded) else None
+            if done is None:
+                # Submitted, and no done record came back. The record keeps the text and
+                # the decision of a command that was sent, with no sequence number and no
+                # status. Whether bash got the text is not known here: the session raises
+                # the same errors before the paste and after it.
+                turn.decision = sent
+            else:
+                # The command reached its done record, and the snapshot after it degraded
+                # the session. The record holds that done record, as for any command. The
+                # rest is as without one: the output is not kept for the next request and
+                # the user is told the same.
+                turn.result = done
+                if done.ran:
+                    turn.decision = sent
+                else:
+                    turn.secret_output = False
             return "Command submission did not complete."
         turn.result = result
         if not result.ran:
