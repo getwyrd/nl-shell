@@ -6,7 +6,9 @@ working directory).
 The tests start a real bash (>= 5.1, whichever is first on PATH) on a PTY and need Linux
 /proc; no VM, no sudo. The session modules are imported inside each test. Every program a
 test plants is a harmless stub inside its temporary directory: a script that creates a
-marker file, a library that does nothing.
+marker file, a library that does nothing. The start-up file of a test is text from this
+file. Two variants of one test run the host's own start-up files instead; they run only
+behind the ``vm`` marker, in the reference VM.
 """
 
 from __future__ import annotations
@@ -120,9 +122,30 @@ def _loadable(directory, name):
 # ---- a stock session starts healthy, and its snapshot proves the start --
 
 
+# What an ordinary start-up file does, written here so that the default suite runs no file
+# of the host: history settings, shell options, a coloured prompt that needs `promptvars`,
+# aliases, a function, and a programmable completion.
+ORDINARY_BASHRC = r"""
+case $- in *i*) ;; *) return ;; esac
+HISTCONTROL=ignoreboth
+HISTSIZE=1000
+HISTFILESIZE=2000
+shopt -s histappend checkwinsize
+PS1='\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+alias ll='ls -alF'
+alias la='ls -A'
+alias grep='grep --color=auto'
+greet() { printf 'hello %s\n' "$1"; }
+_greet_words() { COMPREPLY=($(compgen -W "world there" -- "${COMP_WORDS[COMP_CWORD]}")); }
+complete -F _greet_words greet
+"""
+
+
 def _bashrc(kind: str) -> str:
     if kind == "empty":
         return ""
+    if kind == "ordinary":
+        return ORDINARY_BASHRC
     path = SKEL_BASHRC if kind == "skel" else BASH_COMPLETION
     if not os.path.exists(path):
         pytest.skip(f"{path} is not installed here")
@@ -132,13 +155,23 @@ def _bashrc(kind: str) -> str:
     return f". {path}\n"
 
 
-@pytest.mark.parametrize("kind", ["empty", "skel", "completion"])
+@pytest.mark.parametrize("kind", [
+    "empty",
+    "ordinary",
+    # The host's own start-up files: what they do depends on the machine, so these two run
+    # in the reference VM only.
+    pytest.param("skel", marks=pytest.mark.vm),
+    pytest.param("completion", marks=pytest.mark.vm),
+])
 def test_stock_session_starts_healthy_and_stays_at_its_baseline(start_session, tmp_path, kind):
     _write_bashrc(_bashrc(kind))
     session = start_session()
     assert not session.degraded, session.degraded_reason
     state = _shown(session.baseline)
     assert _proves_the_baseline(state), state
+    if kind == "ordinary":  # the start-up file was read: its alias and function are there
+        assert "alias ll=" in session.baseline.aliases
+        assert "greet" in session.baseline.functions
     # The values are bash's own, whatever release runs: nothing here names one.
     version = subprocess.run(
         ["bash", "--norc", "--noprofile", "-c", 'echo "${BASH_VERSINFO[@]:0:3}"'],
