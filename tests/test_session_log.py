@@ -202,13 +202,49 @@ def test_a_safe_turn_is_a_full_record_with_the_exact_text(state, command):
 
 def test_a_command_that_did_not_run_has_no_seq_exit_or_pipestatus(state):
     not_started = command_result(ran=False, seq=9, status=0, pipestatus=(0,))
-    record, _ = log_one(typed_and_run("printf hello;", result=not_started))
+    record, _ = log_one(turn("printf hello;", gate=gate_result(), result=not_started,
+                             final="printf hello;", final_by_user=True))
     assert_full(record)
     assert (record["seq"], record["exit"], record["pipestatus"]) == (None, None, [])
+    assert record["decision"] == "none" and record["final"] == "printf hello;"
     record, _ = log_one(turn("printf hello;", gate=gate_result("mutating"), decision="declined"))
     assert_full(record)
     assert (record["seq"], record["exit"], record["pipestatus"]) == (None, None, [])
     assert record["final"] is None and record["decision"] == "declined"
+
+
+@pytest.mark.parametrize("decision", ["ran", "edited"])
+def test_a_done_record_that_says_nothing_ran_cannot_be_logged_as_run(state, decision):
+    """History retrieval takes a command from a record that says `ran` or `edited`
+    (spec §7 rule 2), so the writer does not say so for a command that did not run."""
+    not_started = command_result(ran=False, seq=9, status=0, pipestatus=(0,))
+    facts = turn("printf hello;", gate=gate_result(), result=not_started, decision=decision,
+                 final="printf hello;", final_by_user=True)
+    with pytest.raises(ValueError, match="`decision`"):
+        session_log().build(facts, filter_context=filter_context(), seeds=seeds_of())
+    with session_log().SessionLog() as log:
+        with pytest.raises(ValueError, match="`decision`"):
+            log.write(facts, filter_context=filter_context(), seeds=seeds_of())
+        assert log.path is None or read_back(log.path)[0] == []
+
+
+def test_a_record_that_says_a_command_ran_holds_the_text_and_one_with_a_seq_says_so(state):
+    """Both ways of the tie between `decision` and the execution fields (spec §2 rule 4),
+    for the writer and for a line that is read back."""
+    module = session_log()
+    with pytest.raises(ValueError, match="`final`"):
+        module.build(turn("printf hello;", gate=gate_result(), result=command_result(),
+                          decision="ran"), filter_context=filter_context(), seeds=seeds_of())
+    for decision in ("none", "declined", "rejected"):
+        with pytest.raises(ValueError, match="`decision`"):
+            module.build(turn("printf hello;", gate=gate_result(), result=command_result(),
+                              decision=decision, final="printf hello;"),
+                         filter_context=filter_context(), seeds=seeds_of())
+    record, _ = log_one(typed_and_run("printf hello;"))
+    assert module.parse_line(module.encode(record)) == record
+    assert module.parse_line(module.encode({**record, "final": None})) is None
+    for decision in ("none", "declined", "rejected"):
+        assert module.parse_line(module.encode({**record, "decision": decision})) is None
 
 
 def test_the_fields_of_a_confirmed_proposal_are_written_as_given(state):
