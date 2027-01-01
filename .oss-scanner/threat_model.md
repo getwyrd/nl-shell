@@ -695,9 +695,13 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
   - **Fake fd-3 records.** A command (or a process it starts) can write records to fd 3
     itself (#135).
   - **A background job changing the terminal settings** between the last pre-paste
-    reading and the write of the paste is not seen (#147).
+    reading and the write of the paste is not seen (#147). The job has to be left behind
+    by a command the user confirmed and ignore SIGTTOU. The paste can then be cut or
+    changed, so "exactly the confirmed bytes, or nothing" does not hold against such a
+    job. Accepted, see below.
   - **A process in another session reading the PTY** (started with `setsid`, with the
-    slave open) can take paste bytes (#148).
+    slave open) can take paste bytes (#148). It has to be started by a command the user
+    confirmed. Bash then runs a confirmed command with bytes missing. Accepted, see below.
   - **The shell's own value of a terminal field readline sets itself while it reads a
     line** (R: ISIG, ICANON, ECHO, FLUSHO, ICRNL, INLCR, ISTRIP, INPCK, VMIN, VTIME,
     VLNEXT, VDISCARD) can be changed by a confirmed command, a trap, or a background job
@@ -705,7 +709,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     the commands after it run with the change and the session does not degrade. In
     particular with ISIG off, `Session.interrupt()` (writes `\x03`) no longer interrupts a
     command, so a `run()` without a timeout can hang on a runaway command while the
-    session stays healthy (#149).
+    session stays healthy (#149). Accepted, see below.
   - **A trap or `bind -x` binding set by `~/.bashrc`** is in the baseline, yet it can call
     a function a confirmed command redefines, and run after the snapshot (#150).
   - **Typed-ahead input can reach the next command in a narrow race** (#102). Keys typed
@@ -788,7 +792,23 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
     degrades the session.
   - **Other evasions of the hooks** are under review (#145).
 
-  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+  **Accepted known risks (#147, #148, #149).** The maintainer accepted these three on
+  2027-01-01 as known risks for turning on live execution (#266). #147 and #148 need a
+  process that a command the user confirmed left running. #149 does not: a confirmed
+  command, a trap or a background job can change those terminal fields, and the change
+  stays after the command that made it has ended, with no process left. In all three
+  the code that does it already runs as the user, which this threat model puts out of
+  scope ("Attackers"); text alone cannot run it without a confirm. What stays open is
+  narrower than "out of scope": a leftover process can damage a later paste (#147,
+  #148), and terminal settings can stay changed (#149), while the session reports
+  healthy. The acceptance of #149 covers the lasting change too, not only a running
+  process. Two conditions belong to the acceptance:
+  every `run()` gets a timeout when execution is turned on (#266), so a command that
+  Ctrl-C no longer reaches cannot hang the session for good; and each entry above stays
+  listed here until it is closed. Earlier attempts to close #149 are recorded in that
+  issue.
+
+  #78 MUST NOT wire the session to confirmed commands until each of #145 and #150 is fixed or a human has accepted it in writing as a known risk for #78; #147, #148 and #149 are accepted above. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
 
 ## How to exercise it
 
