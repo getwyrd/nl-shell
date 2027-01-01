@@ -42,13 +42,16 @@ This flow describes the `ubuntu-26.04` target, whose sudo implementation is sudo
 Other targets must specify and validate their own sudo behavior.
 
 1. The user confirms a privileged command (the gate always asks).
-2. bash runs it; sudo-rs writes the session's own prompt (`SUDO_PROMPT`, random per
-   session) to the PTY.
+2. bash runs it; sudo-rs writes the session's own prompt to the PTY: the `SUDO_PROMPT`
+   value (random per session) inside sudo-rs's wrapper, `[sudo: <value>] Password: `.
+   The bare value, or the wrapper around other text, is not the session's prompt.
 3. Because the running command is privileged *and* the prompt matches, the REPL enters
    **passthrough**: capture stops. Keystrokes were already going to the PTY unlogged, as
    for every running command.
-4. The prompt line, with its pwfeedback asterisks, is removed from captured output. The
-   command's done record on the control channel ends passthrough (ADR-0014, ADR-0015).
+4. The prompt line is removed from captured output up to its line end, with its
+   pwfeedback asterisks and the sequences that erase them (backspace, space, backspace
+   per asterisk). The command's done record on the control channel ends passthrough
+   (ADR-0014, ADR-0015).
 
 sudo-rs caches credentials per tty. nl-shell closes the cache with a logged `sudo -k` after
 the done record, so the next sudo prompts again, unless the user sets
